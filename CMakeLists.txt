@@ -157,7 +157,7 @@ endfunction()
 file(GLOB planex_sources CONFIGURE_DEPENDS src/core/*.cpp src/curves/*.cpp src/wire/*.cpp src/shape/*.cpp src/boolean/*.cpp
      src/offset/*.cpp src/io/*.cpp src/sketch/*.cpp)
 if(PLANEX_CONSTRAINTS)
-    file(GLOB planex_constraint_sources CONFIGURE_DEPENDS src/constraint_sketch/*.cpp)
+    file(GLOB planex_constraint_sources CONFIGURE_DEPENDS src/constraint_sketch/*.cpp src/assembly/*.cpp)
 else()
     # the formulas of px.Curve are expressions of the constraint sketch, which the plain sketch evaluates too
     set(planex_constraint_sources src/constraint_sketch/expression.cpp)
@@ -186,12 +186,19 @@ target_link_libraries(planex2d PUBLIC Threads::Threads)
 
 if(PLANEX_WITH_OCC)
     file(GLOB planex_occ_sources CONFIGURE_DEPENDS src/integrations/netgenocc/*.cpp)
+    # the assembly solves with the constraint sketch's solver
+    if(NOT PLANEX_CONSTRAINTS)
+        list(REMOVE_ITEM planex_occ_sources ${CMAKE_CURRENT_SOURCE_DIR}/src/integrations/netgenocc/assembly3.cpp)
+    endif()
     add_library(planex2d_occ ${planex_library} ${planex_occ_sources})
     add_library(planex2d::planex2d_occ ALIAS planex2d_occ)
     planex_flags(planex2d_occ)
     target_include_directories(planex2d_occ PUBLIC $<BUILD_INTERFACE:${OpenCASCADE_INCLUDE_DIR}>)
     target_compile_definitions(planex2d_occ PUBLIC OCCGEOMETRY)
     target_link_libraries(planex2d_occ PUBLIC planex2d nglib ngcore ${NETGEN_OCC_LIBRARIES})
+    if(PLANEX_THREADS)
+        target_include_directories(planex2d_occ PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/external_dependencies/taskflow)
+    endif()
 endif()
 
 if(planex_library STREQUAL "SHARED")
@@ -250,7 +257,7 @@ function(planex_check_headers name)
 endfunction()
 file(GLOB planex_binding_headers RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}/src/python/bindings CONFIGURE_DEPENDS
      src/python/bindings/*.hpp)
-list(REMOVE_ITEM planex_binding_headers binding_occ.hpp)
+list(REMOVE_ITEM planex_binding_headers binding_occ.hpp binding_px3.hpp)
 
 if(PLANEX_PYTHON AND PLANEX_CORE)
     planex_module(_planex core
@@ -297,9 +304,14 @@ if(PLANEX_PYTHON AND PLANEX_WITH_OCC)
         src/python/bindings/bindingsketchnew.cpp
         src/python/bindings/bindingsketchdraw.cpp
         src/python/bindings/binding_occ.cpp
+        src/python/bindings/binding_px3.cpp
+        src/python/bindings/binding_curves3.cpp
         src/python/bindings/binding_sketch_occ.cpp
         src/python/bindings/binding_section.cpp)
-    planex_check_headers(_planex_occ binding_occ.hpp)
+    if(PLANEX_CONSTRAINTS)
+        target_sources(_planex_occ PRIVATE src/python/bindings/binding_assembly.cpp)
+    endif()
+    planex_check_headers(_planex_occ binding_occ.hpp binding_px3.hpp)
     target_link_libraries(_planex_occ PRIVATE planex2d_occ)
     set_target_properties(_planex_occ PROPERTIES BUILD_RPATH "${NETGEN_LIBRARY_DIR};${OpenCASCADE_LIBRARY_DIR}")
     if(PLANEX_CORE)

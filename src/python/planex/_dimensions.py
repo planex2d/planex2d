@@ -17,6 +17,9 @@ WIDE, NARROW = 0.5, 0.25
 HEIGHT = 3.5
 ARROW = 10 * NARROW
 OVER = 2.0
+# a value's baseline above its line: the decimal comma reaches 0.82 mm below it in osifont, so it stays about 0.5 mm off
+# the line, parentheses about 1 mm
+ABOVE = 1.3
 FIRST = 8.0
 ROW = 7.0
 CENTER_OVER = 3.0
@@ -442,7 +445,7 @@ class Pen:
         a, b = np.asarray(a, float), np.asarray(b, float)
         angle = _upright(_unit(b - a))
         up = np.array([-math.sin(math.radians(angle)), math.cos(math.radians(angle))])
-        self.out.texts.append(((a + b) / 2 + up * self.mm(1.0), angle, text))
+        self.out.texts.append(((a + b) / 2 + up * self.mm(ABOVE), angle, text))
 
     def exit(self, a, b):
         """the share of a to b after which the segment is outside the part: its last crossing of the outline"""
@@ -480,8 +483,9 @@ class Pen:
 
 
 def Beyond(pen, span, width):
-    """whether a linear dimension's value, width long, is wider than the span between its extension lines"""
-    return span < width + pen.mm(1)
+    """whether a linear dimension's value, width long, does not fit between its extension lines with a millimeter to
+    each"""
+    return span < width + pen.mm(2)
 
 
 def Linear(pen, p, q, n, level, text, u):
@@ -750,6 +754,13 @@ def Angular(pen, c, a, b, legs, radius, text, beyond=0):
     out = np.array([math.cos(middle), math.sin(middle)])
     at = c + radius * out
     half = np.array([-out[1], out[0]]) * width / 2
+    if _upright(half) < -60:
+        # along the arc the value would read from the left, within 30 degrees left of the vertical, which ISO 129-1
+        # avoids: it is written horizontally, beside the arc, its baseline as far off it as above a line
+        height = pen.mm(pen.out.height)
+        reach = min(x * out[0] + y * out[1] for x in (-width / 2, width / 2) for y in (0.0, height))
+        pen.out.texts.append((at + out * (pen.mm(ABOVE) - reach), 0.0, text))
+        return
     up = math.radians(_upright(half))
     if out @ np.array([-math.sin(up), math.cos(up)]) < 0:
         at = at - out * (radius - math.sqrt(max(radius * radius - width * width / 4, 0.0)))
@@ -1111,7 +1122,7 @@ class Layout:
                 u = Direction(angle)
                 tip, bend, end, back = _leader(pen, d.c, d.r, u, text, beyond)
                 left, right = sorted((bend, end), key=lambda p: p[0])
-                box = _box((left + right) / 2 + np.array([0.0, pen.mm(1)]), 0.0, pen.width(text), pen.mm(HEIGHT))
+                box = _box((left + right) / 2 + np.array([0.0, pen.mm(ABOVE)]), 0.0, pen.width(text), pen.mm(HEIGHT))
                 # the pieces outside the circle; the line inside it meets the circle's own centre lines anyway
                 pieces = [(tip + u * pen.mm(0.3), bend), (bend, end)]
                 if through:

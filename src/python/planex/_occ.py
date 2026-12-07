@@ -11,12 +11,14 @@ from importlib.util import find_spec
 
 from . import _planex
 
-FUNCTIONS = ("CheckShape", "Intersect3d", "OCCGeometry", "Pad", "Pocket", "Project", "_Ax2d", "_Chamfers", "_FromOCC",
-             "_OccBSpline", "_ShadedImage", "_Shading", "_StackedPrisms", "_UseSplineFit", "_ViewLines")
+FUNCTIONS = ("CheckShape", "Intersect3d", "OCCGeometry", "Project", "_Ax2d", "_Chamfers", "_ColoredEdges",
+             "_DrawableShape", "_FromOCC", "_IgesMillimetresPerUnit", "_OccBSpline", "_ShadedImage", "_Shading",
+             "_StackedPrisms", "_StepWriteScale", "_StepWriteUnit", "_UseSplineFit", "_ViewLines", "_WriteIges")
+CONSTANTS = ("_SURFACE",)
 _EXPORTS = ("ToOCCFace", "ToOCCShape", "ToOCCWire", "ToOCCWires")
 METHODS = {"Face": _EXPORTS + ("Project",), "Shape": ("Project", "ToOCCFace", "ToOCCShape", "ToOCCWires"),
-           "Wire": _EXPORTS + ("Project",), "Plane": ("ToOCCAxes",), "QuickSketch": _EXPORTS + ("Intersect3d", "Project"),
-           "Sketch": _EXPORTS + ("Intersect3d", "Project")}
+           "Wire": _EXPORTS + ("Project",), "Plane": ("ToOCCAxes",), "QuickSketch": _EXPORTS + ("Intersect3d", "Project", "_Reproject"),
+           "Sketch": _EXPORTS + ("Intersect3d", "Project", "_Reproject")}
 
 
 class _OCCMissing(ImportError):
@@ -82,6 +84,8 @@ if unfit:
 if not loaded:
     for name in FUNCTIONS:
         setattr(_planex, name, _stand_in(name, why))
+    for name in CONSTANTS:
+        setattr(_planex, name, None)
     for cls, names in METHODS.items():
         if hasattr(_planex, cls):
             for name in names:

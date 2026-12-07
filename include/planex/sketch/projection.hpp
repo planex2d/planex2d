@@ -18,9 +18,15 @@ namespace planex2d {
         std::string name;
         std::optional<std::string> id;
     };
+    // ids empty: all of the owner
+    struct ProjectionSource {
+        std::string owner;
+        std::vector<std::string> ids;
+    };
     struct Projection {
         Wire wire;
         std::vector<ProjectedPoint> points;
+        std::optional<ProjectionSource> source = std::nullopt;
     };
 
 }

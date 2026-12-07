@@ -4,6 +4,7 @@
 import datetime
 import math
 import re
+import warnings
 
 import numpy as np
 import pytest
@@ -184,7 +185,7 @@ def test_an_angles_arc_beyond_a_short_leg_gets_an_extension_line():
     assert any(np.allclose(a, (60, 30)) for a, _, _ in s.lines)
 
 
-def test_angles_at_one_vertex_stack_a_row_apart_smaller_inside_from_three_rows_out():
+def test_angles_at_one_vertex_stack_smaller_inside_from_three_rows_out_clear_of_each_other_s_values():
     sk = px.Sketch()
     for deg in (0, 80, 15, 40):
         sk.Move((0, 0), px.Fix).Line(60 * math.cos(math.radians(deg)), 60 * math.sin(math.radians(deg)), id=f"l{deg}")
@@ -192,7 +193,12 @@ def test_angles_at_one_vertex_stack_a_row_apart_smaller_inside_from_three_rows_o
         sk.Constrain("l0", f"l{deg}", px.Angle, id=f"a{deg}", reference=True)
     s = strokes(px.Drawing(sk, unit=px.mm))
     radii = {deg: float(np.linalg.norm(s[f"a{deg}"].arcs[0][0])) for deg in (15, 40, 80)}
-    assert radii == pytest.approx({15: 3 * dims.ROW, 40: 4 * dims.ROW, 80: 5 * dims.ROW})
+    assert radii[15] == pytest.approx(3 * dims.ROW) and radii[40] == pytest.approx(4 * dims.ROW)
+    assert radii[80] >= 5 * dims.ROW - 1e-9
+    for deg, others in ((40, (15,)), (80, (15, 40))):
+        arc = s[f"a{deg}"].arcs[0]
+        segments = dims._ends([(arc[k], arc[k + 1]) for k in range(len(arc) - 1)])
+        assert all(dims._crossed(value_box(s[f"a{o}"]), segments) == 0 for o in others)
 
 
 def test_an_angle_to_an_axis_gets_an_auxiliary_line_along_the_axis_from_the_line_s_start():
@@ -724,6 +730,44 @@ def test_a_value_wider_than_its_extension_lines_goes_beyond_the_arrow():
     assert len(extensions) == 2 and dims._crossed(value_box(s), dims._ends(extensions)) == 0
 
 
+def test_a_value_sits_1_3_mm_above_its_line_so_a_comma_clears_it():
+    pen = dims.Pen(1.0, [], lambda t: _Lettering().width(t))
+    pen.out = dims.Strokes("w")
+    dims.Linear(pen, np.zeros(2), np.array([40.0, 0.0]), np.array([0.0, 1.0]), -10.0, "0,16", np.array([1.0, 0.0]))
+    (anchor, angle, _), = pen.out.texts
+    assert angle == 0 and anchor[1] - (-10.0) == pytest.approx(1.3)
+    from matplotlib.textpath import TextPath
+    lettering = _Lettering()
+    comma = TextPath((0, 0), "0,16", size=lettering.points_per_mm * dims.HEIGHT, prop=lettering.prop).get_extents()
+    assert anchor[1] + comma.ymin * 25.4 / 72 - (-10.0) > 0.45
+
+
+def test_a_value_that_would_touch_its_extension_lines_goes_beyond_the_arrow():
+    pen = dims.Pen(1.0, [], lambda t: 2.0 * len(t))
+    for span, beyond in ((5.0, True), (6.0, False)):
+        pen.out = dims.Strokes("w")
+        dims.Linear(pen, np.zeros(2), np.array([span, 0.0]), np.array([0.0, 1.0]), -10.0, "24", np.array([1.0, 0.0]))
+        (anchor, _, text), = pen.out.texts
+        assert (anchor[0] - pen.width(text) / 2 > span) == beyond
+
+
+def test_an_angle_s_value_that_would_read_from_the_left_is_written_horizontally_beside_its_arc():
+    pen = dims.Pen(1.0, [], lambda t: 2.0 * len(t))
+    for degrees, horizontal in ((45, True), (90, False)):
+        pen.out = dims.Strokes("a")
+        b = np.array([math.cos(math.radians(degrees)), math.sin(math.radians(degrees))])
+        dims.Angular(pen, np.zeros(2), np.array([1.0, 0.0]), b, ((0.0, 60.0), (0.0, 60.0)), 40.0, f"{degrees}°")
+        (anchor, angle, text), = pen.out.texts
+        assert (angle == 0.0) == horizontal
+    pen.out = dims.Strokes("a")
+    dims.Angular(pen, np.zeros(2), np.array([1.0, 0.0]), np.array([1.0, 1.0]) / math.sqrt(2), ((0.0, 60.0), (0.0, 60.0)),
+                 40.0, "45°")
+    (anchor, angle, text), = pen.out.texts
+    box = dims._box(anchor, angle, pen.width(text), dims.HEIGHT)
+    arc = pen.out.arcs[0]
+    assert min(np.linalg.norm(arc[:, None, :] - np.array([p for seg in box for p in seg])[None], axis=2).min(axis=0)) >= 1.0 - 1e-9
+
+
 def test_a_long_radius_or_diameter_value_ends_before_the_arrow():
     pen = dims.Pen(1.0, [], lambda t: 2.0 * len(t))
     pen.out = dims.Strokes("r")
@@ -858,6 +902,16 @@ def test_views_placed_in_zones_count_in_the_scale_and_one_running_over_warns():
     assert any(re.search(r"view 2 in zone C1 runs over the drawing area .* at 1:1", str(w.message)) for w in caught)
 
 
+def test_a_sheets_own_view_running_over_at_the_scale_given_warns():
+    # 200 mm wide: at 1:1 wider than an upright A4's drawing area (180 mm), at 1:2 inside it
+    with pytest.warns(px.PlanexWarning) as caught:
+        px.Sheet(box(px.XZ, 200, 50).ViewName("Front view"), scale=1)._arrange()
+    assert any(re.search(r"'Front view' runs over the drawing area .* at 1:1", str(w.message)) for w in caught)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        px.Sheet(box(px.XZ, 200, 50).ViewName("Front view"), scale=0.5)._arrange()
+
+
 def test_dimension_rows_lie_8_mm_from_the_part_and_7_mm_apart():
     sk = px.Sketch()
     sk.Move((0, 0), px.Fix).Line(40, 0, px.Horizontal, id="b").Line(0, 20, px.Vertical).Line(-40, 0, px.Horizontal) \
@@ -976,3 +1030,36 @@ def test_a_sheet_of_a_solid_writes_visible_hidden_and_center_lines_to_dxf(tmp_pa
     sh.WriteDXF(tmp_path / "s.dxf")
     layers = {e.dxf.layer for e in ezdxf.readfile(tmp_path / "s.dxf").modelspace()}
     assert {"Visible", "Hidden", "Center"} <= layers
+
+
+def test_a_pictorial_of_a_piece_of_a_free_form_sheet_measures_and_colors_it_on_its_own_scale():
+    pytest.importorskip("netgen.occ")
+    from planex import px3
+
+    def section(x):
+        plane = px.Plane(origin=(x, 0, 0), normal=(1, 0, 0), axis=(0, 1, 0))
+        return px.QuickSketch(plane).Move((0, 0)).Spline([(y, 5 * math.sin(y / 15 + x / 45)) for y in range(5, 101, 5)])
+
+    sheet = px3.MultiSections([section(x) for x in (0, 50, 100)])
+    piece = (sheet * px3.Box((49.9997, 49.9997, -20), 6e-4, 6e-4, 40)).Copy()
+    cyan = (0.0, 0.7, 0.85)
+    piece.edges.col = (0, 0, 0)
+    list(piece.edges)[0].col = cyan
+    view = px.Drawing(piece, px.Isometric, view_name="", colors=True)._solid
+    assert view.size == pytest.approx(math.dist(*piece.bounding_box), rel=1e-6)
+    drawn = [tuple(round(c, 6) for c in col[:3]) for col in view.visible_cols]
+    assert 0 < drawn.count(cyan) < len(drawn)
+
+
+def test_a_shape_with_a_face_occs_check_refuses_is_drawn_without_it():
+    pytest.importorskip("netgen.occ")
+    from pathlib import Path
+
+    from planex import px3
+
+    part = px3.FromBrep(Path(__file__).parent / "data" / "invalid_shapes" / "box_top_face_refused.brep")
+    assert len(part.faces) == 6 and not px._planex.CheckShape(part)["valid"]
+    with pytest.warns(px.PlanexWarning, match=r"^Drawing: OCC's check refuses 1 face of the shape \(around \(5, 5, 10\)\); "
+                                              r"drawn without it$"):
+        view = px.Drawing(part, px.Isometric)._solid
+    assert len(view.visible) > 0

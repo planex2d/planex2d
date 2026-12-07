@@ -18,7 +18,8 @@ WITHOUT_OCC = "import sys\nsys.modules['netgen'] = sys.modules['ngsolve'] = sys.
 NAMES = """
 import json
 import planex as px
-names = {"px": [n for n in dir(px) if n not in ("_planex_occ", "_occbuild")], "_planex": dir(px._planex)}
+names = {"px": [n for n in dir(px) if n not in ("_planex_occ", "_occbuild", "_part")],
+         "_planex": [n for n in dir(px._planex) if n != "_px3"]}
 for cls in px._occ.METHODS:
     if hasattr(px._planex, cls):
         names[cls] = dir(getattr(px._planex, cls))
@@ -49,10 +50,12 @@ def test_without_the_occ_module_planex_has_the_same_names():
 @pytest.mark.subprocess
 def test_without_the_occ_module_an_occ_call_says_what_is_missing():
     out = _run(WITHOUT_OCC + """
+import importlib
 import planex as px
 a = px.Face([px.FromPolyline([(0, 0), (1, 0), (1, 1)], closed=True)])
 b = px.Face([px.FromPolyline([(0, 0), (1, 0), (1, 1)], closed=True, plane=px.XZ)])
-for call in (lambda: px.Pad(a, 1), lambda: a.ToOCCFace(), lambda: px.XY.ToOCCAxes(), lambda: a.Distance(b)):
+for call in (lambda: importlib.import_module("planex.px3"), lambda: a.ToOCCFace(), lambda: px.XY.ToOCCAxes(),
+             lambda: a.Distance(b)):
     try:
         call()
     except ImportError as e:
@@ -61,7 +64,7 @@ for call in (lambda: px.Pad(a, 1), lambda: a.ToOCCFace(), lambda: px.XY.ToOCCAxe
     install = "pip install planex2d[occ] (planex2d-occ, with netgen)"
     missing = "netgen is not installed; " + install
     assert out.splitlines() == [
-        "_OCCMissing Pad needs planex's OCC integration: " + missing,
+        "ImportError planex.px3 needs planex's OCC integration: " + missing,
         "_OCCMissing Face.ToOCCFace needs planex's OCC integration: " + missing,
         "_OCCMissing Plane.ToOCCAxes needs planex's OCC integration: " + missing,
         "ImportError a distance to something in another plane needs planex's OCC integration (netgen and OCC), which is "
@@ -132,7 +135,7 @@ for w in caught:
         print(type(w.message).__name__, w.message)
 print(sys.modules.get("planex._planex_occ") is not None)
 try:
-    px.Pad(px.Face([px.FromPolyline([(0, 0), (1, 0), (1, 1)], closed=True)]), 1)
+    px.OCCGeometry(px.Face([px.FromPolyline([(0, 0), (1, 0), (1, 1)], closed=True)]))
 except ImportError as e:
     print(type(e).__name__, e)
 """
@@ -148,7 +151,7 @@ def test_a_planex2d_occ_that_does_not_fit_leaves_planex_importable_with_a_warnin
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
                          env={**os.environ, "PYTHONPATH": str(tmp_path)}).stdout
     assert out.splitlines() == ["PlanexWarning planex's OCC integration is not loaded: " + why, "False",
-                                "_OCCMissing Pad needs planex's OCC integration: " + why]
+                                "_OCCMissing OCCGeometry needs planex's OCC integration: " + why]
 
 
 @pytest.mark.subprocess
@@ -162,4 +165,4 @@ def test_a_build_for_another_netgen_leaves_its_bindings_unloaded_with_a_warning(
            "--no-build-isolation --force-reinstall planex2d builds them for it")
     unfit = "planex's OCC integration is not loaded: "
     assert _run(code).splitlines() == ["PlanexWarning " + unfit + why, "False",
-                                       "_OCCMissing Pad needs planex's OCC integration: " + why]
+                                       "_OCCMissing OCCGeometry needs planex's OCC integration: " + why]

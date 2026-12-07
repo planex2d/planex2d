@@ -19,9 +19,7 @@ namespace planex2d {
         if (TopExp_Explorer faces(shape, TopAbs_FACE); faces.More()) {
             const TopoDS_Face &f = TopoDS::Face(faces.Current());
             if (BRepAdaptor_Surface s(f); s.GetType() == GeomAbs_Plane) {
-                gp_Dir n = s.Plane().Axis().Direction();
-                if (f.Orientation() == TopAbs_REVERSED)
-                    n.Reverse();
+                const gp_Dir n = OutwardNormalOf(s.Plane(), f);
                 if (n.Dot(plane.Axis().Direction()) < 0.0)
                     plane = gp_Pln(plane.Location(), plane.Axis().Direction().Reversed());
             }

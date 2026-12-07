@@ -179,3 +179,61 @@ def test_near_measures_the_distance_to_the_element_itself():
     assert isinstance(half.edges(near=(0, 0))[0].edge, px.LineEdge)
     assert isinstance(half.edges(near=(200, 0))[0].edge, px.LineEdge)
     assert isinstance(half.edges(near=(500, 0))[0].edge, px.ArcEdge)
+
+
+def test_two_selections_add_each_element_once_in_order():
+    face = px.Move((0, 0)).Rectangle(4, 2).Face()
+    bottom, left = face.edges(near=(2, 0)), face.edges(near=(0, 1))
+    both = bottom + left + bottom
+    assert isinstance(both, px.Selection) and [e.id for e in both] == [bottom[0].id, left[0].id]
+    assert [e.id for e in face.edges + bottom] == [e.id for e in face.edges]
+    assert len(bottom + face.edges[1]) == 2 and len(bottom + [left[0], bottom[0]]) == 2
+
+
+def rounded_plate():
+    """a 4 x 2 rectangle with its corners rounded to 0.5 and the two holes of radius 0.3"""
+    outer = px.QuickSketch().Move((0, 0)).Rectangle(4, 2).Face()
+    outer.Fillet(outer.vertices, 0.5)
+    holes = px.QuickSketch().Circle((1, 1), 0.3).Circle((3, 1), 0.3).Shape()
+    return outer - holes
+
+
+def test_an_edge_reads_its_radius_and_a_line_has_none():
+    f = rounded_plate()
+    assert sorted(round(e.radius, 12) for e in f.edges(kind="arc|circle")) == [0.3, 0.3, 0.5, 0.5, 0.5, 0.5]
+    with pytest.raises(ValueError, match="radius: a line has no radius; arcs and circles have one"):
+        f.edges(kind="line")[0].radius
+
+
+def test_a_size_is_mass_and_its_other_names_point_to_it():
+    f = rounded_plate()
+    for size in ("length", "area", "volume"):
+        with pytest.raises(AttributeError, match=r"has no attribute '%s': its size \(length, area or volume\) is \.mass" % size):
+            getattr(f, size)
+    with pytest.raises(AttributeError, match=r"is \.mass"):
+        f.edges[0].length
+    with pytest.raises(AttributeError, match=r"has no attribute 'nothing'$"):
+        f.nothing
+    assert not hasattr(f, "area") and hasattr(f, "mass")
+
+
+def test_selections_filter_and_order_by_an_elements_measures():
+    f = rounded_plate()
+    assert len(f.edges[px.radius == 0.5]) == 4 and len(f.edges[px.radius == 0.3]) == 2
+    assert len(f.edges[px.radius > 0]) == 6 and len(f.edges[px.radius != 0.5]) == 2
+    assert len(f.edges[px.angle == 90]) == 4 and len(f.edges[px.angle == 360]) == 2
+    assert f.edges.Max(px.length)[0].mass == pytest.approx(3)
+    assert [round(e.mass, 9) for e in f.edges(kind="line").Sorted(px.length)] == [1, 1, 3, 3]
+    assert len(f.edges[(px.length > 2) & (px.y > 1)]) == 1
+    assert len(f.faces[px.area > 0]) == 1 and len(f.edges[px.area > 0]) == 0
+    with pytest.raises(ValueError, match="radius: the line"):
+        f.edges.Sorted(px.radius)
+    assert repr(px.radius) == "px.radius" and "radius == 0.5" in repr(px.radius == 0.5)
+
+
+def test_2d_edges_and_faces_select_by_how_they_point():
+    f = rounded_plate()
+    assert len(f.edges[px.direction == px.X]) == 2 and len(f.edges[px.direction == (0, 1)]) == 2
+    assert len(f.edges[px.direction == (-1, 0, 0)]) == 2 and len(f.edges[px.direction != px.X]) == 2
+    assert len(f.edges[px.axis == px.Z]) == 6 and len(f.faces[px.normal == px.Z]) == 1
+    assert repr(px.normal) == "px.normal" and px.direction.of(f.edges(kind="line").Max(px.y)[0]) in ((1.0, 0.0, 0.0), (-1.0, 0.0, 0.0))

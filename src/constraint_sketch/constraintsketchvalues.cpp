@@ -3,6 +3,8 @@
 
 #include "planex/constraint_sketch/constraintsketch.hpp"
 
+#include <set>
+
 namespace planex2d {
 
     ConstraintSketch &ConstraintSketch::AddExpression(const std::string &text, const std::vector<cs::Node> &nodes, const std::vector<cs::ExpressionName> &names,
@@ -91,7 +93,7 @@ namespace planex2d {
 
     double ConstraintSketch::Value(const std::string &id) {
         if (const std::optional<std::string> chamfer = ReverseOf(id)) {
-            return pending.Flip(*chamfer).value_or(chamfers.at(*chamfer).reverse) ? 1.0 : 0.0;
+            return pending.Flip(*chamfer).value_or(ChamferOf(*chamfer).reverse) ? 1.0 : 0.0;
         }
         if (const std::optional<std::string> pattern = CountOf(id)) {
             if (const std::optional<size_t> n = pending.Count(id))
@@ -109,8 +111,13 @@ namespace planex2d {
     std::vector<std::pair<std::string, double>> ConstraintSketch::Dimensions() {
         Flush();
         std::vector<std::pair<std::string, double>> out;
+        std::set<std::string> following, inCalls;
+        for (const auto &[dimension, others] : followers)
+            following.insert(others.begin(), others.end());
+        for (const auto &[call, members] : cornerCalls)
+            inCalls.insert(members.begin(), members.end());
         for (size_t c = 0; c < s.constraints.size(); ++c)
-            if (sketch::HasValue(s.constraints[c].kind))
+            if (sketch::HasValue(s.constraints[c].kind) && !following.contains(constraintIds[c]))
                 out.push_back({constraintIds[c], Value(constraintIds[c])});
         for (const auto &[id, p] : patterns) {
             out.push_back({id + ".count", Value(id + ".count")});
@@ -118,7 +125,10 @@ namespace planex2d {
                 out.push_back({id + ".count2", Value(id + ".count2")});
         }
         for (const auto &[id, info] : chamfers)
-            out.push_back({id + ".reverse", Value(id + ".reverse")});
+            if (!inCalls.contains(id))
+                out.push_back({id + ".reverse", Value(id + ".reverse")});
+        for (const auto &[call, members] : cornerCalls)
+            out.push_back({call + ".reverse", Value(call + ".reverse")});
         return out;
     }
 
@@ -254,6 +264,10 @@ namespace planex2d {
         std::string text;
         for (const auto &[id, v] : pending.values) {
             change.push_back({DimensionAt(id), v});
+            if (const auto f = followers.find(id); f != followers.end())
+                for (const std::string &other : f->second)
+                    if (const std::optional<size_t> k = book.ConstraintAt(other))
+                        change.push_back({*k, v});
             text += (text.empty() ? "" : ", ") + id + " = " + NumberText(v);
         }
         pending.values.clear();

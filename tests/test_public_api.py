@@ -43,10 +43,12 @@ def _entry(value):
 
 
 def _api():
+    from planex import px3
+
     api = {}
-    for module, names in (("px", px.__all__), ("px.measurements", px.measurements.__all__)):
-        for name in names:
-            obj = getattr(px if module == "px" else px.measurements, name)
+    for module, space in (("px", px), ("px.measurements", px.measurements), ("px3", px3)):
+        for name in space.__all__:
+            obj = getattr(space, name)
             key = module + "." + name
             if inspect.isclass(obj):
                 api[key] = _signature(obj)

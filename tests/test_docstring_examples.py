@@ -8,6 +8,8 @@ import ast
 import json
 import pathlib
 import re
+import sys
+import types
 
 import numpy as np
 import pytest
@@ -115,6 +117,25 @@ SVG = ('<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inksc
        '</svg>')
 
 CONTEXT = [
+    (r"^px3\.(Assembly|Instance)(\.|$)", "plate = px3.Box((0, 0, 0), 40, 40, 5) - px3.Cylinder((20, 20, -1), 3, 7)\n"
+     "plate.id = \"plate\"\nplate.faces(kind=\"cylinder\")[0].id = \"bore\"\nplate.faces.Max(px.z)[0].id = \"top\"\n"
+     "pin = px3.Cylinder((0, 0, 0), 3, 12) + px3.Cylinder((0, 0, 8), 5, 1)\npin.id = \"pin\"\n"
+     "pin.faces(kind=\"cylinder\").Min(px.z)[0].id = \"shaft\"\npin.faces.Min(px.z)[0].id = \"foot\"\n"
+     "pin.faces(kind=\"plane\").Sorted(px.z)[1].id = \"collar\"\n"
+     "long_pin = px3.Cylinder((0, 0, 0), 3, 30)\nlong_pin.faces.Min(px.z)[0].id = \"foot\"\n"
+     "asm = px3.Assembly().Add(plate).Add(pin, id=\"pin1\", at=(20, 20, 9))\nasm.Constrain(\"plate\", px3.Fix)\n"
+     "asm.Constrain(\"pin1.foot\", \"plate.top\", px3.Distance, 2, id=\"height\")\n"),
+    (r"^px3\.Part(\.|$)", "part = px3.Part()\nsk = part.Sketch(px.XY)\nsk.Move((0, 0)).Rectangle(40, 30)\npart.Pad(sk, 8)\n"
+                    "part.Fillet('Pad.1.Edge.1', 1)\ntop = part.Sketch(px.Plane(px.XY, (0, 0, 8)))\n"
+                    "top.Move((15, 10)).Rectangle(10, 10)\nholes = part.QuickSketch(px.Plane(px.XY, (0, 0, 8)))\n"
+                    "holes.Circle((5, 25), 2)\ngroove = part.QuickSketch(px.XZ)\ngroove.Move((38, 2)).Rectangle(4, 4)\n"
+                    "slot = part.QuickSketch(px.XY)\nslot.Move((19, 14)).Rectangle(2, 2)\n"
+                    "path = px.Line((0, 0), (0, 20), plane=px.XZ)\nboss = px3.Box((10, 10, 8), 5, 5, 5)\n"
+                    "envelope = px3.Box((-1, -1, -1), 50, 50, 6)\npart.Use(px.Parameters(th=4))\n"),
+    (r"px3\.Shape\.(Chamfer|Chamfered|Fillet|Filleted)$",
+     "part = px3.Box((0, 0, 0), 10, 20, 5)\n"
+     "edge = min(part.edges, key=lambda e: sum((a - b) ** 2 for a, b in zip(e.center, (5, 0, 5))))\n"),
+    (r"WriteIges$", "part = px3.Box((0, 0, 0), 10, 20, 5)\n"),
     (r"\.(Chamfer|Chamfered|Fillet|Filleted)$", SQUARE),
     (r"px\.(Face|FaceView)\.(Wire|ToOCCWire)$|px\.Shape\.(Face|Wire|Offset)$|px\.(Quick)?Sketch\.(Wire|ToOCCWire)$",
      PLAIN),
@@ -171,11 +192,57 @@ CONTEXT = [
     (r"px\.SymmetricDifference$", "layer1, layer2, layer3 = face, other, px.Circle((5, 0), 2).Face()\n"),
     (r"px\.Unify$", "c = px.Circle((5, 0), 2).Face()\n"),
     (r"px\.Wires$", "edges = [px.Line((0, 0), (2, 0)), px.Line((2, 0), (2, 1)), px.Line((1, -1), (1, 1))]\n"),
-    (r"px\.Pad$", "sketch = px.Sketch()\nsketch.Move((0, 0)).Rectangle(4, 3)\n"),
-    (r"px\.FromStep$", "face.WriteStep('plate.step')\n"),
-    (r"px\.FromBrep$", "face.WriteBrep('plate.brep')\n"),
-    (r"px\.FromOCC$", "occ_face = occ.WorkPlane().Rectangle(2, 1).Face()\nocc_face.WriteStep('bracket.step')\n"),
-    (r"px\.Pocket$", "box = occ.Box((-5, -5, -4), (5, 5, 0))\n"),
+    (r"px3\.Pad$", "sketch = px.Sketch()\nsketch.Move((0, 0)).Rectangle(4, 3)\npipe = px3.Cylinder((0, 0, -5), 2, 20)\ncylinder_face = pipe.faces(kind='cylinder')[0]\nmark = px3.Develop(px.FromPolyline([(0, 0), (1, 0), (1, 2), (0, 2)], closed=True, plane=px.Plane(px.YZ, (2, 0, 0))), cylinder_face)\n"),
+    (r"px3?\.FromStep$", "face.WriteStep('plate.step')\npx3.Box((0, 0, 0), 1, 2, 3).WriteStep('bracket.step')\n"),
+    (r"px3?\.FromBrep$", "face.WriteBrep('plate.brep')\npx3.Box((0, 0, 0), 1, 2, 3).WriteBrep('bracket.brep')\n"),
+    (r"px3?\.FromIges$", "px3.Box((0, 0, 0), 1, 2, 3).WriteIges('bracket.igs')\n"),
+    (r"px3\.Revolve$", "sketch = px.QuickSketch()\nsketch.Move((1, 0)).Rectangle(2, 5)\n"),
+    (r"px3\.RevolvedCut$", "shaft = px3.Cylinder((0, 0, 0), 3, 10)\nring_sketch = px.QuickSketch(px.XZ)\n"
+                      "ring_sketch.Move((2, 4)).Rectangle(1, 2)\n"),
+    (r"px3\.(Shell|Thickness|Draft)$", "box = px3.Box((0, 0, 0), 10, 20, 5)\n"),
+    (r"px3\.(Sweep|SweptCut)$", "path = px.Line((0, 0), (0, 10), plane=px.XZ)\nsketch = px.QuickSketch()\n"
+                               "sketch.Move((-1, 0)).Line((1, 0))\nblock = px3.Box((-5, -5, 0), 10, 10, 10)\n"),
+    (r"px3\.MultiSections$", "bottom = px.Move((0, 0)).Rectangle(10, 10).Face()\n"
+                             "top = px.Move((2, 2), plane=px.Plane(px.XY, (0, 0, 5))).Rectangle(6, 6).Face()\n"),
+    (r"px3\.Hole$", "part = px3.Box((0, 0, 0), 40, 40, 20)\nsketch = px.QuickSketch(px.Plane(px.XY, (0, 0, 20)))\n"
+                    "sketch.Circle((10, 10), 2)\nsketch.Vertex('h1', (25, 10))\nsketch.Vertex('h2', (25, 30))\n"),
+    (r"px3?\.FromOCC$", "occ_face = occ.WorkPlane().Rectangle(2, 1).Face()\nocc_face.WriteStep('bracket.step')\n"),
+    (r"px3\.Pocket$", "box = occ.Box((-5, -5, -4), (5, 5, 0))\npipe = px3.Cylinder((0, 0, -5), 2, 20)\ncylinder_face = pipe.faces(kind='cylinder')[0]\nmark = px3.Develop(px.FromPolyline([(0, 0), (1, 0), (1, 2), (0, 2)], closed=True, plane=px.Plane(px.YZ, (2, 0, 0))), cylinder_face)\npart = pipe\n"),
+    (r"px3\.StackedPrisms$", "bottom = px.Move((0, 0)).Rectangle(10, 5).Face()\ntop = bottom.Translated((0, 0, 1.6e-3))\n"
+                             "sections = [bottom] + [bottom.Translated((0, 0, z)) for z in (0.2e-3, 1.4e-3, 1.6e-3)]\n"
+                             "outline = bottom\n"),
+    (r"px3\.Develop$", "pipe = px3.Cylinder((0, 0, -5), 2, 20)\ndome = px3.Sphere((0, 0, 0), 2)\n"
+                       "sketch = px.QuickSketch(px.Plane(px.YZ, (2, 0, 0)))\nsketch.Move((0, 0)).Line((1, 0)).Line((1, 0.5))\n"),
+    (r"px3\.Projection$", "pipe = px3.Cylinder((0, 0, -5), 2, 20)\n"
+                          "sketch = px.QuickSketch(px.Plane(px.YZ, (5, 0, 0)))\nsketch.Circle((0, 0), 0.5)\n"),
+    (r"px3\.Face$", "skin = px3.Faces((px3.Sphere((0, 0, 0), 5) - px3.Box((-10, -10, 3), 20, 20, 10)).faces(kind='sphere'))\n"
+                    "rim = px.Circle((0, 0), 4, plane=px.Plane(px.XY, (0, 0, 3)))\n"),
+    (r"px3\.Join$", "cap = px3.Faces(px3.Box((0, 0, 0), 10, 10, 10).faces.Max(px.z))\n"
+                    "tube = px3.Faces(px3.Box((0, 0, 0), 10, 10, 10).faces.Max(px.x))\n"),
+    (r"px3\.CloseSurface$", "outline = px.QuickSketch()\noutline.Move((1, 0)).Line((1, 5))\n"),
+    (r"px3\.ThickSurface$", "line = px.QuickSketch()\nline.Move((2, 0)).Line((2, 5))\nskin = px3.Revolve(line, px.V, solid=False)\n"),
+    (r"px3\.Blend$", "low = px3.Box((0, 0, 0), 10, 10, 2)\nhigh = px3.Box((15, 0, -5), 10, 10, 2)\n"
+                     "edge1 = [e for e in low.edges if abs(e.center[0] - 10) < 1e-9 and abs(e.center[2] - 2) < 1e-9][0]\n"
+                     "edge2 = [e for e in high.edges if abs(e.center[0] - 15) < 1e-9 and abs(e.center[2] + 3) < 1e-9][0]\n"
+                     "face1, face2 = low.faces.Max(px.z)[0], high.faces.Max(px.z)[0]\n"
+                     "lower = px.Circle((0, 0), 2)\nupper = px.Circle((0, 0), 1, plane=px.Plane(px.XY, (0, 0, 5)))\n"),
+    (r"px3\.(LinearPattern|CircularPattern)$", "boss = px3.Cylinder((0, 0, 0), 2, 5)\npin = px3.Cylinder((0, 0, 0), 1, 5)\n"
+                                              "bolt = px3.Cylinder((10, 0, 0), 1, 5)\nblade = px3.Box((2, -0.5, 0), 8, 1, 1)\n"),
+    (r"px3\.MergeFaces$", "part = px3.Cylinder((0, 0, 0), 5, 10) + px3.Cylinder((0, 0, 10), 5, 10)\n"
+                           "px3.Box((0, 0, 0), 1, 2, 3).WriteStep('bracket.step')\n"),
+    (r"px3\.RemoveFaces$", "part = px3.Subtract([px3.Unify([px3.Box((0, 0, 0), 10, 10, 2), px3.Box((3, 3, 2), 2, 2, 3)]), "
+                          "px3.Cylinder((8, 8, 0), 1, 2)])\n"
+                          "boss_side = [f for f in part.faces if abs(f.center[0] - 3) < 1e-9 and f.center[2] > 2][0]\n"
+                          "floor = [f for f in part.faces if abs(f.center[2] - 2) < 1e-9]\n"),
+    (r"px3\.Shape\.Measure$", "part = px3.Box((0, 0, 0), 10, 20, 5, id='block')\n"),
+    (r"px3\.(Plot3d|WriteHtml)$", "part = px3.Box((0, 0, 0), 10, 10, 10)\nsketch = px.QuickSketch(px.Plane(px.XY, (0, 0, 10)))\n"
+     "sketch.Move((2, 2)).Rectangle(4, 4)\n"),
+    (r"px3\.(Solid|Face|Edge|Vertex)View\.Measure$", "part = px3.Box((0, 0, 0), 10, 20, 5)\n"),
+    (r"px3\.Shape\.(Split|Trim)$", "part = px3.Box((0, 0, 0), 10, 10, 10)\n"
+                                "skin = px3.Faces(px3.Cylinder((5, 5, -1), 3, 12).faces(kind='cylinder'))\n"),
+    (r"px3\.Shape\.Mirror(ed)?$", "part = px3.Box((1, 0, 0), 1, 1, 1)\nhalf = part\n"),
+    (r"px3\.(Faces|Wires|Shape|SolidView|FaceView|EdgeView|VertexView|Unify|Intersect|Subtract|Glue|Compound)",
+     "box = px3.Box((0, 0, 0), 10, 20, 5)\npart = box\ntop = box.faces.Max(px.z)\nother = px3.Box((20, 0, 0), 1, 1, 1)\n"),
     (r"px\.FromDXF$", "import ezdxf\ndoc = ezdxf.new()\n"
                       "doc.modelspace().add_lwpolyline([(0, 0), (10, 0), (10, 5), (0, 5)], close=True, "
                       "dxfattribs={'layer': 'outline'})\ndoc.saveas('part.dxf')\n"),
@@ -194,6 +261,11 @@ def _examples():
         if name.split(".")[-1].startswith("_"):
             continue
         obj = px
+        if name.startswith("px3."):
+            try:
+                from planex import px3 as obj
+            except ImportError:
+                continue
         try:
             for part in name.split(".")[1:]:
                 obj = getattr(obj, part)
@@ -254,6 +326,10 @@ def _stand_ins(name, owner, used):
           "cutter": px.Line((-1, 2), (12, 2)), "deformableShape": px.DeformableShape(face, 0.5),
           "sk": _sketch(kind), "new_sketch": kind}
     ns["TEMPLATES"] = TEMPLATES
+    if px._occ.loaded:
+        from planex import px3
+
+        ns["px3"] = px3
     ns["dw"] = px.Drawing(_sketch(px.Sketch))
     ns["sh"] = px.Sheet(ns["dw"])
     if owner in ("LineEdge", "ArcEdge", "CircleEdge", "SplineEdge"):
@@ -285,6 +361,11 @@ def test_a_docstring_example_runs(name, lines, tmp_path, monkeypatch):
             pytest.skip(reason)
     if any("(...)" in line for line in lines):
         pytest.skip("the example shows the call's form on a copy, faceView.Copy().X(...)")
+    if name.endswith(("Plot3d", "WriteHtml")):
+        # planex2d-webgpu's viewer waits for a browser to connect
+        viewer = types.ModuleType("planex2d_webgpu")
+        viewer.plot3d = viewer.write_html = lambda *args, **kwargs: None
+        monkeypatch.setitem(sys.modules, "planex2d_webgpu", viewer)
     owner = name.split(".")[1] if name.count(".") >= 2 else ""
     missing = {}
     for k in range(len(lines)):

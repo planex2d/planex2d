@@ -142,3 +142,14 @@ def test_a_plate_without_thin_parts_is_left_as_it_is_quickly():
     assert time.perf_counter() - start < 0.5
     assert len(merged.edges) == len(plate.edges)
     assert area(merged) == pytest.approx(area(plate), rel=1e-12)
+
+
+@pytest.mark.parametrize("width", [0.01, 0.006])
+def test_a_thin_strip_given_to_its_neighbor_ends_square_at_the_neighbors_corners(width):
+    shape = px.Glue([rect(0, 0, 40, 20, "board"), rect(0.005, 2, 29.995, 16, "copper")])
+    merged = shape.Simplified(merge_slivers_thinner=width)
+    copper = next(f for f in merged.faces if f.name == "copper")
+    assert all(type(e).__name__ != "ArcEdge" for e in merged.edges)
+    (x0, y0), (x1, y1) = copper.bounding_box
+    assert (x0, y0, x1, y1) == pytest.approx((0, 2, 30, 18), abs=1e-12)
+    assert copper.mass == pytest.approx(30 * 16, rel=1e-12) and area(merged) == pytest.approx(800, rel=1e-12)

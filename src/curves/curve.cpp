@@ -3,6 +3,8 @@
 
 #include "planex/curves/curve.hpp"
 
+#include "planex/core/vector3.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -404,6 +406,8 @@ namespace planex2d {
                                                                        size_t span, const double &u, size_t kmax);
     template void InsertKnot<double, Vertex>(std::vector<double> &t, std::vector<Vertex> &q, size_t p, const double &u);
     template Vertex Curve<double, Vertex>::At(const double &u, size_t k) const;
+    template void InsertKnot<double, Vector3>(std::vector<double> &t, std::vector<Vector3> &q, size_t p, const double &u);
+    template Vector3 Curve<double, Vector3>::At(const double &u, size_t k) const;
     template Vertex Curve<double, Vertex>::Direction(const double &u) const;
     template double Curve<double, Vertex>::Project(const Vertex &p, std::optional<double> guess) const;
     template double Curve<double, Vertex>::Project(const Vertex &p, const double &ua, const double &ub) const;

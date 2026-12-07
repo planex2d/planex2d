@@ -36,9 +36,11 @@ void AddSketchOCCMethods(py::class_<S> sketch) {
         .def("Project", [](const py::object &self, const py::object &shape, bool construction, const std::optional<std::string> &name,
                            const std::optional<std::string> &id, bool silhouette) {
             S &s = self.cast<S &>();
-            const TopoDS_Shape occ = ShapeArg(shape, "Project");
-            s.AddProjection(silhouette ? Projection{Shadow(occ, s.Axes(), true), {}} : Project(occ, s.Axes(), true), construction, name, "Projection",
-                            UserId(id));
+            const ProjectionInput in = ProjectionInputOf(shape, "Project");
+            Projection p = silhouette ? Projection{Shadow(in.shape, s.Axes(), true), {}} : Project(in.shape, s.Axes(), true);
+            if (!silhouette)
+                p.source = in.source;
+            s.AddProjection(p, construction, name, "Projection", UserId(id));
             return self;
         }, py::arg("shape"), py::pos_only(), py::arg("construction") = true, py::arg("name") = py::none(), py::arg("id") = py::none(),
            py::arg("silhouette") = false,
@@ -47,9 +49,12 @@ void AddSketchOCCMethods(py::class_<S> sketch) {
                  "Add the edges and points of an OCC shape projected straight onto the sketch's plane, fixed where they are.\n\n"
                  "A curve becomes a spline through samples of it, within the spline tolerance. Its elements are "
                  "Projection.N.Edge.X, X the edge's index in shape.edges (the number the webgui shows), and "
-                 "Projection.N.Vertex.X; pieces of one edge Edge.X.1, Edge.X.2.\n\n"
+                 "Projection.N.Vertex.X; an edge or a vertex with a px3 id has that instead (Projection.N.Pad.1.Edge.4); "
+                 "pieces of one edge .1, .2. In a px3.Part's sketch the part's own faces and edges are projected again at "
+                 "each rebuild, keeping their ids (not a silhouette).\n\n"
                  "Args:\n"
-                 "    shape: the OCC shape, or a list of them (one compound: X numbers the edges of the compound).\n"
+                 "    shape: the OCC shape, a px3 shape, part, face or edge, or a list of them (one compound: X numbers the "
+                 "edges of the compound).\n"
                  "    construction: references; False adds drawn edges.\n"
                  "    name: the name of the drawn edges.\n"
                  "    id: replaces Projection.N.\n"
@@ -140,7 +145,13 @@ void AddSketchOCCMethods(py::class_<S> sketch) {
                  "    id: replaces Intersect3d.N.\n\n"
                  "Examples:\n"
                  "    sk.Intersect3d(box)\n"
-                 "    sk.Intersect3d(box, construction=False, name=\"cut\")"));
+                 "    sk.Intersect3d(box, construction=False, name=\"cut\")"))
+        .def("_Reproject", [](S &s, const std::vector<std::pair<std::string, py::object>> &shapes, const std::string &call) {
+            std::vector<std::pair<std::string, Projection>> projections;
+            for (const auto &[scope, shape] : shapes)
+                projections.push_back({scope, Project(ProjectionInputOf(shape, call).shape, s.Axes(), true)});
+            s.Reproject(projections, call);
+        }, py::arg("shapes"), py::arg("call"));
 }
 
 }  // namespace

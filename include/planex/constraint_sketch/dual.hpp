@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 
+#include "planex/core/vector3.hpp"
 #include "planex/core/vertex.hpp"
 
 namespace planex2d::cs {
@@ -150,6 +151,19 @@ namespace planex2d::cs {
         const Dual ct = Cos(t), st = Sin(t);
         return {u.x * ct - u.y * st, u.x * st + u.y * ct};
     }
+    struct DualVector3 {
+        Dual x, y, z;
+    };
+    inline DualVector3 DualOf(const Vector3 &v) { return {Dual(v.x), Dual(v.y), Dual(v.z)}; }
+    inline DualVector3 operator+(const DualVector3 &a, const DualVector3 &b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+    inline DualVector3 operator-(const DualVector3 &a, const DualVector3 &b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+    inline DualVector3 operator*(const DualVector3 &a, const Dual &s) { return {a.x * s, a.y * s, a.z * s}; }
+    inline Dual Dot(const DualVector3 &a, const DualVector3 &b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+    inline DualVector3 Cross(const DualVector3 &a, const DualVector3 &b) {
+        return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+    }
+    inline Dual Norm(const DualVector3 &a) { return Sqrt(Dot(a, a)); }
+
     // the sign of q's value, 1 for 0
     inline double Side(const Dual &q) { return q.v < 0.0 ? -1.0 : 1.0; }
 

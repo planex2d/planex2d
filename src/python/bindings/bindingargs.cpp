@@ -112,6 +112,12 @@ AxisSystem AxesArg(const py::handle &h, const std::string &call) {
         return SharedAxes(h.attr("parts"), call, "compound", "parts");
     if (py::isinstance<py::list>(h) || py::isinstance<py::tuple>(h))
         return SharedAxes(py::reinterpret_borrow<py::iterable>(h), call, "list", "items");
+    if (py::hasattr(h, "_items")) {
+        const py::list items = h.attr("_items");
+        if (items.size() != 1)
+            throw py::value_error(call + ": the selection chooses " + std::to_string(items.size()) + " elements; a plane is one face (or [k] of them)");
+        return AxesArg(items[0], call);
+    }
     throw py::type_error(call + ": plane is a Plane, netgen Axes, a Sketch, Shape, Face, Wire or Compound, a planar OCC shape, or a list of these");
 }
 

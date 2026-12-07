@@ -193,8 +193,11 @@ def _boundary(path, to, ccw, s, plane):
                                    to(el.minor_axis.x, el.minor_axis.y), el.start_param, el.start_param + sweep,
                                    plane=plane))
         elif e.control_points:
+            # ezdxf rounds a SPLINE entity's knots to its knot tolerance (1e-10: 10 decimals); the same edge as a
+            # hatch's boundary, rounded alike, reads as the same curve, which px.Glue then joins
+            knots = [round(k, 10) for k in e.knot_values] or None
             out += _splines(ezdxf.math.BSpline([to(p.x, p.y) for p in e.control_points], order=e.degree + 1,
-                                               knots=e.knot_values or None, weights=e.weights or None), 1.0, plane)
+                                               knots=knots, weights=e.weights or None), 1.0, plane)
         else:
             tangents = [to(*t) for t in (e.start_tangent, e.end_tangent)] if e.start_tangent and e.end_tangent else None
             out += _splines(ezdxf.math.fit_points_to_cad_cv([to(p.x, p.y) for p in e.fit_points], tangents=tangents),
@@ -338,9 +341,9 @@ def FromDXF(path: str | os.PathLike, /, tol: float = 1e-7, layers: list[str] | N
     file does not trim, as slots drawn across it, bounds no face this way: repair it in a sketch (Diagnose, Trim).
 
     The coordinates are scaled to meters (or by scale). Blocks (INSERT) are read as their entities; dimensions and
-    text are not read. The layer becomes the name, the color the col; an ellipse or part of one becomes the exact
-    curve, a rational spline as px.Ellipse makes. A polyline whose width changes along it is read as its line, with a
-    warning.
+    text are not read. The layer becomes the name (none for DXF's default layer 0), the color the col; an ellipse or
+    part of one becomes the exact curve, a rational spline as px.Ellipse makes. A polyline whose width changes along
+    it is read as its line, with a warning.
 
     Args:
         path: the DXF file.
@@ -382,7 +385,9 @@ def FromDXF(path: str | os.PathLike, /, tol: float = 1e-7, layers: list[str] | N
         for ent in (e.virtual_entities() if e.dxftype() == "INSERT" else [e]):
             if layers is not None and ent.dxf.layer not in layers:
                 continue
-            kind, name, col = ent.dxftype(), read_name(ent.dxf.layer), _rgb(ent, doc)
+            # layer 0 is DXF's default layer, where a writer puts what has no layer: no name
+            kind, col = ent.dxftype(), _rgb(ent, doc)
+            name = None if ent.dxf.layer == "0" else read_name(ent.dxf.layer)
             if kind == "HATCH":
                 faces = _hatched(ent, scale, tol, plane)
             elif kind in ("SOLID", "TRACE"):

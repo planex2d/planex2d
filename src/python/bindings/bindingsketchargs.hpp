@@ -385,30 +385,58 @@ inline auto NamingIds(const char *call, R (*f)(S, First, More...)) {
     };
 }
 
+// an id of a wire or of an element with ends names curves, whose corners are taken; a planex Wire or Face its vertices,
+// and a selection that holds curves its points, of which only the corners count (quiet)
 template <class S>
-inline void AddSketchCorners(S &s, const py::handle &at, const std::string &call, std::vector<Vertex> &out) {
-    if (py::hasattr(at, "_items")) {
+inline void AddSketchCorners(S &s, const py::handle &at, const std::string &call, std::vector<Vertex> &out, std::vector<size_t> &curves,
+                             std::vector<Vertex> &quiet) {
+    if (IsA<Wire>(at) || IsA<Face>(at)) {
+        AddSketchCorners(s, at.attr("vertices"), call, quiet, curves, quiet);
+    } else if (py::hasattr(at, "_items")) {
+        std::vector<Vertex> points;
+        const size_t before = curves.size();
         for (const py::handle &x : at.attr("_items"))
-            AddSketchCorners(s, x, call, out);
+            AddSketchCorners(s, x, call, points, curves, quiet);
+        std::vector<Vertex> &to = curves.size() > before ? quiet : out;
+        to.insert(to.end(), points.begin(), points.end());
     } else if (IsRef(at)) {
-        out.push_back(s.Location(RefIn(s, at, call)));
+        const std::string id = RefIn(s, at, call);
+        if (const std::optional<std::vector<size_t>> named = s.CurvesOf(id))
+            curves.insert(curves.end(), named->begin(), named->end());
+        else
+            out.push_back(s.Location(id));
     } else if (IsPointLike(at)) {
         out.push_back(PointArg(s.Axes(), at, call));
     } else if (py::isinstance<py::iterable>(at)) {
         for (const py::handle &x : at)
-            AddSketchCorners(s, x, call, out);
+            AddSketchCorners(s, x, call, out, curves, quiet);
     } else {
-        throw py::type_error(call + ": at is a point id, a sketch point, a point (h, v) or a list of them, not " +
-                             py::str(py::type::handle_of(at).attr("__name__")).cast<std::string>());
+        throw py::type_error(call + ": at is a point id, a sketch point, a point (h, v), an element's or wire's id, a selection or a "
+                             "list of them, not " + py::str(py::type::handle_of(at).attr("__name__")).cast<std::string>());
     }
 }
 template <class S>
 inline std::vector<Vertex> SketchCornerPoints(S &s, const py::handle &at, const std::string &call) {
     Prepare(s, at);
-    std::vector<Vertex> corners;
-    AddSketchCorners(s, at, call, corners);
+    std::vector<Vertex> corners, quiet;
+    std::vector<size_t> curves;
+    AddSketchCorners(s, at, call, corners, curves, quiet);
+    if (!quiet.empty())
+        for (const Vertex &c : s.CornersBetween(s.DrawnCurves()))
+            if (std::any_of(quiet.begin(), quiet.end(), [&](const Vertex &q) { return q.IsClose(c, 1e-9 * std::max(NormInf(c), 1.0)); }))
+                corners.push_back(c);
+    if (!curves.empty()) {
+        std::vector<size_t> once;
+        for (size_t e : curves)
+            if (std::find(once.begin(), once.end(), e) == once.end())
+                once.push_back(e);
+        const std::vector<Vertex> between = s.CornersBetween(once);
+        if (between.empty() && corners.empty())
+            throw py::value_error(call + ": the elements given meet at no corner (tangent joints are none)");
+        corners.insert(corners.end(), between.begin(), between.end());
+    }
     if (corners.empty())
-        throw py::value_error(call + ": no corner given; at is a point id, a point (h, v) or a list of them");
+        throw py::value_error(call + ": no corner given; at is a point id, a point (h, v), an element's or wire's id, or a list of them");
     return corners;
 }
 

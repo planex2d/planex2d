@@ -94,6 +94,39 @@ def pytest_runtest_call(item):
     return (yield from _skip_without_occ())
 
 
+@pytest.fixture(autouse=True)
+def restore_px_config():
+    """every px.config setting as it was before the test: px.config is a class (its metaclass holds the settings), and
+    monkeypatch does not put a class's attribute back"""
+    try:
+        import planex as px
+    except ImportError:
+        yield
+        return
+    names = [n for n in dir(px.config) if not n.startswith("_") and not callable(getattr(px.config, n))]
+    saved = {n: getattr(px.config, n) for n in names}
+    yield
+    for name, value in saved.items():
+        if getattr(px.config, name) != value:
+            setattr(px.config, name, value)
+
+
+
+@pytest.fixture(autouse=True)
+def pre_split_parts_checked(request):
+    """in the px3 tests and their fuzz, OCC's full check of every part a pre-split step changes: a part left invalid that
+    the step's own check let through raises there"""
+    try:
+        from planex._planex import _px3
+    except ImportError:
+        yield
+        return
+    on = request.node.path.name.startswith(("test_px3", "test_fuzz_px3"))
+    _px3._PreSplitCheckParts(on)
+    yield
+    _px3._PreSplitCheckParts(False)
+
+
 @pytest.fixture
 def fuzz_budget(request):
     """this test's share of the fuzz time budget in seconds, and a dict to report how many cases it ran"""

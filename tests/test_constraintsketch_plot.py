@@ -216,3 +216,13 @@ def test_the_signs_between_curves_a_blend_a_spline_and_two_lines():
     matplotlib = pytest.importorskip("matplotlib")
     matplotlib.use("Agg")
     assert sk.Plot(show_constraints=True) is not None
+
+
+def test_show_parent_takes_a_px3_shape_and_part():
+    px3 = pytest.importorskip("planex.px3")
+    box = px3.Box((0, 0, 0), 40, 30, 10)
+    sk = px.QuickSketch(box.faces.Max(px.z)[0]).Circle((10, 10), 3)
+    assert sk.Plot(show_parent=box) is not None
+    part = px3.Part()
+    part.Pad(part.Sketch(px.XY).Move((0, 0)).Rectangle(40, 30), 10)
+    assert sk.Plot(show_parent=part) is not None

@@ -24,6 +24,14 @@ def test_a_planar_face_keeps_its_names_and_properties():
     assert sorted(e.name for e in s.edges if e.name) == ["left"]
 
 
+def test_layer_and_quad_dominated_come_back_from_netgen():
+    plate = px.FromOCC(named_plate())
+    plate.faces[0].layer, plate.faces[0].quad_dominated = 3, True
+    back = px.FromOCC(plate.ToOCCShape())
+    assert [(f.name, f.layer, f.quad_dominated) for f in back.faces] == [("plate", 3, True)]
+    assert all(e.layer is None for e in back.edges)
+
+
 def test_faces_sharing_an_edge_and_holes():
     a = occ.WorkPlane().Rectangle(1, 1).Face()
     a.name = "a"
@@ -46,20 +54,22 @@ def test_a_face_on_a_tilted_plane_and_free_wires():
     assert len(s.faces) == 0 and len(s.edges) == 2 and sum(e.mass for e in s.edges) == pytest.approx(3)
 
 
-def test_reading_a_step_file_keeps_the_names(tmp_path):
+def test_a_file_is_read_by_its_format_not_by_fromocc(tmp_path):
     named_plate().WriteStep(str(tmp_path / "plate.step"))
-    s = px.FromOCC(tmp_path / "plate.step")
+    with pytest.raises(TypeError, match=r"^FromOCC: reads netgen's OCC objects; read a file with px\.FromStep, px\.FromBrep or "
+                                        r"px\.FromIges"):
+        px.FromOCC(tmp_path / "plate.step")
+    s = px.FromStep(tmp_path / "plate.step", scale=1)
     assert s.mass == pytest.approx(2, rel=1e-12) and [f.name for f in s.faces] == ["plate"]
     assert "left" in {e.name for e in s.edges}
 
 
-def test_what_is_not_planar_raises():
-    with pytest.raises(ValueError, match="one plane.*Intersect3d"):
-        px.FromOCC(occ.Box(occ.Pnt(0, 0, 0), occ.Pnt(1, 1, 1)))
+def test_what_is_not_planar_comes_back_as_a_px3_part():
+    px3 = pytest.importorskip("planex.px3")
+    box = px.FromOCC(occ.Box(occ.Pnt(0, 0, 0), occ.Pnt(1, 1, 1)))
+    assert isinstance(box, px3.Shape) and box.mass == pytest.approx(1)
     two = occ.Compound([occ.WorkPlane().Rectangle(1, 1).Face(), occ.WorkPlane(occ.Axes(p=(0, 0, 1), n=occ.Z, h=occ.X)).Rectangle(1, 1).Face()])
-    with pytest.raises(ValueError, match="Intersect3d"):
-        px.FromOCC(two)
+    assert isinstance(px.FromOCC(two), px3.Shape)
     dome = occ.Sphere(occ.Pnt(0, 0, 0), 1) * occ.Box(occ.Pnt(-2, -2, 0), occ.Pnt(2, 2, 2))
     curved = [f for f in dome.faces if abs(f.center.z) > 1e-9][0]
-    with pytest.raises(ValueError, match="curved|one plane"):
-        px.FromOCC(curved)
+    assert px.FromOCC(curved).kind == "face"

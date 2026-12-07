@@ -67,6 +67,9 @@ void BindStep(py::module_ &m) {
         return w.Text();
     }, py::arg("obj"), py::arg("factor"), EXPORT_ARGS,
           "for px.WriteBrep: the BRep text of a planex object, its numbers times factor, as its export with these options has it");
+    py::register_exception<UnreadContent>(m, "_UnreadContent", PyExc_ValueError);
+    m.def("_StepMillimetresPerUnit", [](const std::string &text) { return StepReader(text).MillimetresPerUnit(); }, py::arg("text"),
+          "for px.FromStep through OCC: the millimetres of the length unit the STEP text names");
     m.def("_FromStepText", [](const std::string &text, std::optional<double> unit, std::optional<double> scale) {
         StepReader reader(text);
         const double mm = reader.MillimetresPerUnit();

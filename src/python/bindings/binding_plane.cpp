@@ -102,7 +102,12 @@ void BindPlane(py::module_ &m) {
     py::options options;
     options.disable_function_signatures();
     py::class_<AxisSystem>(m, "Plane", "A plane in 3d for construction: an origin, the h and v directions and the normal, "
-                                       "always right-handed (v = normal x h); its operations give new planes.")
+                                       "always right-handed (v = normal x h); its operations give new planes.\n\n"
+                                       "The named planes, h, v and normal: px.XY and px.Top (1, 0, 0), (0, 1, 0), (0, 0, 1); "
+                                       "px.YZ and px.Right (0, 1, 0), (0, 0, 1), (1, 0, 0); px.ZX (0, 0, 1), (1, 0, 0), "
+                                       "(0, 1, 0); px.XZ and px.Front (1, 0, 0), (0, 0, 1), (0, -1, 0); px.Left (0, -1, 0), "
+                                       "(0, 0, 1), (-1, 0, 0); px.Rear (-1, 0, 0), (0, 0, 1), (0, 1, 0); px.Bottom (1, 0, 0), "
+                                       "(0, -1, 0), (0, 0, -1).")
         .def(py::init([](const py::args &args, const py::kwargs &kw) { return PlaneFrom(args, kw); }),
              "Plane(plane: Plane | None, /, *, origin: Point3 | None = None, axis: Point3 | None = None)\n"
              "Plane(plane: Plane, point: Point3, /, *, origin: Point3 | None = None, axis: Point3 | None = None)\n"
@@ -198,7 +203,8 @@ void BindPlane(py::module_ &m) {
            "Examples:\n"
            "    plane.Mirrored((0, 0, 0), (1, 0, 0))")
         .def("__repr__", [](const AxisSystem &a) {
-            return "Plane(origin=" + Text3(a.Origin()) + ", normal=" + Text3(a.Normal()) + ", axis=" + Text3(a.XDirection()) + ")";
+            return "Plane(origin=" + Text3(a.Origin()) + ", normal=" + Text3(a.Normal()) + ", axis=" + Text3(a.XDirection()) +
+                   ")  # h " + Text3(a.XDirection()) + ", v " + Text3(a.YDirection());
         });
     m.attr("XY") = AxisSystem({0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {1.0, 0.0, 0.0});
     m.attr("YZ") = AxisSystem({0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0});

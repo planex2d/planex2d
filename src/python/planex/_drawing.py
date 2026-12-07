@@ -37,7 +37,17 @@ FILING, BORDER = 20.0, 10.0
 GRID, FIELD = 5.0, 50.0
 LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ"
 # the scales a drawing may take (DIN ISO 5455), largest first
-SCALES = (50, 20, 10, 5, 2, 1, 1 / 2, 1 / 5, 1 / 10, 1 / 20, 1 / 50, 1 / 100, 1 / 200, 1 / 500, 1 / 1000)
+SCALES = (50, 20, 10, 5, 2, 1, 1 / 2, 1 / 5, 1 / 10, 1 / 20, 1 / 50, 1 / 100, 1 / 200, 1 / 500, 1 / 1000, 1 / 2000, 1 / 5000,
+          1 / 10000)
+
+
+def _scales():
+    """the standard scales, then on below 1:10000 as DIN ISO 5455's series goes on: 1:2, 1:5 and 1:10 times a power of
+    ten, down to 1:10**12"""
+    yield from SCALES
+    for power in range(4, 12):
+        for m in (2, 5, 10):
+            yield 1 / (m * 10 ** power)
 # the room for dimensions round a view, in mm on paper: three rows
 MARGIN = dims.FIRST + 2 * dims.ROW + 6.0
 GAP = 12.0
@@ -224,7 +234,14 @@ def _is_solid(obj):
         from netgen.occ import TopoDS_Shape
     except ImportError:
         return False
-    return isinstance(obj, TopoDS_Shape)
+    return isinstance(obj, TopoDS_Shape) or _is_px3(obj)
+
+
+def _is_px3(obj):
+    from . import _planex
+
+    px3 = getattr(_planex, "_px3", None)
+    return px3 is not None and isinstance(obj, px3.Shape)
 
 
 class _Solid:
@@ -232,12 +249,14 @@ class _Solid:
     smooth (narrow, visible only) as polylines in the view's coordinates, and as wires for an exact DXF; a section's cut
     faces as one region (the part cut at the plane, the material behind it kept); a pictorial's shaded triangles"""
 
-    def __init__(self, shape, plane, pictorial, section, hidden):
+    def __init__(self, shape, plane, pictorial, section, hidden, colors=False):
         import planex as px
         from netgen.occ import HalfSpace, Pnt, Vec
 
-        a, b = shape.bounding_box
-        self.size = math.dist((a.x, a.y, a.z), (b.x, b.y, b.z))
+        shape = px._planex._DrawableShape(shape)
+        # OCC's optimal box: netgen's reads a free-form face's whole surface until it is meshed (a close-up of 7e-4 read 103,
+        # and every line then took the first colored edge's color)
+        self.size = math.dist(*px._planex._px3._BoundsOf(shape))
         tol = 2e-4 * self.size
         self.region = None
         if section:
@@ -260,21 +279,24 @@ class _Solid:
         self.visible = runs(self.wires["visible"])
         self.hidden = _hidden_runs(self.wires, tol, 1e-6 * self.size) if hidden and not section and not pictorial else []
         self.smooth = runs(self.wires["smooth"])
-        self.pictorial, self._shape, self._plane = pictorial, shape, plane
+        self.pictorial, self._shape, self._plane, self._colors = pictorial, shape, plane, colors
+        self.visible_cols = _edge_colors(shape, plane, self.visible, tol) if colors else [None] * len(self.visible)
 
     @functools.cached_property
     def shading(self):
-        """the triangles facing the viewer, back to front, and their light; None for a view that is no pictorial"""
+        """the triangles facing the viewer, back to front, their light and their color (a surface's, None for a face of
+        a solid); None for a view that is no pictorial"""
         import planex as px
 
         return px._planex._Shading(self._shape, self._plane, 2e-3 * self.size) if self.pictorial else None
 
     def image(self, pixel):
-        """the pictorial as an image of pixels of size pixel: the light of the nearest face, NaN for none, rows from the
-        top, and its lower left corner"""
+        """the pictorial as an image of pixels of size pixel: the light of the nearest face, NaN for none, its color (its
+        own with colors=True, a surface's pale yellow, NaN for a face of a solid without one), rows from the top, and its
+        lower left corner"""
         import planex as px
 
-        return px._planex._ShadedImage(self._shape, self._plane, 2e-3 * self.size, pixel)
+        return px._planex._ShadedImage(self._shape, self._plane, 2e-3 * self.size, pixel, self._colors)
 
     def strokes(self, mm):
         """the smooth edges, stopped short of the outline, and a section's hatching at 45 degrees, at the scale mm
@@ -285,6 +307,30 @@ class _Solid:
         if self.region is not None:
             out.lines += _hatching(self.region.Polylines(1e-3 * self.size), HATCH * mm)
         return out
+
+
+def _edge_colors(shape, plane, runs, tol):
+    """each run's color: that of the colored edge it lies on at a quarter, half and three quarters of its length (within
+    twice tol, both polylines within tol of their curves), None where none does; a colored edge that only crosses the run
+    in the picture meets it at one of those points at most"""
+    import planex as px
+
+    from ._svg import _along
+
+    wires, cols = px._planex._ColoredEdges(shape, plane)
+    colored = [(np.asarray(run, float), col) for w, col in zip(wires, cols) for e in w.edges for run in e.Wire().Polylines(tol)]
+    out = []
+    for run in runs:
+        probes = [np.asarray(_along(run, f)[0]) for f in (0.25, 0.5, 0.75)]
+        out.append(next((col for pts, col in colored if all(_off(pts, q) <= 2 * tol for q in probes)), None))
+    return out
+
+
+def _off(pts, q):
+    """the distance from q to the polyline"""
+    a, d = pts[:-1], pts[1:] - pts[:-1]
+    t = np.clip(np.einsum("ij,ij->i", q - a, d) / np.maximum(np.einsum("ij,ij->i", d, d), 1e-300), 0.0, 1.0)
+    return float(np.min(np.linalg.norm(a + t[:, None] * d - q, axis=1)))
 
 
 def _hidden_runs(wires, tol, near):
@@ -320,6 +366,16 @@ SHORT, HATCH, CUT_OVER, CUT_END = 1.0, 2.5, 5.0, 6.0
 def _greys(light):
     """a pictorial's face greys (1 white) by how squarely the faces face the light"""
     return np.clip(SHADE * (0.62 + 0.38 * np.asarray(light, float)), 0, 1)
+
+
+def _shades(light, cols):
+    """a pictorial's triangles' colors (r, g, b): grey by their light, a triangle with a color in it as dark as its grey"""
+    lit = np.asarray(light, float)
+    rgb = np.repeat(_greys(lit)[:, None], 3, axis=1)
+    for k, c in enumerate(cols):
+        if c is not None:
+            rgb[k] = np.clip(np.asarray(c) * (0.62 + 0.38 * lit[k]), 0, 1)
+    return rgb
 
 
 def _shortened(run, by):
@@ -388,10 +444,14 @@ class Drawing:
         hidden: False leaves a solid's hidden edges out.
         standard: "DIN" or "ASME", as px.Sheet's, for the drawing on a sheet of its own; on a px.Sheet the sheet's
             counts. Default px.config.drawing_standard.
+        colors: True draws a pictorial in the solid's colors: each face shaded in its col, each visible edge in its
+            col; faces and edges without one as without colors: a face of a solid grey, a face that bounds no solid (a
+            surface) pale yellow, an edge black.
 
     Raises:
         TypeError: sketch is neither a px.Sketch nor an OCC solid; a solid without a plane, or a sketch with one.
-        ValueError: section=True with a sketch or a pictorial; standard is neither "DIN" nor "ASME".
+        ValueError: section=True with a sketch or a pictorial; standard is neither "DIN" nor "ASME"; colors=True for
+            a view that is no pictorial.
 
     Examples:
         dw = px.Drawing(sk, unit=px.mm)
@@ -399,7 +459,7 @@ class Drawing:
     """
 
     def __init__(self, sketch, plane=None, /, unit: float | None = None, names: bool = False, view_name: str | None = None,
-                 section: bool = False, hidden: bool = True, standard: str | None = None):
+                 section: bool = False, hidden: bool = True, standard: str | None = None, colors: bool = False):
         import planex as px
 
         self._standard = None if standard is None else _standard(standard, "Drawing")
@@ -418,12 +478,17 @@ class Drawing:
             if pictorial and section:
                 raise ValueError("Drawing(solid, px.Isometric, section=True): a section is a view along a plane")
             self._plane, self._sketches = plane.plane if pictorial else px.Plane(plane), []
-            self._solid = _Solid(sketch, self._plane, pictorial, section, hidden)
+            self._solid = _Solid(sketch.ToOCCShape() if _is_px3(sketch) else sketch, self._plane, pictorial, section, hidden,
+                                 colors)
             if view_name is None:
                 view_name = plane.name + " view" if pictorial else "Section view" if section else VIEWS.get(_side(self._plane), "Auxiliary view")
         else:
             raise TypeError("Drawing: a px.Sketch (a QuickSketch has no dimensions; px.Sketch(qs, copy=True) converts "
                             "it), or an OCC solid with the plane it is seen along")
+        if colors and not (self._solid is not None and self._solid.pictorial):
+            raise ValueError("Drawing(colors=True): colors are drawn in a pictorial, px.Drawing(solid, px.Isometric, "
+                             "colors=True)")
+        self._colors = colors
         self.unit = px.m if unit is None else float(unit)
         if not self.unit > 0:
             raise ValueError("Drawing: unit is a positive length (px.mm, px.m, ...)")
@@ -594,7 +659,7 @@ class Drawing:
 
         Examples:
             dw.Hide("length")
-            dw.Hide("Fillet.2.r", "Fillet.3.r", "Fillet.4.r").Place("Fillet.1.r", count=4)
+            dw.Hide("w").Place("Fillet.1.r", count=4)
         """
         from ._select import _is_glob
 
@@ -796,6 +861,14 @@ class Drawing:
             out += self._solid.visible
         return out
 
+    def _outline_inks(self):
+        """the color each line of the outline is drawn in: a pictorial's edges in their own with colors=True, else INK"""
+        n = len(self._outline())
+        if not self._colors:
+            return [INK] * n
+        cols = [INK if c is None else c for c in self._solid.visible_cols]
+        return [INK] * (n - len(cols)) + cols
+
     def _drawn_lines(self):
         """the lines the view draws besides its outline: (polyline, hidden), its own and its solid's hidden edges"""
         out = list(self._lines)
@@ -947,6 +1020,21 @@ class Drawing:
 
     def _repr_svg_(self):
         return self.ToSVG()
+
+    def _view_svg(self):
+        """the view alone as SVG text, cropped to what it draws, without the sheet around it"""
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.transforms import Bbox
+
+        fig = Sheet(self, standard=self._standard)._figure()
+        renderer = FigureCanvasAgg(fig).get_renderer()
+        ax = fig.axes[0]
+        boxes = [a.get_window_extent(renderer) for a in (*ax.lines, *ax.images, *ax.collections, *ax.patches, *ax.texts)]
+        drawn = Bbox.union([b for b in boxes if b.width > 0 or b.height > 0])
+        buffer = io.StringIO()
+        fig.savefig(buffer, format="svg", bbox_inches=drawn.transformed(fig.dpi_scale_trans.inverted()).padded(0.04),
+                    metadata={"Date": None})
+        return buffer.getvalue()
 
 
 def _points(outline, strokes, mm, lettering):
@@ -1146,7 +1234,7 @@ class Sheet:
         W, H = self.paper
         area = (FILING, self._footer()[1], W - BORDER, H - BORDER)
         tried = []
-        for ratio in ([self.scale] if self.scale else SCALES):
+        for ratio in ([self.scale] if self.scale else _scales()):
             drawn, boxes, places, paper = self._layout(ratio, lettering)
             shift, papers = self._placed(boxes, places, paper, area)
             tried.append((ratio, drawn, places, paper, shift, papers))
@@ -1185,7 +1273,8 @@ class Sheet:
         return next((t for t, f in zip(tried, inside) if all(ok or k in never for k, ok in enumerate(f))), tried[-1])
 
     def _crowded(self, papers, area, ratio):
-        """warns of a view placed in a zone that runs over the drawing area, or that overlaps another view"""
+        """warns of a view that runs over the drawing area (at the scale given, the smallest scale, or placed in a
+        zone), and of a view placed in a zone that overlaps another view"""
         import planex as px
 
         zones = [z for _, _, z in self._views]
@@ -1195,8 +1284,8 @@ class Sheet:
             d = self._views[k][0]
             return (f"'{d._view_name}'" if d._view_name else f"view {k + 1}") + (f" in zone {zones[k][0]}" if zones[k] else "")
 
-        for k, z in enumerate(zones):
-            if z is not None and not _within(papers[k], area):
+        for k in range(len(zones)):
+            if not _within(papers[k], area):
                 warn(f"Sheet: the {name(k)} runs over the drawing area (inside the frame, above the title block) at "
                      f"{scale}", px.PlanexWarning)
         for j in range(len(zones)):
@@ -1275,13 +1364,14 @@ class Sheet:
                 return np.atleast_2d(np.asarray(pts, float)) * a.paper + o * a.paper + a.shift
 
             if d._solid is not None and d._solid.pictorial:
-                light, low = d._solid.image(1 / (PIXELS * a.paper))
+                light, col, low = d._solid.image(1 / (PIXELS * a.paper))
                 if light.size:
-                    ink.image(light, T(low)[0], T(np.asarray(low) + np.array(light.shape[::-1]) / (PIXELS * a.paper))[0])
+                    ink.image(light, T(low)[0], T(np.asarray(low) + np.array(light.shape[::-1]) / (PIXELS * a.paper))[0],
+                              col)
             for line, hidden in d._drawn_lines():
                 ink.polyline(T(line), NARROW if hidden else WIDE, HIDDEN if hidden else "-")
-            for pts in d._outline():
-                ink.polyline(T(pts), WIDE)
+            for pts, color in zip(d._outline(), d._outline_inks()):
+                ink.polyline(T(pts), WIDE, color=color)
             for s in strokes:
                 ink.strokes(s, T)
         self._sheet(ink, a)
@@ -1536,19 +1626,24 @@ class _Ink:
     def __init__(self, ax, lettering, fmt=dims.Fmt):
         self.ax, self.lettering, self.fmt = ax, lettering, fmt
 
-    def polyline(self, pts, width, style="-"):
+    def polyline(self, pts, width, style="-", color=INK):
         pts = np.atleast_2d(pts)
-        self.ax.plot(pts[:, 0], pts[:, 1], color=INK, lw=_pt(width), linestyle=style, solid_capstyle="butt",
+        self.ax.plot(pts[:, 0], pts[:, 1], color=color, lw=_pt(width), linestyle=style, solid_capstyle="butt",
                      dash_capstyle="butt", solid_joinstyle="round")
 
     def fill(self, pts):
         self.ax.fill(*zip(*pts), color=INK, lw=0)
 
-    def image(self, light, low, high):
-        """a pictorial's faces as an image, grey by how squarely they face the light, clear where there is none"""
+    def image(self, light, low, high, col=None):
+        """a pictorial's faces as an image, grey by how squarely they face the light, clear where there is none; with
+        col, a face with a color in it, as dark as its grey"""
         seen = ~np.isnan(light)
+        lit = np.where(seen, light, 0.0)
         rgba = np.ones(light.shape + (4,))
-        rgba[..., :3] = _greys(np.where(seen, light, 0.0))[..., None]
+        rgba[..., :3] = _greys(lit)[..., None]
+        if col is not None:
+            colored = seen & ~np.isnan(col[..., 0])
+            rgba[colored, :3] = np.clip(col[colored] * (0.62 + 0.38 * lit[colored])[:, None], 0, 1)
         rgba[..., 3] = seen
         x, y = self.ax.get_xlim(), self.ax.get_ylim()
         self.ax.imshow(rgba, extent=(low[0], high[0], low[1], high[1]), origin="upper", interpolation="none")
@@ -1642,7 +1737,7 @@ class _DxfInk(_Ink):
     def model(self, pts):
         return (np.atleast_2d(np.asarray(pts, float)) - self.shift) / self.ratio
 
-    def polyline(self, pts, width, style="-"):
+    def polyline(self, pts, width, style="-", color=INK):
         layer = ("Center" if style in (CENTER, SYMBOL_CENTER) else "Hidden" if style == HIDDEN else
                  "Frame" if width > WIDE else "Visible" if width == WIDE else "Thin")
         self.msp.add_lwpolyline([tuple(p) for p in self.model(pts)], dxfattribs={"layer": layer})

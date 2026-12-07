@@ -87,6 +87,13 @@ namespace planex2d {
         {"symmetric", &AutoConstraint::symmetric},         {"pitch_circle", &AutoConstraint::pitch_circle},
         {"named_helpers", &AutoConstraint::named_helpers}};
 
+    // the tessellation of planex's 3D views, netgen's two values and defaults: the chord error, relative as netgen
+    // takes it, and the most an edge segment turns, in degrees
+    struct Tessellation {
+        double deflection = 0.01;
+        double angle = 28.65;
+    };
+
 }
 
 namespace planex2d::config {
@@ -106,6 +113,8 @@ namespace planex2d::config {
         SplineStyle spline_style = SplineStyle::Quintic;
         // the most edges a notebook picture of an object draws; above it the object shows its text repr
         int max_preview_edges = 5000;
+        // the most edges a notebook picture of a px3.Shape draws (an isometric drawing); above it the part shows its text repr
+        int max_preview_edges_3d = 200;
         // constraint solver: solved when every residual is below solve_tol * the size of the geometry
         double solve_tol = 1e-12;
         // singular values of the constraints' Jacobian below rank_tol * the largest count as zero
@@ -137,9 +146,31 @@ namespace planex2d::config {
         Cleanup pcb_cleanup{.remove_edges_smaller = 1e-5, .close_gaps_smaller = 1e-5, .merge_collinear_closer = 1e-5,
                             .remove_faces_smaller = 5e-8, .merge_small_faces_instead = true, .remove_holes_smaller = 2e-9,
                             .merge_slivers_thinner = 1e-5};
+        // on: px3's Booleans, Glue, Split, Trim and Pocket split the parts' faces on one plane, cylinder, cone, sphere, torus
+        // or free-form surface against each other in planex first, so that OCC has (almost) nothing to intersect there; off:
+        // OCC alone
+        bool occ_fuse_pre_split = true;
+        // on: the faces of a px3 Boolean's result (Unify, Subtract, Intersect, Split's and Trim's pieces) that lie on one surface
+        // and touch are merged into one; off: OCC's faces as they are
+        bool occ_fuse_merge_faces = true;
+        // on: a free-form face lying as a whole on the plane, cylinder, cone, sphere or torus of a face it meets counts as on that
+        // surface (MergeFaces, the merge after px3's Booleans, the pre-split); off: only faces of one description
+        bool occ_recognize_analytic_faces = true;
+        // the cleanup px3's Booleans, Glue and Split give the edges no other face holds where they split the faces on one
+        // plane in planex first: OCC's 1e-7 for edges, gaps and collinear points
+        Cleanup occ_fuse_pre_split_cleanup{.remove_free_edges = false};
         SplineFitter spline_fitter = nullptr;
+        // the tessellation of the 3D views (plot3d)
+        Tessellation tessellation;
+        // on: px3's operations leave the parts they are given as they were: OCC works in its normal mode on planex's copy
+        // of them (OCC's own safe mode, SetNonDestructive, loses faces where the parts share edges); off: OCC works on the
+        // given parts and may change them (tolerances, curves on faces), for batch work that never reuses them
+        bool non_destructive = true;
         // the counters of the auto ids, one per kind ("Sketch", "Shape", "Mirror")
         std::map<std::string, size_t> id_counters;
+        // above 0 while a call runs inside the id= wrapper: what it makes takes no number, what it returns is numbered when
+        // it ends
+        size_t id_pause = 0;
     };
 
     // every extension module has its own copy of a header's inline variables: the OCC module points state at the core
@@ -154,6 +185,10 @@ namespace planex2d {
     // relative to the magnitude S, and at least k * eps: below 1 a length of about 1e-14 is rounding
     inline double Tol(double S) { return config::state->k * config::state->eps * std::max(S, 1.0); }
 
+    // a warning on a worker thread waits here for the thread that started the work, which passes it on after the work: the
+    // handler may need Python's lock, which that thread holds while it waits
+    inline thread_local std::vector<std::string> *heldWarnings = nullptr;
+
     // Warning() << "text": to warning_handler, else to std::cerr, when the statement ends
     struct Warning {
         std::ostringstream text;
@@ -165,7 +200,9 @@ namespace planex2d {
         }
         // a destructor is noexcept unless declared otherwise; the handler may throw
         ~Warning() noexcept(false) {
-            if (config::state->warning_handler)
+            if (heldWarnings)
+                heldWarnings->push_back(text.str());
+            else if (config::state->warning_handler)
                 config::state->warning_handler(text.str());
             else
                 std::cerr << "planex warning: " << text.str() << std::endl;

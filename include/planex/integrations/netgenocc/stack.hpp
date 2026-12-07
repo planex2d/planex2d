@@ -10,6 +10,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <BRepPrimAPI_MakePrism.hxx>
@@ -58,6 +59,8 @@ namespace planex2d {
         std::map<std::array<PointKey, 3>, TopoDS_Edge> edgeAt;
         std::map<PointKey, TopoDS_Vertex> vertexAt;
         std::multimap<PointKey, TopoDS_Edge> edgesFrom;
+        // per edge of the exported shape the OCC edge made of it
+        std::vector<MadeEdge> edgeOf;
     };
 
     Interface InterfaceAt(const Shape &shape, double z, double q, const ArcFit &arcs, const SplineFit &fit, const Cleanup &cleanup);
@@ -121,5 +124,7 @@ namespace planex2d {
     TopoDS_Shape StackedPrisms(const ShapeList &interfaces, const Shape &region, const std::vector<double> &z,
                                const std::vector<std::string> &names, const ArcFit &arcs = config::state->arc_fit,
                                const SplineFit &fit = config::state->spline_fit, const Cleanup &cleanup = config::state->cleanup);
+    TopoDS_Shape StackedPrismsOfSections(const ShapeList &sections, const std::optional<Shape> &region, const std::vector<double> &heights,
+                                         const std::vector<std::string> &names, const ArcFit &arcs, const SplineFit &fit, const Cleanup &cleanup);
 
 }

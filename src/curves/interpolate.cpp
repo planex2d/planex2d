@@ -3,26 +3,51 @@
 
 #include "planex/curves/interpolate.hpp"
 
+#include "planex/core/vector3.hpp"
+
 #ifdef PLANEX_CONSTRAINTS
 #include "planex/constraint_sketch/dual.hpp"
 #endif
 
 namespace planex2d {
 
-    void CheckSpline(const std::vector<Vertex> &pts, const std::map<size_t, Vertex> &tangents, bool periodic, double tol,
+    namespace {
+
+        template <class P>
+        constexpr bool IsSpatial = requires(const P &p) { p.z; };
+
+        template <class P>
+        void CheckFinite(const char *what, const P &p) {
+            if constexpr (IsSpatial<P>)
+                IsFinite(what, {p.x, p.y, p.z});
+            else
+                IsFinite(what, {p.x, p.y});
+        }
+
+        template <class P>
+        std::string CoordinatesText(const P &p) {
+            if constexpr (IsSpatial<P>)
+                return "(" + std::to_string(p.x) + ", " + std::to_string(p.y) + ", " + std::to_string(p.z) + ")";
+            else
+                return "(" + std::to_string(p.x) + ", " + std::to_string(p.y) + ")";
+        }
+
+    }
+
+    template <class P>
+    void CheckSpline(const std::vector<P> &pts, const std::map<size_t, P> &tangents, bool periodic, double tol,
                      const std::map<size_t, TangentSetting<double>> &settings) {
-        const auto point = [](const Vertex &p) { return "(" + std::to_string(p.x) + ", " + std::to_string(p.y) + ")"; };
-        for (const Vertex &p : pts)
-            IsFinite("Spline", {p.x, p.y});
+        for (const P &p : pts)
+            CheckFinite("Spline", p);
         for (const auto &[i, t] : tangents)
-            IsFinite("Spline tangent", {t.x, t.y});
+            CheckFinite("Spline tangent", t);
         if (pts.size() < (periodic ? 3u : 2u))
             throw std::invalid_argument("Spline: " + std::to_string(pts.size()) + " points; a" + (periodic ? " periodic" : "") +
                                         " spline needs at least " + (periodic ? "3" : "2"));
         for (size_t i = 0; i + 1 < pts.size(); ++i)
             if (Norm(pts[i + 1] - pts[i]) <= tol)
                 throw std::invalid_argument("Spline: points " + std::to_string(i) + " and " + std::to_string(i + 1) + " coincide at " +
-                                            point(pts[i]));
+                                            CoordinatesText(pts[i]));
         if (periodic && Norm(pts.back() - pts.front()) <= tol)
             throw std::invalid_argument("Spline: the last point is the first; a periodic spline lists its start once");
         for (const auto &[i, t] : tangents) {
@@ -79,6 +104,19 @@ namespace planex2d {
             b[c] = s * (S(1.0) / a[c][c]);
         }
         return true;
+    }
+
+    template void CheckSpline<Vertex>(const std::vector<Vertex> &pts, const std::map<size_t, Vertex> &tangents, bool periodic, double tol,
+                                      const std::map<size_t, TangentSetting<double>> &settings);
+    template void CheckSpline<Vector3>(const std::vector<Vector3> &pts, const std::map<size_t, Vector3> &tangents, bool periodic, double tol,
+                                       const std::map<size_t, TangentSetting<double>> &settings);
+
+    template <class P>
+    static auto L1(const P &p) {
+        if constexpr (IsSpatial<P>)
+            return AbsOf(p.x) + AbsOf(p.y) + AbsOf(p.z);
+        else
+            return AbsOf(p.x) + AbsOf(p.y);
     }
 
     // OCC's PLib::EvalLagrange, its order of operations kept: the value and first derivative at u of the polynomial of
@@ -146,7 +184,7 @@ namespace planex2d {
                 if (!given[i])
                     continue;
                 const P d = Lagrange(f.params[i], degree, &points[from], &f.params[from]).second;
-                t[i] = t[i] * ((AbsOf(d.x) + AbsOf(d.y)) / (AbsOf(t[i].x) + AbsOf(t[i].y)) * tension[i]);
+                t[i] = t[i] * (L1(d) / L1(t[i]) * tension[i]);
                 if (i != 0)
                     ++from;
                 from = std::min(from, n - 1 - degree);
@@ -227,8 +265,10 @@ namespace planex2d {
         return f;
     }
 
+    // dim unknowns per pole, its coordinates in order
     template <class S, class P>
     struct QuinticSystem {
+        static constexpr size_t dim = IsSpatial<P> ? 3 : 2;
         std::vector<S> params, knots;
         std::vector<size_t> multiplicity;
         size_t poleCount = 0;
@@ -244,36 +284,49 @@ namespace planex2d {
             const std::vector<std::vector<S>> d = BasisDerivatives(knots, 5, span, params[i], k);
             std::vector<S> &row = a.back();
             for (size_t j = 0; j <= 5; ++j) {
-                const size_t c = 2 * (span - 5 + j);
+                const size_t c = dim * (span - 5 + j);
                 row[c] = row[c] + d[k][j] * w.x * S(sign);
                 row[c + 1] = row[c + 1] + d[k][j] * w.y * S(sign);
+                if constexpr (dim == 3)
+                    row[c + 2] = row[c + 2] + d[k][j] * w.z * S(sign);
             }
         }
+        static P Unit(size_t c) {
+            if constexpr (dim == 3)
+                return P{S(c == 0 ? 1.0 : 0.0), S(c == 1 ? 1.0 : 0.0), S(c == 2 ? 1.0 : 0.0)};
+            else
+                return P{S(c == 0 ? 1.0 : 0.0), S(c == 1 ? 1.0 : 0.0)};
+        }
         void Along(size_t i, bool left, size_t k, const P &w, const S &value) {
-            a.emplace_back(2 * poleCount, S(0.0));
+            a.emplace_back(dim * poleCount, S(0.0));
             b.push_back(value);
             Put(i, left, k, w, 1.0);
         }
         void Is(size_t i, bool left, size_t k, const P &v) {
-            Along(i, left, k, P{S(1.0), S(0.0)}, v.x);
-            Along(i, left, k, P{S(0.0), S(1.0)}, v.y);
+            Along(i, left, k, Unit(0), v.x);
+            Along(i, left, k, Unit(1), v.y);
+            if constexpr (dim == 3)
+                Along(i, left, k, Unit(2), v.z);
         }
         void Same(size_t i, bool left, size_t j, bool otherLeft, size_t k, const P &w) {
-            a.emplace_back(2 * poleCount, S(0.0));
+            a.emplace_back(dim * poleCount, S(0.0));
             b.push_back(S(0.0));
             Put(i, left, k, w, 1.0);
             Put(j, otherLeft, k, w, -1.0);
         }
         void Same(size_t i, bool left, size_t j, bool otherLeft, size_t k) {
-            Same(i, left, j, otherLeft, k, P{S(1.0), S(0.0)});
-            Same(i, left, j, otherLeft, k, P{S(0.0), S(1.0)});
+            for (size_t c = 0; c < dim; ++c)
+                Same(i, left, j, otherLeft, k, Unit(c));
         }
         std::vector<P> Solved() {
             if (!SolveDense(a, b))
                 throw std::invalid_argument("Spline: these points and tangents give no spline");
             std::vector<P> poles;
             for (size_t j = 0; j < poleCount; ++j)
-                poles.push_back(P{b[2 * j], b[2 * j + 1]});
+                if constexpr (dim == 3)
+                    poles.push_back(P{b[3 * j], b[3 * j + 1], b[3 * j + 2]});
+                else
+                    poles.push_back(P{b[2 * j], b[2 * j + 1]});
             a.clear();
             b.clear();
             return poles;
@@ -282,14 +335,14 @@ namespace planex2d {
 
     template <class S, class P>
     static std::vector<P> QuinticPoles(QuinticSystem<S, P> &q, const std::vector<P> &points, const std::vector<char> &given,
-                                       const std::vector<P> &direction, const std::vector<S> &speed,
+                                       const std::vector<P> &direction, const std::vector<P> &bends, const std::vector<S> &speed,
                                        const std::vector<TangentSetting<S>> &setting, bool closed) {
         const size_t n = points.size(), last = q.params.size() - 1;
         const P zero = points[0] * S(0.0);
         for (size_t i = 0; i <= last; ++i)
             q.Is(i, i == last, 0, points[i % n]);
         for (size_t i = 0; i < n; ++i) {
-            const P d = direction[i], normal{S(0.0) - d.y, d.x}, derivative = d * speed[i];
+            const P d = direction[i], normal = bends[i], derivative = d * speed[i];
             const std::optional<S> curvature = setting[i].curvature;
             if (!closed && (i == 0 || i == n - 1)) {
                 const size_t at = i == 0 ? 0 : last;
@@ -303,6 +356,8 @@ namespace planex2d {
                 if (curvature) {
                     q.Along(at, left, 2, normal, *curvature * speed[i] * speed[i]);
                     q.Along(at, left, 2, d, S(0.0));
+                    if constexpr (IsSpatial<P>)
+                        q.Along(at, left, 2, Cross(d, normal), S(0.0));
                 } else
                     q.Is(at, left, 3, zero);
                 continue;
@@ -324,14 +379,55 @@ namespace planex2d {
                 if (seam) {
                     q.Along(other, true, 2, normal, across);
                     q.Same(i, false, other, true, 2, d);
+                    if constexpr (IsSpatial<P>)
+                        q.Same(i, false, other, true, 2, Cross(d, normal));
                 }
                 q.Along(i, false, 2, d, S(0.0));
+                if constexpr (IsSpatial<P>)
+                    q.Along(i, false, 2, Cross(d, normal), S(0.0));
             } else if (seam) {
                 q.Same(i, false, other, true, 2);
                 q.Same(i, false, other, true, 3);
             }
         }
         return q.Solved();
+    }
+
+    template <class S, class P>
+    static Curve<S, P> InterpolateQuintic(const std::vector<P> &points, const std::vector<size_t> &tangentAt, const std::vector<P> &tangents,
+                                          const std::vector<TangentSetting<S>> &settings, bool closed);
+
+    // the unit normal a curvature radius bends along: in the plane left of the tangent; in space toward where the spline
+    // without the radius bends there, which a straight point does not have
+    template <class S, class P>
+    static std::vector<P> Bends(const std::vector<P> &points, const std::vector<size_t> &tangentAt, const std::vector<P> &tangents,
+                                const std::vector<TangentSetting<S>> &settings, bool closed, const std::vector<S> &params,
+                                const std::vector<P> &direction, const std::vector<TangentSetting<S>> &setting) {
+        const size_t n = points.size(), last = params.size() - 1;
+        std::vector<P> out(n, points[0] * S(0.0));
+        if constexpr (IsSpatial<P>) {
+            if (std::none_of(setting.begin(), setting.end(), [](const TangentSetting<S> &s) { return s.curvature.has_value(); }))
+                return out;
+            std::vector<TangentSetting<S>> plain = settings;
+            for (TangentSetting<S> &s : plain)
+                s.curvature.reset();
+            const Curve<S, P> without = InterpolateQuintic<S>(points, tangentAt, tangents, plain, closed);
+            for (size_t i = 0; i < n; ++i) {
+                if (!setting[i].curvature)
+                    continue;
+                const S u = params[!closed && i == n - 1 ? last : i];
+                const P speed = without.At(u, 1), bend = without.At(u, 2);
+                const P across = bend - direction[i] * Dot(bend, direction[i]);
+                if (!(Norm(across) / Dot(speed, speed) * (params[last] - params[0]) > 1e-9))
+                    throw std::invalid_argument("Spline: at point " + std::to_string(i) + " the spline runs straight without its curvature "
+                                                "radius, so the radius has no plane to bend in");
+                out[i] = across * (S(1.0) / Norm(across));
+            }
+        } else {
+            for (size_t i = 0; i < n; ++i)
+                out[i] = P{S(0.0) - direction[i].y, direction[i].x};
+        }
+        return out;
     }
 
     template <class S, class P>
@@ -377,7 +473,8 @@ namespace planex2d {
                 f.poles.push_back(points[0] + (points[1] - points[0]) * S((double)j / 5.0));
             return f;
         }
-        f.poles = QuinticPoles(q, points, given, direction, speed, setting, closed);
+        f.poles = QuinticPoles(q, points, given, direction, Bends<S>(points, tangentAt, tangents, settings, closed, q.params, direction, setting),
+                               speed, setting, closed);
         // exact by construction: 5 (q1 - q0) / (u6 - u1) = 5 (q[m-1] - q[m-2]) / (u[m+4] - u[m-1])
         if (closed) {
             const size_t m = f.poles.size();
@@ -468,6 +565,10 @@ namespace planex2d {
     }
 
     template bool SolveDense<double, Vertex>(std::vector<std::vector<double>> a, std::vector<Vertex> &b);
+    template bool SolveDense<double, Vector3>(std::vector<std::vector<double>> a, std::vector<Vector3> &b);
+    template Curve<double, Vector3> Interpolate<double, Vector3>(const std::vector<Vector3> &points, const std::vector<size_t> &tangentAt,
+                                                                 const std::vector<Vector3> &tangents, bool closed, SplineStyle style,
+                                                                 const std::vector<TangentSetting<double>> &settings);
     template Curve<double, Vertex> Interpolate<double, Vertex>(const std::vector<Vertex> &points, const std::vector<size_t> &tangentAt,
                                                                const std::vector<Vertex> &tangents, bool closed, SplineStyle style,
                                                                const std::vector<TangentSetting<double>> &settings);

@@ -18,16 +18,19 @@ namespace planex2d {
                (select.empty() ? "" : "; " + select) + ")";
     }
 
-    void ReportCorners(const std::string &call, size_t done, const std::vector<std::string> &failed) {
+    void ReportCorners(const std::string &call, size_t done, const std::vector<std::string> &failed, const std::vector<std::string> &pairs) {
         if (done == 0) {
             std::string all;
-            for (const std::string &why : failed)
-                all += (all.empty() ? "" : "; ") + why;
+            for (const std::vector<std::string> *list : {&failed, &pairs})
+                for (const std::string &why : *list)
+                    all += (all.empty() ? "" : "; ") + why;
             throw std::invalid_argument(call + ": no corner can be cut: " + all +
                                         "; give corners that are the end of exactly two edges, with a size that fits");
         }
         for (const std::string &why : failed)
             Warning() << call << ": " << why << ", left as it is";
+        for (const std::string &why : pairs)
+            Warning() << call << ": " << why << ", both left as they are";
     }
 
 }

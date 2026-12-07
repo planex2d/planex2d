@@ -50,21 +50,44 @@ def owner(item):
 
 
 def _local(item):
-    """the id within its object: Line.3 of Shape.1.Line.3"""
+    """the id within its object: Line.3 of Shape.1.Line.3, Box.1.Face.6 of a px3.Shape's Shape.1.Box.1.Face.6"""
+    if _is3(item):
+        return item._local
     o = owner(item)
     i = item.id
     return i[len(o.id) + 1:] if o is not None and i.startswith(o.id + ".") else i
 
 
 def _faces_of(edge):
+    if _is_px3(edge):
+        return list(edge.faces)
     o = owner(edge)
     if isinstance(o, px.Shape):
         return [f for f in o.faces if any(e.id == edge.id for e in f.edges)]
     return [o] if isinstance(o, px.Face) else []
 
 
+def _is_px3(item):
+    px3 = getattr(px, "_px3", None)
+    return px3 is not None and isinstance(item, (px3.SolidView, px3.FaceView, px3.EdgeView, px3.VertexView))
+
+
+def _is_edge(item):
+    px3 = getattr(px, "_px3", None)
+    return isinstance(item, px.EdgeView) or (px3 is not None and isinstance(item, px3.EdgeView))
+
+
+def _only_2d(items, call):
+    """a call that measures along 2D edges: px3's elements raise saying so"""
+    if any(_is_px3(i) for i in items):
+        raise TypeError("%s measures along a 2D object's edges; px3's Measure measures its elements and the distance "
+                        "between them" % call)
+
+
 def _outline_of(face):
     """the edges on the face's outer loop, as edges of its object"""
+    if _is_px3(face):
+        return list(face._outer_edges)
     own = owner(face) if isinstance(face, px.FaceView) else face
     edges = list(face.edges)
     if not edges:
@@ -423,6 +446,9 @@ def _point_refs(items, key):
     base, _, part = key.rpartition(".")
     if part not in POINTS or not base:
         return []
+    if items and _is3(items[0]):
+        raise ValueError("%r: a point an id names (.start, .end, .mid, .center) is a sketch's; a px3 part's points are its "
+                         "vertices (part.vertices, edge.vertices) or a place for near=" % key)
     named = lambda i: _names(i, base)
     found = [i for i in items if named(i)]
     if not found and items and owner(items[0]) is not None:
@@ -456,8 +482,24 @@ def _plane(item):
     return item._plane
 
 
+def _is3(item):
+    """a face, edge or vertex of a px3.Shape"""
+    return hasattr(type(item), "_body")
+
+
+class _Coords3(dict):
+    """a px3 element's x, y and z: h and v are coordinates on a sketch's plane"""
+
+    def __missing__(self, key):
+        raise ValueError("%s is a coordinate on a sketch's plane; a px3 part's elements have x, y and z (px.x, px.y, "
+                         "px.z)" % key)
+
+
 def _coords(item):
-    """the center of an element as {h, v, x, y, z}"""
+    """the center of an element as {h, v, x, y, z}; of a px3.Shape's face, edge or vertex {x, y, z}"""
+    if _is3(item):
+        x, y, z = item.center
+        return _Coords3(x=x, y=y, z=z)
     o, u, w = _plane(item)
     if isinstance(item, px.EdgeView):
         e = item.edge
@@ -473,7 +515,19 @@ def _coords(item):
     return {"h": hv[0], "v": hv[1], "x": xyz[0], "y": xyz[1], "z": xyz[2]}
 
 
+def _tolerance(item, center, c):
+    """planex's tolerance k * eps * S for comparing an element's center with c, S the largest coordinate magnitude
+    involved: the center's, c's and, of a px3 element (its center integrated by OCC), its bounding box's"""
+    s = max(abs(c), *(abs(v) for v in center.values()))
+    if _is3(item):
+        lo, hi = item.bounding_box
+        s = max(s, *(abs(v) for v in lo + hi))
+    return px.config.k * px.config.eps * max(1.0, s)
+
+
 def _kind(item):
+    if _is3(item):
+        return item.kind
     if isinstance(item, SketchElement):
         return item.kind
     if isinstance(item, px.EdgeView):
@@ -511,7 +565,7 @@ def _direction(key):
         if key in ("h", "v", "x", "y", "z"):
             return lambda i: _coords(i)[key]
         return lambda i: _measure(i, key)
-    if isinstance(key, Coordinate):
+    if isinstance(key, (Coordinate, Quantity)):
         return key.of
     name = getattr(key, "name", None)
     if type(key).__name__ == "SketchAxis" and name in ("H", "V"):
@@ -533,8 +587,193 @@ def _measure(item, key):
     return value
 
 
+_SIZES = {"length": "edge", "area": "face", "volume": "solid"}
+_ROUND = {"radius": ("arc", "circle", "cylinder", "sphere"), "angle": ("arc", "circle"), "half_angle": ("cone",)}
+
+
+def _family(item):
+    """what an element is: 'edge', 'face', 'solid' or 'vertex'"""
+    if _is3(item):
+        return {"EdgeView": "edge", "FaceView": "face", "SolidView": "solid"}.get(type(item).__name__, "vertex")
+    if isinstance(item, px.EdgeView):
+        return "edge"
+    if isinstance(item, px.FaceView):
+        return "face"
+    return "edge" if isinstance(item, SketchElement) and item.kind != "point" else "vertex"
+
+
+def _quantity(item, name):
+    """the element's measure of that name, None where it has none"""
+    if name in _SIZES:
+        if _family(item) != _SIZES[name]:
+            return None
+        return item.Measure().get("length") if isinstance(item, SketchElement) else item.mass
+    if _kind(item) not in _ROUND[name]:
+        return None
+    if name == "radius" and _family(item) == "edge" and not isinstance(item, SketchElement):
+        return item.radius
+    return item.Measure().get(name)
+
+
+class Quantity:
+    """A measure of an element: px.length (an edge's), px.area (a face's), px.volume (a px3 solid's), px.radius (an arc's
+    or circle's; of a px3 part also a cylinder's or sphere's face), px.angle (an arc's sweep) and px.half_angle (a px3
+    cone's), angles in degrees.
+
+    Compared with a number it gives a Predicate: == within planex's tolerance, !=, <, <=, >, >=; an element without
+    that measure does not meet it. As the key of Min, Max and Sorted it orders by the measure; an element without it
+    raises.
+
+    Examples:
+        shape.edges(kind="circle")[px.radius == 22.5]
+        shape.edges.Max(px.length)
+    """
+
+    def __init__(self, name):
+        self.name = name
+
+    def of(self, item: Any) -> float:
+        """The element's measure.
+
+        Args:
+            item: an edge, face, solid or vertex, or a sketch element.
+
+        Raises:
+            ValueError: the element has no such measure (a line's radius).
+
+        Examples:
+            px.length.of(shape.edges[0])
+        """
+        value = _quantity(item, self.name)
+        if value is None:
+            raise ValueError("%s: the %s %s has none" % (self.name, _kind(item), getattr(item, "id", None) or repr(item)))
+        return value
+
+    def _compare(self, op, c, symbol):
+        def test(i):
+            value = _quantity(i, self.name)
+            return value is not None and op(value, c)
+        return Predicate(test, "%s %s %r" % (self.name, symbol, c))
+
+    def __eq__(self, c):
+        return self._compare(lambda a, b: abs(a - b) <= px.config.k * px.config.eps * max(1.0, abs(b)), c, "==")
+
+    def __ne__(self, c):
+        return self._compare(lambda a, b: abs(a - b) > px.config.k * px.config.eps * max(1.0, abs(b)), c, "!=")
+
+    def __lt__(self, c):
+        return self._compare(lambda a, b: a < b, c, "<")
+
+    def __le__(self, c):
+        return self._compare(lambda a, b: a <= b, c, "<=")
+
+    def __gt__(self, c):
+        return self._compare(lambda a, b: a > b, c, ">")
+
+    def __ge__(self, c):
+        return self._compare(lambda a, b: a >= b, c, ">=")
+
+    __hash__ = object.__hash__
+
+    def __repr__(self):
+        return "px." + self.name
+
+
+def _vector(item, name):
+    """the element's normal (a planar face's, outward), direction (a line edge's) or axis (a round face's, an arc's or
+    a circle's) in 3d, None where it has none"""
+    if _is3(item):
+        value = item.Measure().get(name)
+        return value[1] if name == "axis" and value is not None else value
+    if not isinstance(item, (px.EdgeView, px.FaceView)):
+        return None
+    _, u, w = _plane(item)
+    kind = _kind(item)
+    if name == "direction":
+        if kind != "line":
+            return None
+        t = item.TangentAt(0)
+        return tuple(t.x * u[k] + t.y * w[k] for k in range(3))
+    if kind not in (("face",) if name == "normal" else ("arc", "circle")):
+        return None
+    return (u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0])
+
+
+def _unit(v, plane=None):
+    """a direction as a unit (x, y, z); (h, v) in the plane"""
+    if len(v) == 2 and plane is not None:
+        _, u, w = plane
+        v = tuple(v[0] * u[k] + v[1] * w[k] for k in range(3))
+    n = math.sqrt(sum(c * c for c in v))
+    if not n > 0.0:
+        raise ValueError("a direction has a length: %r" % (tuple(v),))
+    return tuple(c / n for c in v)
+
+
+class Direction:
+    """How an element points: px.normal (a planar face's outward normal; the sense counts), px.direction (a line edge's)
+    and px.axis (a cylinder's, cone's, arc's or circle's), both either sense.
+
+    Compared with a direction (x, y, z) by == it gives a Predicate: the element points along it within planex's
+    tolerance; != the opposite. An element without one does not meet it.
+
+    Examples:
+        part.faces[px.normal == px.Z]
+        part.edges[px.direction == px.X]
+    """
+
+    def __init__(self, name):
+        self.name = name
+
+    def of(self, item: Any) -> tuple:
+        """The element's direction as a unit (x, y, z).
+
+        Args:
+            item: a face or edge of a 2D object or a px3 part.
+
+        Raises:
+            ValueError: the element has none (a cylinder's normal).
+
+        Examples:
+            px.normal.of(part.faces[0])
+        """
+        value = _vector(item, self.name)
+        if value is None:
+            raise ValueError("%s: the %s %s has none" % (self.name, _kind(item), getattr(item, "id", None) or repr(item)))
+        return _unit(value)
+
+    def _along(self, item, d):
+        value = _vector(item, self.name)
+        if value is None:
+            return None
+        a, b = _unit(value), _unit(d, None if _is3(item) else _plane(item))
+        cross = math.dist((0.0, 0.0, 0.0), (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]))
+        dot = sum(a[k] * b[k] for k in range(3))
+        return cross <= px.config.k * px.config.eps and (dot > 0.0 or self.name != "normal")
+
+    def __eq__(self, d):
+        return Predicate(lambda i: self._along(i, d) is True, "%s == %r" % (self.name, tuple(d)))
+
+    def __ne__(self, d):
+        return Predicate(lambda i: self._along(i, d) is False, "%s != %r" % (self.name, tuple(d)))
+
+    __hash__ = object.__hash__
+
+    def __repr__(self):
+        return "px." + self.name
+
+
+def size_hint(self, name):
+    """an object's size is mass: length, area and volume name it"""
+    if name in _SIZES:
+        raise AttributeError("'%s' object has no attribute '%s': its size (length, area or volume) is .mass, its "
+                             "measures Measure()" % (type(self).__name__, name))
+    raise AttributeError("'%s' object has no attribute '%s'" % (type(self).__name__, name))
+
+
 class Predicate:
-    """A condition on an element, made by comparing px.x, px.y, px.z, px.h or px.v with a number.
+    """A condition on an element, made by comparing px.x, px.y, px.z, px.h, px.v or a measure (px.length, px.radius, ...)
+    with a number.
 
     & (and), | (or) and ~ (not) combine conditions; selection[condition] keeps the elements that meet it; calling it
     with an element tests it.
@@ -564,10 +803,12 @@ class Predicate:
 
 
 class Coordinate:
-    """A coordinate of an element's center: px.x, px.y, px.z in 3d, px.h, px.v in its plane.
+    """A coordinate of an element's center: px.x, px.y, px.z in 3d, px.h, px.v in its plane (a sketch's or a 2D
+    object's; a px3 part's elements have x, y and z only).
 
-    Compared with a number (<, <=, >, >=) it gives a Predicate; as the key of Min, Max and Sorted it orders by the
-    coordinate. The center of an arc or circle is its circle's center, of another edge its midpoint along it, of a
+    Compared with a number (<, <=, >, >=) it gives a Predicate; a center within planex's tolerance of the number lies on
+    it (> leaves it out, >= keeps it), as a px3 element's center comes from OCC's integration (an axis at x = 0 may read
+    1e-14). As the key of Min, Max and Sorted it orders by the coordinate. The center of an arc or circle is its circle's center, of another edge its midpoint along it, of a
     face its centroid, of a vertex its point.
 
     Examples:
@@ -590,31 +831,38 @@ class Coordinate:
         return _coords(item)[self.name]
 
     def _compare(self, op, c, symbol):
-        return Predicate(lambda i: op(self.of(i), c), "%s %s %r" % (self.name, symbol, c))
+        def test(item):
+            center = _coords(item)
+            return op(center[self.name], c, _tolerance(item, center, c))
+
+        return Predicate(test, "%s %s %r" % (self.name, symbol, c))
 
     def __lt__(self, c):
-        return self._compare(lambda a, b: a < b, c, "<")
+        return self._compare(lambda a, b, tol: a < b - tol, c, "<")
 
     def __le__(self, c):
-        return self._compare(lambda a, b: a <= b, c, "<=")
+        return self._compare(lambda a, b, tol: a <= b + tol, c, "<=")
 
     def __gt__(self, c):
-        return self._compare(lambda a, b: a > b, c, ">")
+        return self._compare(lambda a, b, tol: a > b + tol, c, ">")
 
     def __ge__(self, c):
-        return self._compare(lambda a, b: a >= b, c, ">=")
+        return self._compare(lambda a, b, tol: a >= b - tol, c, ">=")
 
     def __repr__(self):
         return "px." + self.name
 
 
 def _names(item, key):
-    """key is the item's id, or its id in its object; a sketch element's exactly (Line.1 is not LinearPattern.1.Line.1)"""
+    """key is the item's id, or its id in its object; a sketch element's and a px3 element's exactly (Line.1 is not
+    LinearPattern.1.Line.1, top is not pair.2.top)"""
     i = item.id
     if i == key:
         return True
     if isinstance(item, SketchElement):
         return item.local == key or getattr(item, "ref", None) == key
+    if _is3(item):
+        return item._local == key
     return i.endswith("." + key)
 
 
@@ -673,11 +921,18 @@ def _matches(item, key):
     if _is_glob(key):
         local = item.local if isinstance(item, SketchElement) else _local(item)
         return bool(_glob(key).fullmatch(i) or (local and _glob(key).fullmatch(local)))
-    within = isinstance(item, SketchElement) and item.local.startswith(key + ".")
+    within = (isinstance(item, SketchElement) and item.local.startswith(key + ".")) or (_is3(item) and item._local.startswith(key + "."))
     return _names(item, key) or i.startswith(key + ".") or within
 
 
 NEAR = ("near", "nearh", "nearv", "nearx", "neary", "nearz")
+
+
+def _name_hint(key, items):
+    """a plain string matches ids only: when it is a name here, the error says so"""
+    if any(getattr(i, "name", None) == key for i in items):
+        return "; %r is a name: choose it with name=%r" % (key, key)
+    return ""
 
 
 def _propagated(among, chosen, propagate):
@@ -687,13 +942,13 @@ def _propagated(among, chosen, propagate):
         return chosen
     if not isinstance(propagate, px.Constraint) or propagate not in (px.Coincident, px.Tangent, px.Curvature):
         raise ValueError("selection(propagate=%r): px.Minimal, px.Coincident, px.Tangent or px.Curvature" % (propagate,))
+    out = _propagated3(among, list(chosen), propagate)
     groups = {}
     for i in among:
         if isinstance(i, px.EdgeView):
             groups.setdefault(False, []).append(i)
         elif isinstance(i, SketchElement) and not isinstance(i, SketchPoint):
             groups.setdefault(bool(i.construction), []).append(i)
-    out = list(chosen)
     taken = {id(i) for i in out}
     for group in groups.values():
         index = {id(i): k for k, i in enumerate(group)}
@@ -708,12 +963,45 @@ def _propagated(among, chosen, propagate):
     return out
 
 
+def _propagated3(among, chosen, propagate):
+    """chosen and the faces or edges of their px3.Shape among the others that continue them across shared edges or
+    vertices with propagate's continuity"""
+    groups = {}
+    for i in among:
+        if _is3(i) and type(i).__name__ in ("FaceView", "EdgeView"):
+            groups.setdefault((id(i._body), type(i)), []).append(i)
+    out = list(chosen)
+    taken = {(id(i._body), type(i), i._index) for i in out if _is3(i)}
+    for (_, kind), group in groups.items():
+        seeds = [i._index for i in chosen if _is3(i) and type(i) is kind and i._body is group[0]._body]
+        if not seeds:
+            continue
+        by_index = {i._index: i for i in group}
+        word = "face" if kind.__name__ == "FaceView" else "edge"
+        for k in group[0]._body._Propagated(word, seeds, propagate, sorted(by_index)):
+            key = (id(group[0]._body), kind, k)
+            if k in by_index and key not in taken:
+                taken.add(key)
+                out.append(by_index[k])
+    return out
+
+
+
+def _key(item):
+    """what makes two items the same element: a px3 part itself, else its id within its object"""
+    if _is3(item):
+        return item
+    o = owner(item)
+    return type(item).__name__, getattr(item, "id", None), id(o) if o is not None else None
+
+
 class Selection:
     """Elements of an object, chosen: edges, faces, vertices, sketch elements and points.
 
     obj(...), obj.edges(...), obj.faces(...), obj.vertices(...) and sk(...) make one; calling it chooses further
-    (see __call__); [] takes an index, a slice, a list of indices or a condition (px.x > 5, combined with & | ~).
-    Setting a property (name, maxh, col, ...) sets it on every element; reading it gives the value they share, None if
+    (see __call__); [] takes an index, a slice, a list of indices or a condition (px.x > 5, combined with & | ~);
+    a + b takes the elements of both, a - b those of a not in b; Measure(at=) of several edges and Hausdorff measure
+    along a 2D object's edges, not px3's. Setting a property (name, maxh, col, ...) sets it on every element; reading it gives the value they share, None if
     they differ.
 
     Args:
@@ -739,6 +1027,36 @@ class Selection:
     def __repr__(self):
         return "Selection([%s])" % ", ".join(i.id for i in self._items)
 
+    def __add__(self, other: Any) -> Selection:
+        """The elements of this selection and then those of other, each once.
+
+        Args:
+            other: a selection, an element or a list of elements.
+
+        Examples:
+            block.edges(near=(35, 0, 14)) + block.edges(near=(-35, 0, 14))
+        """
+        others = other if isinstance(other, (Selection, list, tuple)) else [other]
+        seen, out = set(), []
+        for i in [*self._items, *others]:
+            if _key(i) not in seen:
+                seen.add(_key(i))
+                out.append(i)
+        return Selection(out)
+
+    def __sub__(self, other: Any) -> Selection:
+        """The elements of this selection that are not in other.
+
+        Args:
+            other: a selection, an element or a list of elements.
+
+        Examples:
+            box.faces - box.faces(top, propagate=px.Tangent)
+        """
+        others = other if isinstance(other, (Selection, list, tuple)) else [other]
+        drop = {_key(i) for i in others}
+        return Selection(i for i in self._items if _key(i) not in drop)
+
     def __getitem__(self, k):
         if isinstance(k, Predicate):
             return Selection(i for i in self._items if k(i))
@@ -755,11 +1073,13 @@ class Selection:
         Args:
             keys: what to keep: an index or a list of indices; an id ("Line.3", "Shape.1.Line.3"; a negative number
                 counts from the end, "Line.-1"), which also names what lies under it; a glob ("Line.*", "**.end": *
-                one part, ** any number); a point an element's id names ("Line.3.end", "Line.3.mid", "Arc.2.center");
-                or an element. Several keys keep the elements of each, once.
+                one part, ** any number); a point an element's id names in a sketch or a 2D object ("Line.3.end",
+                "Line.3.mid", "Arc.2.center");
+                an element, or a selection of elements. Several keys keep the elements of each, once.
             name: keeps the elements with this name; several joined by | ("web|flange").
             kind: keeps the elements of this kind: "line", "arc", "circle", "spline", "bspline", "face", "vertex",
-                "point"; several joined by | ("arc|circle").
+                "point"; a px3.Shape's faces by surface ("plane", "cylinder", "cone", ...) and edges by curve ("line",
+                "circle", "arc", "ellipse", ...); several joined by | ("arc|circle").
             near: near=point keeps the element nearest to the point ((h, v), (x, y, z), or the center of an element or
                 a one-element selection): its distance to the element itself, so a line through the point is at 0 and
                 an arc at its distance from the arc, not from its circle's center; of elements equally near, the one
@@ -770,7 +1090,9 @@ class Selection:
                 px.Curvature adds the edges of this selection that continue them across their ends, meeting there
                 (tangentially, with equal curvature too: directions within 1e-9 rad, curvatures within 1e-9
                 relative), up to where two or more would (a branch). A sketch's construction elements continue
-                construction elements only.
+                construction elements only. A px3.Shape's faces continue across shared edges and its edges across
+                vertices, by OCC's stored continuity where an edge has one, else measured (normals or directions
+                within 1e-4 rad, curvatures within 1e-4 relative).
 
         Raises:
             ValueError: an id names no element here (the error names the closest ids), a negative number is out of
@@ -785,6 +1107,7 @@ class Selection:
         if unknown:
             raise TypeError("selection: unknown keyword %s (name=, kind=, %s)" % (", ".join(sorted(unknown)), ", ".join(NEAR)))
         items = self._items
+        keys = [k for key in keys for k in (key if isinstance(key, Selection) else [key])]
         if keys:
             picked = []
             for key in keys:
@@ -797,7 +1120,7 @@ class Selection:
                         key = _from_end(key, items)
                     hits = [i for i in items if _matches(i, key)] or (_point_refs(items, key) if isinstance(key, str) and not _is_glob(key) else [])
                     if not hits and isinstance(key, str) and not _is_glob(key):
-                        raise ValueError("no element %r here%s" % (key, _did_you_mean(key, items)))
+                        raise ValueError("no element %r here%s%s" % (key, _did_you_mean(key, items), _name_hint(key, items)))
                     picked.extend(hits)
             items = list({id(i): i for i in picked}.values())
         if name is not None:
@@ -833,7 +1156,7 @@ class Selection:
             items = [next((i for i in tied if _kind(i) not in ("point", "vertex")), tied[0])]
         return Selection(_propagated(self._items, items, propagate))
 
-    def Min(self, key: str | Coordinate | Any) -> Selection:
+    def Min(self, key: str | Coordinate | Quantity | Any) -> Selection:
         """The element with the smallest value of key, as a selection of one (none if it is empty).
 
         Args:
@@ -845,7 +1168,7 @@ class Selection:
         """
         return self.Sorted(key)[0:1]
 
-    def Max(self, key: str | Coordinate | Any) -> Selection:
+    def Max(self, key: str | Coordinate | Quantity | Any) -> Selection:
         """The element with the largest value of key, as a selection of one (none if it is empty).
 
         Args:
@@ -857,12 +1180,14 @@ class Selection:
         """
         return self.Sorted(key, reverse=True)[0:1]
 
-    def Sorted(self, key: str | Coordinate | Any, reverse: bool = False) -> Selection:
+    def Sorted(self, key: str | Coordinate | Quantity | Any, reverse: bool = False) -> Selection:
         """The elements sorted by key, smallest first.
 
         Args:
-            key: a measure ("length", "area", "radius", or another key of Measure()), a coordinate of the center
-                ("h", "v", "x", "y", "z", px.x, px.h, ...), an axis (px.X, the sketch's H or V, netgen's X), or a
+            key: a measure (px.length, px.area, px.radius, ..., or "length", "area", "radius" or another key of
+                Measure()), a coordinate of the center
+                ("h", "v", "x", "y", "z", px.x, px.h, ...; h and v not for a px3 part), an axis (px.X, the sketch's H
+                or V, netgen's X), or a
                 direction: the center's component along (dh, dv) in the plane or (dx, dy, dz) in 3d.
             reverse: True sorts largest first.
 
@@ -893,7 +1218,7 @@ class Selection:
     @property
     def faces(self) -> Selection:
         """The faces the selected edges bound and the selected faces themselves, each once."""
-        return self._union(f for i in self._items for f in (_faces_of(i) if isinstance(i, px.EdgeView) else [i]))
+        return self._union(f for i in self._items for f in (_faces_of(i) if _is_edge(i) else [i]))
 
     @property
     def edges(self) -> Selection:
@@ -904,7 +1229,7 @@ class Selection:
     def _edges_of(item):
         if isinstance(item, SketchElement) and item.kind == "point":
             raise TypeError("edges: %s is a point, it has no edges; select the lines, arcs, circles or splines" % item.id)
-        return [item] if isinstance(item, (px.EdgeView, SketchElement)) else item.edges
+        return [item] if isinstance(item, SketchElement) or _is_edge(item) else item.edges
 
     @property
     def outline(self) -> Selection:
@@ -973,12 +1298,14 @@ class Selection:
 
         Raises:
             ValueError: the selection does not hold exactly one element (with at=: its edges do not form one chain).
+            TypeError: at= with several px3 edges (a 2D chain's measure).
 
         Examples:
             shape.edges("Line.3").Measure()
             face.edges(near=(2, 0), propagate=px.Tangent).Measure(at=5.0)
         """
         if kwargs.get("at") is not None and len(self._items) > 1 and not args and set(kwargs) == {"at"}:
+            _only_2d(self._items, "Measure(at=) of several edges")
             items = self._items
             found = px._MeasureAt(self._edge_parts("Measure"), kwargs["at"])
             found["edge"] = items[found["edge"]]
@@ -1057,6 +1384,21 @@ for _field in FIELDS + ("quad_dominated",):
     setattr(Selection, _field, _selection_property(_field))
 
 
+def _selection_id(self):
+    return self._items[0].id if len(self._items) == 1 else None
+
+
+def _set_selection_id(self, value):
+    if len(self._items) != 1:
+        raise ValueError("id = %r: an id names one element, the selection has %d: choose one, e.g. selection[0]"
+                         % (value, len(self._items)))
+    self._items[0].id = value
+
+
+Selection.id = property(_selection_id, _set_selection_id, doc="id: str | None\n\nThe id of its one element, None for "
+                        "none or several; set it on a selection of one element (an id names one element).")
+
+
 def select(items):
     return Selection(items)
 
@@ -1122,7 +1464,9 @@ def add_selectors():
         view.Max = lambda self, key: Selection(list(self)).Max(key)
         view.Sorted = lambda self, key, reverse=False: Selection(list(self)).Sorted(key, reverse)
         view.Copy = lambda self: Selection(list(self)).Copy()
-        for method in ("Min", "Max", "Sorted", "Copy"):
+        view.__sub__ = lambda self, other: Selection(list(self)) - other
+        view.__add__ = lambda self, other: Selection(list(self)) + other
+        for method in ("Min", "Max", "Sorted", "Copy", "__sub__", "__add__"):
             getattr(view, method).__doc__ = getattr(Selection, method).__doc__
         view.__copy__ = lambda self: self.Copy()
         view.__deepcopy__ = lambda self, memo: self.Copy()
@@ -1211,15 +1555,15 @@ def _within(id, obj, rest):
         part = _found(id, _with_id(prefix, obj.parts), prefix)
         if part is not None:
             return _within(id, part, rest[k:])
-    raise ValueError("Find(%r): no object has that id (an auto id is given when it is first asked for)" % id)
+    raise ValueError("Find(%r): no object has that id" % id)
 
 
 def Find(id: str) -> Any:
     """The object with this id, or the elements the rest of the id names in it.
 
-    Only ids already given are found: an auto id is given when it is first asked for, a sketch's when it is made. A
-    part of a compound is named by the compound's id, then the part's ("both.plate", "both.plate.Line.2"); a plain id
-    names the object outside any compound, else the one part that has it.
+    Every object alive is found by its id (an auto id is given when the object is made). A part of a compound is named
+    by the compound's id, then the part's ("both.plate", "both.plate.Line.2"); a plain id names the object outside any
+    compound, else the one part that has it.
 
     Args:
         id: the id: an object's ("Sketch.1"), or an object's and an element's in it ("Sketch.1.Line.5").
@@ -1245,5 +1589,5 @@ def Find(id: str) -> Any:
         obj = _found(id, outside or found, prefix)
         if obj is not None:
             return _within(id, obj, parts[k:])
-    raise ValueError("Find(%r): no object has that id (an auto id is given when it is first asked for)" % id)
+    raise ValueError("Find(%r): no object has that id" % id)
 

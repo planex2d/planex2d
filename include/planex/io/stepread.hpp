@@ -133,14 +133,14 @@ namespace planex2d {
         AxisSystem PlaneOf(size_t id) const {
             const StepRecord &plane = Only(id);
             if (plane.type != "PLANE")
-                Fail("a face lies on a " + plane.type + ", not a plane" + readsCurvedShapes);
+                Unread("FromStep", "a face lies on a " + plane.type + ", not a plane");
             const auto [o, n, x] = Placement(Ref(plane.params[1]));
             return AxisSystem(o, n, x);
         }
         Vertex InPlane(const Vector3 &p) const {
             const double off = Dot(p - axes.Origin(), axes.Normal());
             if (std::abs(off) > PlaneSlack(axes, p))
-                Fail("a point lies " + NumberText(std::abs(off)) + " off the plane of its part" + readsCurvedShapes);
+                Unread("FromStep", "a point lies " + NumberText(std::abs(off)) + " off the plane of its part");
             return axes.ToHV(p);
         }
 

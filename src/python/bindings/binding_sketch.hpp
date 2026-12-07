@@ -219,6 +219,20 @@ inline void BindSketchElements(py::class_<S> &sketch) {
         }, py::arg("l"), py::arg("w"), ref, SketchRectangleDoc(sk))
         .def("Rectangle", &SketchRectangleCorners<S>, ref, "")
         .def("RectangleC", &SketchRectangleC<S>, ref, SketchRectangleCDoc(sk))
+        .def("_SetPlane", [](S &s, const AxisSystem &to) -> S & { return s.SetAxes(to), s; }, py::arg("to"), ref)
+        .def_property_readonly("_state", [](const S &s) {
+            const AxisSystem &a = s.Axes();
+            return py::make_tuple(s.ElementCount(), s.Geometry().values, Tuple3(a.Origin()), Tuple3(a.Normal()), Tuple3(a.XDirection()));
+        })
+        .def_property_readonly("_projections", [](const S &s) {
+            py::list out;
+            for (const auto &[scope, source] : s.ProjectionSources())
+                if (s.Book().idsUnder.contains(scope))
+                    out.append(py::make_tuple(scope, source.owner, source.ids));
+            return out;
+        })
+        .def("_RenameProjectionOwner", &S::RenameProjectionOwner, py::arg("old"), py::arg("new"))
+        .def("_Restore", [](S &s, const S &saved) { s = saved; }, py::arg("saved"))
         .def("Add", [](S &s, const py::object &geometry) -> S & {
             Wire w = OneGeometry(geometry, "Add");
             w = s.InSketchAxes(std::move(w), "Add");

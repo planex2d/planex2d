@@ -3,8 +3,10 @@
 
 #include "planex/shape/shapeops.hpp"
 
+#include <algorithm>
 #include <map>
 #include <stdexcept>
+#include <variant>
 
 namespace planex2d {
 
@@ -663,6 +665,58 @@ namespace planex2d {
         return thin;
     }
 
+    // a thin part of a face ends square where it meets a wider part at a corner of the face: the opening leaves an arc of the
+    // half width from that corner to the face's edge across. The piece then takes what lies between the arc and the straight
+    // cut from the corner to its foot on that edge on its own side (the arc may bulge past the cut) and leaves what lies on
+    // the other side to the face (else the face that takes the thin part gets an arc there and reaches past its own corner)
+    static Face SquaredEnds(const Face &piece, const Face &face, const Properties &mark, double width) {
+        // the arc touches the face's edge at the corner, where their intersection is good to about the root of the rounding
+        const double near = 1e-6 * width;
+        const Wire &edges = face.Edges();
+        ShapeList added{Shape(piece)}, left;
+        for (const Edge &e : piece.Edges()) {
+            if (PropsOf(e) != mark || !std::holds_alternative<Arc>(e))
+                continue;
+            for (bool atEnd : {false, true}) {
+                const Vertex c = atEnd ? EndOf(e) : StartOf(e), a = atEnd ? StartOf(e) : EndOf(e);
+                if (std::none_of(edges.begin(), edges.end(), [&](const Edge &x) { return StartOf(x).IsClose(c, near); }))
+                    continue;
+                const auto across = std::find_if(edges.begin(), edges.end(), [&](const Edge &x) {
+                    return Distance(a, x) <= near && !StartOf(x).IsClose(c, near) && !EndOf(x).IsClose(c, near);
+                });
+                if (across == edges.end())
+                    continue;
+                const Vertex f = NearestPointOf(*across, c);
+                if (Norm(f - c) > width || f.IsClose(a, near))
+                    continue;
+                Wire between(edges.Axes());
+                between.Add(atEnd ? e : ReversedOf(e));
+                between.Add(Line(c, f));
+                between.Add(Line(f, a));
+                // the side of the cut the arc's far end lies on, one width deep
+                const Vertex along = Normalized(c - f);
+                Vertex out{-along.y, along.x};
+                if (Dot(out, a - f) < 0.0)
+                    out = -out;
+                Wire beyond(edges.Axes());
+                for (const auto &[from, to] : {std::pair{f, c}, std::pair{c, c + out * width}, std::pair{c + out * width, f + out * width},
+                                               std::pair{f + out * width, f}})
+                    beyond.Add(Line(from, to));
+                for (Wire *w : {&between, &beyond})
+                    for (Edge &x : *w)
+                        SetProps(x, mark);
+                added.emplace_back(between, nullptr);
+                left.emplace_back(beyond, nullptr);
+                break;
+            }
+        }
+        if (left.empty())
+            return piece;
+        left.insert(left.begin(), Unify(added));
+        const Shape squared = Subtract(left);
+        return squared.Faces().size() == 1 ? squared.Faces().front() : piece;
+    }
+
     // kept: the slivers left between faces of different properties
     struct SliverMoves {
         std::vector<ShapeList> taken, given;
@@ -679,9 +733,10 @@ namespace planex2d {
         for (const auto &[k, spots] : thin) {
             const FaceList pieces = step.gaps ? ResidueAtSpots(united, spots, step.width, [&](const Shape &v) { return ClosingResidue(v, r, mark); })
                                               : ResidueAtSpots(Shape(faces[k]), spots, step.width, [&](const Shape &f) { return OpeningResidue(f, r, mark); });
-            for (const Face &piece : pieces) {
-                if (!IsSliver(piece, mark, step.width))
+            for (const Face &found : pieces) {
+                if (!IsSliver(found, mark, step.width))
                     continue;
+                const Face piece = step.gaps ? found : SquaredEnds(found, faces[k], mark, step.width);
                 FaceShares shared = index.SharedLengths(piece, mark);
                 if (!step.gaps)
                     std::erase_if(shared, [k = k](const FaceShare &s) { return s.face == k; });

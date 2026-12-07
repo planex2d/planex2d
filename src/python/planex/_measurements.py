@@ -10,7 +10,7 @@ from typing import Any, Callable
 from . import _planex as px
 from ._auto import Auto, is_auto
 from ._sketches import sketch_types
-from ._select import Point, Selection, SketchElement, _did_you_mean, _point, as_target, owner
+from ._select import Point, Selection, SketchElement, _did_you_mean, _only_2d, _point, as_target, owner
 from ._caller import warn
 
 # the stored measurements of each object: {id: (f, args, params)}
@@ -511,57 +511,69 @@ def _measured(obj, key, to=False):
     return as_target(obj(key))
 
 
+def _converted_2d(self, args, kwargs):
+    """the 2D Measure's name and to resolved as _measured does; a shape without faces warns"""
+    if isinstance(self, px.Shape) and (args[0] if args else kwargs.get("name")) is None and not self.faces \
+            and len(self.edges):
+        warn("Measure: the shape has no faces: area 0, its center and moments are of its edges' length; "
+             "px.Face(shape.wires) makes the face", px.PlanexWarning)
+    args = tuple(_measured(self, a, k == 1) if k < 2 else as_target(a) for k, a in enumerate(args))
+    kwargs = {k: _measured(self, v, k == "to") if k in ("name", "to") else as_target(v) for k, v in kwargs.items()}
+    return args, kwargs
+
+
+def attach_measures(cls, convert=None):
+    """Measure(f), Measure(f, id=), measures and RemoveMeasure on cls around its own Measure; convert prepares the
+    arguments of that standard call"""
+    standard = getattr(cls, "Measure")
+
+    def Measure(self, *args, id=None, standard=standard, **kwargs):
+        if args and callable(args[0]) and not isinstance(args[0], (str, Selection)) and not hasattr(args[0], "Measure"):
+            f, rest = args[0], args[1:]
+            value = f(self, *rest, **kwargs)
+            if id is not None:
+                _STORED.setdefault(self, {})[id] = (f, rest, kwargs)
+            return value
+        if id is not None:
+            raise TypeError("Measure(f, id=...): id stores a measurement, a callable f")
+        if convert is not None:
+            args, kwargs = convert(self, args, kwargs)
+        return standard(self, *args, **kwargs)
+
+    def measures(self, standard=standard):
+        out = dict(standard(self))
+        for k, (f, rest, kwargs) in _STORED.get(self, {}).items():
+            out[k] = f(self, *rest, **kwargs)
+        return out
+
+    def RemoveMeasure(self, id: str) -> None:
+        """Drops the stored measurement id.
+
+        Args:
+            id: the id the measurement was stored under (Measure(f, id=...)).
+
+        Raises:
+            ValueError: no measurement is stored under id.
+
+        Examples:
+            shape.RemoveMeasure("gap")
+        """
+        if id not in _STORED.get(self, {}):
+            raise ValueError("RemoveMeasure(%r): no stored measurement %r" % (id, id))
+        del _STORED[self][id]
+
+    Measure.__doc__ = _measure_doc(standard.__doc__ or "")
+    cls.Measure = Measure
+    cls.measures = property(measures,
+                            doc="measures: dict\n\nThe standard measurements and the stored ones, evaluated now, as a dict.")
+    cls.RemoveMeasure = RemoveMeasure
+
+
 def add_measures():
     """Measure(f), Measure(f, id=), measures, RemoveMeasure, Hausdorff; vertices' angle and radius"""
     for cls in (px.Wire, px.Face, px.Shape, px.EdgeView, px.FaceView, *sketch_types):
-        if "Measure" not in cls.__dict__:
-            continue
-        standard = getattr(cls, "Measure")
-
-        def Measure(self, *args, id=None, standard=standard, **kwargs):
-            if args and callable(args[0]) and not isinstance(args[0], (str, Selection)):
-                f, rest = args[0], args[1:]
-                value = f(self, *rest, **kwargs)
-                if id is not None:
-                    _STORED.setdefault(self, {})[id] = (f, rest, kwargs)
-                return value
-            if id is not None:
-                raise TypeError("Measure(f, id=...): id stores a measurement, a callable f")
-            if isinstance(self, px.Shape) and (args[0] if args else kwargs.get("name")) is None and not self.faces \
-                    and len(self.edges):
-                warn("Measure: the shape has no faces: area 0, its center and moments are of its edges' length; "
-                     "px.Face(shape.wires) makes the face", px.PlanexWarning)
-            args = tuple(_measured(self, a, k == 1) if k < 2 else as_target(a) for k, a in enumerate(args))
-            kwargs = {k: _measured(self, v, k == "to") if k in ("name", "to") else as_target(v) for k, v in kwargs.items()}
-            return standard(self, *args, **kwargs)
-
-        def measures(self, standard=standard):
-            out = dict(standard(self))
-            for k, (f, rest, kwargs) in _STORED.get(self, {}).items():
-                out[k] = f(self, *rest, **kwargs)
-            return out
-
-        def RemoveMeasure(self, id: str) -> None:
-            """Drops the stored measurement id.
-
-            Args:
-                id: the id the measurement was stored under (Measure(f, id=...)).
-
-            Raises:
-                ValueError: no measurement is stored under id.
-
-            Examples:
-                shape.RemoveMeasure("gap")
-            """
-            if id not in _STORED.get(self, {}):
-                raise ValueError("RemoveMeasure(%r): no stored measurement %r" % (id, id))
-            del _STORED[self][id]
-
-        Measure.__doc__ = _measure_doc(standard.__doc__ or "")
-        cls.Measure = Measure
-        cls.measures = property(measures,
-                                doc="measures: dict\n\nThe standard measurements and the stored ones, evaluated now, as a dict.")
-        cls.RemoveMeasure = RemoveMeasure
+        if "Measure" in cls.__dict__:
+            attach_measures(cls, _converted_2d)
     for cls in (px.Wire, px.Face, px.Shape, px.EdgeView, Selection):
         cls.Hausdorff = _hausdorff_of
     px.VertexView.angle = property(_corner_angle, doc="angle: float | None\n\nThe angle at the vertex in degrees: inside the face where "
@@ -582,5 +594,6 @@ def _hausdorff_of(self, other: Any, samples: int = 64) -> float:
         wire.Hausdorff(other_wire)
         shape.edges("Line.1").Hausdorff(shape.edges("Line.2"), samples=128)
     """
+    _only_2d([x for o in (self, other) for x in (o if isinstance(o, Selection) else [o])], "Hausdorff")
     return hausdorff(self, other, samples)
 

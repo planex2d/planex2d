@@ -207,7 +207,7 @@ def test_the_elements_a_blend_joins_stay_while_it_does():
 def test_a_second_fillet_on_the_same_line_keeps_the_first_blend_on_it():
     sk = square(px.Sketch).Fillet(["a.end", "b.end"], 0.5, px.Curvature)
     sk.Constrain("a", px.Horizontal).Constrain("b", px.Vertical).Constrain("c", px.Horizontal).Constrain("a.start", px.Fix)
-    assert sk.elements["Spline"] == ["Fillet.1", "Fillet.2"]
+    assert sk.elements["Spline"] == ["Fillet.1.1", "Fillet.1.2"]
     sk["Fillet.1.r"] = 1
     sk.Update()
     f = sk.Face()

@@ -457,3 +457,12 @@ def test_fit_options_are_one_dict_per_fit():
     with pytest.raises(TypeError):
         p.ToOCCFace(max_spline_edge_length=0.1)
 
+
+
+def test_a_face_and_a_shape_take_one_wire():
+    circle = px.Circle((0, 0), 5)
+    assert px.Face(circle).mass == pytest.approx(math.pi * 25, rel=1e-12)
+    assert px.Shape(circle).mass == pytest.approx(math.pi * 25, rel=1e-12)
+    assert px.Face(circle).mass == px.Face([circle]).mass
+    with pytest.raises(ValueError, match=r"Face\(wire\)"):
+        px.Face(px.Line((0, 0), (1, 0)))

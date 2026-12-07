@@ -329,3 +329,23 @@ def test_a_solid_and_a_wide_polyline_are_faces(tmp_path):
     assert square.mass == pytest.approx(1, rel=1e-14) and triangle.mass == pytest.approx(3, rel=1e-14)
     assert isinstance(band, px.Face) and band.mass == pytest.approx(15, rel=1e-13)
     assert isinstance(line, px.Wire) and line.mass == pytest.approx(10, rel=1e-14)
+
+
+def test_an_edge_without_a_name_reads_back_without_one(tmp_path):
+    face = px.Move((0, 0)).Line(2, name="bottom").Line(0, 1).Line(-2, 0).Close().Face()
+    face.WriteDXF(tmp_path / "p.dxf")
+    names = {e.name for w in wires_of(px.FromDXF(tmp_path / "p.dxf")) for e in w.edges}
+    assert names == {"bottom", None}
+
+
+@pytest.mark.constraints
+def test_a_face_with_a_spline_edge_reads_back_and_glues_into_itself(tmp_path):
+    s = px.QuickSketch()
+    s.Curve(("2 * cos(t)", "sin(t)"), (0, 90), id="rim", name="rim")
+    s.Move((0, 1)).Line((0, 0), name="y").Line((2, 0), name="x")
+    face = s.Face()
+    face.name = "disc"
+    face.WriteDXF(tmp_path / "e.dxf", unit=px.m, scale=1)
+    glued = px.Glue(px.FromDXF(tmp_path / "e.dxf"))
+    assert [f.name for f in glued.faces] == ["disc"] and glued.faces[0].mass == pytest.approx(math.pi / 2, rel=1e-9)
+    assert sorted(e.name for e in glued.edges) == ["rim", "x", "y"]

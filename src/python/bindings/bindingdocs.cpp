@@ -274,7 +274,7 @@ const char *CornerDoc(bool chamfer, bool copy, const std::string &cls) {
     const std::string kind = chamfer ? "Chamfer" : "Fillet", call = kind + (copy ? "ed" : ""), x = VariableOf(cls),
                       sizes = chamfer ? "d: float, /, d2: float | None = None, angle: float | None = None, reverse: bool = False"
                                       : "r: float, continuity: Constraint = px.Tangent, /";
-    const std::string at = "VertexView | Point | str | list[VertexView | Point | str]";
+    const std::string at = "VertexView | EdgeView | Point | str | list[VertexView | EdgeView | Point | str]";
     const std::string result = chamfer ? "new line" : "arc of radius r";
     std::string text = call + "(at: " + at + ", " + sizes + ") -> " + cls + "\n\n";
     if (copy)
@@ -284,8 +284,10 @@ const char *CornerDoc(bool chamfer, bool copy, const std::string &cls) {
         text += std::string(chamfer ? "Cuts corners with a straight line" : "Rounds corners with an arc tangent to both edges") +
                 ", in place.\n\n"
                 "A corner is the end of exactly two edges of one part whose directions differ (a vertex that more edges or "
-                "faces share, an open end, a point on no vertex and a tangent joint are not corners). The " + result +
-                " is a new edge with the id " + kind + ".k (k counts per object, in the order the corners are given) and the "
+                "faces share, an open end, a point on no vertex and a tangent joint are not corners); edges given give every "
+                "corner where two of them meet, tangent joints left out quietly. The " + result +
+                " is a new edge with the id " + kind + ".k (k counts the calls per object); a call of several corners names "
+                "them " + kind + ".k.1, " + kind + ".k.2, ... in the order the corners are given. Each has the "
                 "properties of the two edges merged, the name of the first edge winning: the one that arrives at the corner "
                 "going counterclockwise around its loop (along the chain for an open wire). The two edges keep their ids and "
                 "properties, shortened to the " + (chamfer ? "cut" : "touch") + " points; the corner vertex and its properties are "
@@ -301,7 +303,8 @@ const char *CornerDoc(bool chamfer, bool copy, const std::string &cls) {
                 "fits. If no corner is viable the call raises.\n\n";
     text += "Args:\n"
             "    at: the corners: a vertex (" + x + ".vertices[0]), a point (h, v) on a vertex, a vertex name (every vertex with "
-            "that name), or a list or selection of these; there is no default.\n";
+            "that name); edges (" + x + ".edges, a selection of them), every corner between them; or a list or selection of "
+            "these; there is no default.\n";
     if (chamfer)
         text += "    d: the length on the first edge, a length > 0; also on the second if d2 and angle are None.\n"
                 "    d2: the length on the second edge, a length > 0; None: not given.\n"
@@ -315,13 +318,15 @@ const char *CornerDoc(bool chamfer, bool copy, const std::string &cls) {
             "Raises:\n"
             "    TypeError: at is none of the forms above.\n"
             "    ValueError: a size is not positive and finite" + std::string(chamfer ? ", the angle is not between 0 and 180 or d2 and "
-            "angle are both given" : ", continuity is neither px.Tangent nor px.Curvature") + ", no corner is given, a name is no vertex's name, a vertex belongs to another "
-            "object, or no corner can be cut (the message names each corner and why); nothing changes then.\n\n"
+            "angle are both given" : ", continuity is neither px.Tangent nor px.Curvature") + ", no corner is given, the edges given meet at no corner, a name is no vertex's "
+            "name, a vertex or edge belongs to another object, or no corner can be cut (the message names each corner and why); "
+            "nothing changes then.\n\n"
             "Examples:\n";
     if (chamfer)
         text += "    " + x + "." + call + "((4, 0), 1)\n    " + x + "." + call + "([(4, 0), (4, 4)], 1, d2=2)";
     else
-        text += "    " + x + "." + call + "((4, 0), 0.5)\n    " + x + "." + call + "(" + x + ".vertices[0], 0.5, px.Curvature)";
+        text += "    " + x + "." + call + "((4, 0), 0.5)\n    " + x + "." + call + "(" + x + ".vertices[0], 0.5, px.Curvature)\n    " + x +
+                "." + call + "(" + x + ".edges, 0.5)";
     return Doc(text);
 }
 

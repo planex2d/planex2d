@@ -25,6 +25,7 @@
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Shape.hxx>
 #include <TopoDS_Vertex.hxx>
+#include <TopoDS_Wire.hxx>
 #include <gp_Circ.hxx>
 
 #include "planex/integrations/netgenocc/convert.hpp"
@@ -47,15 +48,16 @@ namespace planex2d {
 
     Properties PropertiesOf(const TopoDS_Shape &s);
 
-    // the id netgen's numbers give an edge or a vertex (Edge.1): its first index in shape.edges or shape.vertices,
-    // which list it once per face it bounds, as the webgui shows them
+    // the id of an edge or a vertex: its px3 id where it has one, else netgen's number (Edge.1), its first index in
+    // shape.edges or shape.vertices, which list it once per face it bounds, as the webgui shows them
     struct Numbering {
         TopTools_IndexedMapOfShape map;
         std::vector<size_t> first;
 
         Numbering(const TopoDS_Shape &shape, TopAbs_ShapeEnum kind);
         std::string Id(const char *kind, const TopoDS_Shape &s) const {
-            return std::string(kind) + "." + std::to_string(first[(size_t)map.FindIndex(s) - 1]);
+            const std::string own = IdOf(s);
+            return own.empty() ? std::string(kind) + "." + std::to_string(first[(size_t)map.FindIndex(s) - 1]) : own;
         }
     };
 
@@ -66,14 +68,9 @@ namespace planex2d {
     ProjectedEdge ProjectEdge(const TopoDS_Edge &edge, const AxisSystem &axes, const Properties &props,
                               const Numbering *vertices = nullptr);
 
-    inline Wire ProjectedFaceEdges(const TopoDS_Face &face, const AxisSystem &axes) {
-        Wire w(axes);
-        for (TopExp_Explorer e(face, TopAbs_EDGE); e.More(); e.Next())
-            if (!BRep_Tool::Degenerated(TopoDS::Edge(e.Current())))
-                for (Edge &x : ProjectEdge(TopoDS::Edge(e.Current()), axes, PropertiesOf(e.Current())).edges)
-                    w.Add(std::move(x));
-        return w;
-    }
+    Wire ProjectedFaceEdges(const TopoDS_Face &face, const AxisSystem &axes, std::vector<TopoDS_Edge> *sources = nullptr);
+
+    double SignedAreaOf(const TopoDS_Wire &loop, const AxisSystem &axes);
 
     std::vector<ProjectedPoint> PointsOffEdges(std::vector<ProjectedPoint> points, const Wire &w, double tol);
 

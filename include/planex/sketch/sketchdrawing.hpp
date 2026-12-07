@@ -451,7 +451,80 @@ namespace planex2d {
                 book.CheckId(scope);
             sketch::Scoped guard{book.idScope, std::exchange(book.idScope, scope)};
             sketch::ProjectionMaker<BasicSketch>(*this, p, asConstruction, name, kind, scope, hold).Make();
+            if (p.source)
+                projectionSources[scope] = *p.source;
+            else
+                projectionSources.erase(scope);
         });
+    }
+
+    // points by their ids first, then the edges with their own points: a new projection may number the points it makes
+    // (ends, centres, spline points) otherwise
+    template <class Store>
+    BasicSketch<Store> &BasicSketch<Store>::Reproject(const std::vector<std::pair<std::string, Projection>> &projections, const std::string &call) {
+        Sketch fresh(axes);
+        std::vector<std::pair<size_t, size_t>> pairs;
+        for (const auto &[scope, p] : projections) {
+            fresh.AddProjection(p, true, std::nullopt, "Projection", std::nullopt);
+            const std::string freshScope = fresh.book.groups.back().second;
+            for (size_t e = sketch::ownElements; e < s.elements.size(); ++e) {
+                const std::string &id = book.elementIds[e];
+                if (!id.starts_with(scope + "."))
+                    continue;
+                const std::optional<size_t> f = fresh.book.ElementAt(freshScope + id.substr(scope.size()));
+                if (!f || !IsShapedLike(s.elements[e], fresh.s, fresh.s.elements[*f]))
+                    throw std::invalid_argument(call + ": " + id + " projects to another shape now; Remove " + scope + " and Project again");
+                pairs.push_back({e, *f});
+            }
+        }
+        for (const auto &[e, f] : pairs)
+            if (s.elements[e].kind == sketch::ElementKind::Point)
+                s.MovePoint(s.elements[e].Point(), fresh.s.Coords(fresh.s.elements[f].Point()));
+        for (const auto &[e, f] : pairs)
+            TakePlace(s.elements[e], fresh.s, fresh.s.elements[f]);
+        return *this;
+    }
+
+    template <class Store>
+    bool BasicSketch<Store>::IsShapedLike(const sketch::Element &mine, const sketch::Geometry &g, const sketch::Element &other) const {
+        if (mine.kind != other.kind || mine.ccw != other.ccw)
+            return false;
+        if (mine.kind != sketch::ElementKind::Spline)
+            return true;
+        const sketch::SplineData &a = s.splines[mine.SplineIndex()], &b = g.splines[other.SplineIndex()];
+        return a.points.size() == b.points.size() && a.tangent.size() == b.tangent.size();
+    }
+
+    template <class Store>
+    void BasicSketch<Store>::TakePlace(const sketch::Element &mine, const sketch::Geometry &g, const sketch::Element &other) {
+        const auto place = [&](size_t a, size_t b) { s.MovePoint(a, g.Coords(b)); };
+        switch (mine.kind) {
+        case sketch::ElementKind::Line:
+            place(mine.Start(), other.Start());
+            place(mine.End(), other.End());
+            break;
+        case sketch::ElementKind::Arc:
+            place(mine.Start(), other.Start());
+            place(mine.End(), other.End());
+            place(mine.Center(), other.Center());
+            s.values[mine.Radius()] = g.values[other.Radius()];
+            break;
+        case sketch::ElementKind::Circle:
+            place(mine.Center(), other.Center());
+            s.values[mine.Radius()] = g.values[other.Radius()];
+            s.values[mine.OriginAngle()] = g.values[other.OriginAngle()];
+            break;
+        case sketch::ElementKind::Spline: {
+            const sketch::SplineData &a = s.splines[mine.SplineIndex()], &b = g.splines[other.SplineIndex()];
+            for (size_t k = 0; k < a.points.size(); ++k)
+                place(a.points[k], b.points[k]);
+            for (size_t k = 0; k < a.tangent.size(); ++k)
+                s.values[a.tangent[k]] = g.values[b.tangent[k]];
+            break;
+        }
+        default:
+            break;
+        }
     }
 
     template <class Store>

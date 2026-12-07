@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 #include "binding_occ.hpp"
+#include "binding_px3.hpp"
 #include "bindingviews.hpp"
 #include "bindingargs.hpp"
 #include "bindingsketchargs.hpp"
@@ -68,6 +69,10 @@ PYBIND11_MODULE(_planex_occ, m) {
     Profiler::of = services->profiler;
     py::module_::import("netgen.occ");
     ShadowCore(m, core);
+    BindPx3(core);
+#ifdef PLANEX_CONSTRAINTS
+    BindAssembly(core);
+#endif
     BindOCC(core);
     BindSketchOCC(core);
     BindSection(core);

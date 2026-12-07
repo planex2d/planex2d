@@ -3,10 +3,16 @@
 
 #include "planex/integrations/netgenocc/project.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <numbers>
 #include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <variant>
+
+#include <TopoDS_Iterator.hxx>
 
 namespace planex2d {
 
@@ -21,6 +27,11 @@ namespace planex2d {
                 q.maxh = p.maxh;
             if (p.hpref > 0.0)
                 q.hpref = p.hpref;
+            // netgen's default layer 1 means none
+            if (p.layer != 1)
+                q.layer = p.layer;
+            if (s.ShapeType() == TopAbs_FACE)
+                q.quad_dominated = p.quad_dominated;
             if (p.col)
                 q.col = std::array<double, 4>{(*p.col)[0], (*p.col)[1], (*p.col)[2], (*p.col)[3]};
         });
@@ -40,12 +51,20 @@ namespace planex2d {
         }
     }
 
-    static std::vector<Spline> ProjectedSpline(const Handle(Geom_Curve) &g, double f, double l, const AxisSystem &axes) {
+    // the curve's ends on start and end: an OCC edge's curve misses its vertices by up to the edge's tolerance (5e-6 for a
+    // section curve), and a spline's curve must run through its own ends, as planex cuts with the curve near them (a clamped
+    // B-spline ends at its end poles; a periodic one has none)
+    static std::vector<Spline> ProjectedSpline(const Handle(Geom_Curve) &g, double f, double l, const AxisSystem &axes, const Vertex &start,
+                                               const Vertex &end) {
         Handle(Geom_BSplineCurve) bs = GeomConvert::CurveToBSplineCurve(new Geom_TrimmedCurve(g, f, l));
         TColgp_Array1OfPnt2d poles(1, bs->NbPoles());
         for (int k = 1; k <= bs->NbPoles(); ++k) {
             const Vertex p = axes.ToHV(Vector3Of(bs->Pole(k).XYZ()));
             poles.SetValue(k, gp_Pnt2d(p.x, p.y));
+        }
+        if (!bs->IsPeriodic()) {
+            poles.SetValue(1, gp_Pnt2d(start.x, start.y));
+            poles.SetValue(poles.Upper(), gp_Pnt2d(end.x, end.y));
         }
         Handle(Geom2d_BSplineCurve) flat =
             bs->IsRational() ? new Geom2d_BSplineCurve(poles, *bs->Weights(), bs->Knots(), bs->Multiplicities(),
@@ -128,10 +147,14 @@ namespace planex2d {
                 const Vertex u = Normalized(b - a);
                 if (!std::all_of(samples.begin(), samples.end(), [&](const Vertex &p) { return std::abs(Cross(u, p - a)) <= tol; }))
                     return false;
+                // another flat curve (a loft's straight seam is a B-spline) between its farthest samples, run the way the edge
+                // runs: the pre-split takes a piece's start for the edge's first corner
                 if (c.GetType() == GeomAbs_Line)
                     Add(Line(start, end));
-                else
+                else if (Norm(a - start) <= Norm(b - start))
                     Add(Line(a, b));
+                else
+                    Add(Line(b, a));
                 return true;
             }
 
@@ -155,13 +178,11 @@ namespace planex2d {
                 double f, l;
                 Handle(Geom_Curve) g = BRep_Tool::Curve(edge, f, l);
                 try {
-                    std::vector<Spline> pieces = ProjectedSpline(g, f, l, axes);
-                    // an OCC edge's curve misses its vertices by the edge's tolerance (5e-6 for a section curve), far above
-                    // the snap: the ends go onto the vertices so that neighbouring edges meet exactly (a closed curve has no neighbours)
-                    if (!first.IsSame(last)) {
-                        pieces.front().Trim(start, pieces.front().End());
-                        pieces.back().Trim(pieces.back().Start(), end);
-                    }
+                    std::vector<Spline> pieces = ProjectedSpline(g, f, l, axes, start, end);
+                    // the ends exactly on the vertices, so that neighbouring edges meet exactly, and a closed curve's on its one
+                    // vertex, so that it closes (a section curve of a loft closes only within the edge's tolerance)
+                    pieces.front().Trim(start, pieces.front().End());
+                    pieces.back().Trim(pieces.back().Start(), end);
                     for (Spline &piece : pieces)
                         Add(std::move(piece));
                 } catch (const Standard_Failure &e) {
@@ -175,6 +196,96 @@ namespace planex2d {
     ProjectedEdge ProjectEdge(const TopoDS_Edge &edge, const AxisSystem &axes, const Properties &props,
                               const Numbering *vertices) {
         return EdgeProjection(edge, axes, props, vertices).Projected();
+    }
+
+    namespace {
+
+        // an OCC edge of a wire in the plane: its pieces in the edge's own direction, and the vertices the wire runs it from and to
+        struct RunEdge {
+            TopoDS_Edge edge;
+            EdgeList pieces;
+            TopoDS_Vertex from, to;
+            bool reversed;
+
+            Vertex Start() const { return reversed ? EndOf(pieces.back()) : StartOf(pieces.front()); }
+            Vertex End() const { return reversed ? StartOf(pieces.front()) : EndOf(pieces.back()); }
+            double Length() const {
+                double length = 0.0;
+                for (const Edge &e : pieces)
+                    length += LengthOf(e);
+                return length;
+            }
+            void MoveStart(const Vertex &to) {
+                std::visit([&](auto &x) {
+                    using T = std::decay_t<decltype(x)>;
+                    if constexpr (std::is_same_v<T, Spline>)
+                        reversed ? x.Trim(x.Start(), to) : x.Trim(to, x.End());
+                    else if constexpr (!std::is_same_v<T, Circle>)
+                        reversed ? x.template Trim<true>(x.Start(), to) : x.template Trim<true>(to, x.End());
+                }, reversed ? pieces.back() : pieces.front());
+            }
+        };
+
+        // two edges that end on different OCC vertices no farther apart than OCC lets them be (the larger tolerance) meet: the
+        // later one's end moves onto the earlier one's, by the gap measured, without a message; a gap at least as long as the
+        // edge it moves would collapse that edge
+        void JoinGap(const RunEdge &a, RunEdge &b) {
+            if (a.to.IsNull() || b.from.IsNull() || a.to.IsSame(b.from))
+                return;
+            const Vertex at = a.End();
+            const double gap = Norm(b.Start() - at);
+            if (gap == 0.0 || gap > std::max(BRep_Tool::Tolerance(a.to), BRep_Tool::Tolerance(b.from)))
+                return;
+            if (gap >= b.Length()) {
+                const std::string id = IdOf(b.edge);
+                throw std::invalid_argument("FromOCC: the edge " + (id.empty() ? std::string("at ") + PointText(at) : id) + ", " +
+                                            SolvedText(b.Length()) + " long, is shorter than the gap of " + SolvedText(gap) +
+                                            " to the edge before it, which OCC's tolerance closes: closing it would collapse the edge");
+            }
+            b.MoveStart(at);
+        }
+
+    }
+
+    // wire by wire in the order and senses the wire stores (OCC's wire explorer skips an edge where two vertices lie within
+    // tolerance of one end), the gaps OCC's tolerance closes joined; an edge shorter than OCC's precision is a point and
+    // joins nothing. sources: per 2D edge the OCC edge it comes from, forward (its pieces run that way)
+    Wire ProjectedFaceEdges(const TopoDS_Face &face, const AxisSystem &axes, std::vector<TopoDS_Edge> *sources) {
+        Wire w(axes);
+        for (TopExp_Explorer x(face, TopAbs_WIRE); x.More(); x.Next()) {
+            std::vector<RunEdge> run;
+            for (TopoDS_Iterator e(x.Current(), false); e.More(); e.Next()) {
+                const TopoDS_Edge &edge = TopoDS::Edge(e.Value());
+                if (!BRep_Tool::Degenerated(edge))
+                    run.push_back({edge, ProjectEdge(edge, axes, PropertiesOf(edge)).edges, TopExp::FirstVertex(edge, true),
+                                   TopExp::LastVertex(edge, true), edge.Orientation() == TopAbs_REVERSED});
+            }
+            std::erase_if(run, [](const RunEdge &r) { return r.pieces.empty(); });
+            for (size_t k = 0; k < run.size(); ++k)
+                JoinGap(run[k], run[(k + 1) % run.size()]);
+            for (RunEdge &r : run)
+                for (Edge &piece : r.pieces) {
+                    w.Add(std::move(piece));
+                    if (sources)
+                        sources->push_back(TopoDS::Edge(r.edge.Oriented(TopAbs_FORWARD)));
+                }
+        }
+        return w;
+    }
+
+    // the 2D curves decide only the sense of a loop: positive counterclockwise about the axes' normal, negative clockwise
+    double SignedAreaOf(const TopoDS_Wire &loop, const AxisSystem &axes) {
+        double area = 0.0;
+        std::optional<Vertex> o;
+        for (TopoDS_Iterator e(loop); e.More(); e.Next()) {
+            const double sense = e.Value().Orientation() == TopAbs_REVERSED ? -1.0 : 1.0;
+            for (const Edge &x : ProjectEdge(TopoDS::Edge(e.Value().Oriented(TopAbs_FORWARD)), axes, nullptr).edges) {
+                if (!o)
+                    o = StartOf(x);
+                area += sense * SignedArea(x, *o);
+            }
+        }
+        return area;
     }
 
     std::vector<ProjectedPoint> PointsOffEdges(std::vector<ProjectedPoint> points, const Wire &w, double tol) {

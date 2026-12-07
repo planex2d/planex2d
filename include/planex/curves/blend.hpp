@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "planex/core/vector3.hpp"
 #include "planex/curves/curve.hpp"
 
 namespace planex2d {
@@ -43,15 +44,19 @@ namespace planex2d {
     template <class S, class P>
     Curve<S, P> G2Blend(const P &p0, const P &t0, const S &k0, const P &p1, const P &t1, const S &k1);
 
+    Curve<double, Vector3> G2Blend(const Vector3 &p0, const Vector3 &t0, const Vector3 &k0, const Vector3 &p1, const Vector3 &t1, const Vector3 &k1,
+                                   double tension0, double tension1);
+
+    // a tension scales its end's speed, 1 the fitted one
     template <class S, class P>
-    Curve<S, P> G1Blend(const P &p0, const P &t0, const P &p1, const P &t1) {
+    Curve<S, P> G1Blend(const P &p0, const P &t0, const P &p1, const P &t1, const S &tension0 = S(1.0), const S &tension1 = S(1.0)) {
         // fitted as G2Blend's, to corners between lines (within 6 % of the least) and gaps
         constexpr std::array<double, 9> fit{2.262589461, -3.485310282, 4.612503569, -3.319735248, 0.929952747, 0.0, 0.0, 0.0, 0.0};
         const P chord = p1 - p0;
         const S c = Norm(chord), zero(0.0);
         const S a0 = BlendSpeed(fit, c, Dot(chord, t0) / c, zero, zero), a1 = BlendSpeed(fit, c, Dot(chord, t1) / c, zero, zero);
         const S third(1.0 / 3.0);
-        return BezierOverChord<S, P>({p0, p0 + t0 * (a0 * third), p1 - t1 * (a1 * third), p1}, c);
+        return BezierOverChord<S, P>({p0, p0 + t0 * (a0 * tension0 * third), p1 - t1 * (a1 * tension1 * third), p1}, c);
     }
 
 }

@@ -109,14 +109,15 @@ def test_parts_keep_their_ids():
     assert c[0] is not inner and c[0].id == "inner" and c[0][0].id == "rotor"
     assert c[1].id == "rotor" and [e.id for e in c[1].edges] == [e.id for e in f.edges]
     assert isinstance(c[2], px.QuickSketch) and c[2] is not sk and c[2].id == "stator"
-    assert px.Compound([px.Compound([f])])[0]._id is None
+    unnamed = px.Compound([f])
+    assert px.Compound([unnamed])[0].id == unnamed.id
 
 
-def test_making_a_compound_gives_no_ids():
+def test_a_compounds_part_keeps_the_id_of_what_it_holds():
     px.ResetIdCounters()
     f = square(0, 0)
     c = px.Compound([f])
-    assert f.id == "Face.1" and c[0].id == "Face.2"
+    assert f.id == "Face.1" and c[0].id == "Face.1" and c.id == "Compound.1"
 
 
 def test_an_import_list_numbers_its_faces_and_wires_in_its_kind(tmp_path):

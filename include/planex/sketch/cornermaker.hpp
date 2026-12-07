@@ -30,10 +30,15 @@ namespace planex2d::sketch {
         CornerMaker(Sketch &sk, const Rule &rule, const std::string &call) : sk(sk), rule(rule), call(call) {}
 
         void Make(const std::vector<Vertex> &at, const std::vector<std::string> &ids, const std::vector<Properties> &given) {
-            std::vector<std::string> failed;
+            std::vector<std::optional<PlannedCorner>> plans(at.size());
+            for (size_t k = 0; k < at.size(); ++k)
+                if (!IsRepeated(at, k))
+                    PlanCorner(at[k], plans[k]);
+            std::vector<std::string> failed, pairs;
+            const std::vector<char> left = OverlappingPairs(plans, rule, pairs);
             size_t done = 0;
             for (size_t k = 0; k < at.size(); ++k) {
-                if (std::any_of(at.begin(), at.begin() + (std::ptrdiff_t)k, [&](const Vertex &q) { return q.IsClose(at[k], Tol(sk.s.Size())); }))
+                if (IsRepeated(at, k) || left[k])
                     continue;
                 const std::optional<std::string> id = ids.empty() ? std::nullopt : std::optional<std::string>(ids[k]);
                 const Properties own = given.empty() ? nullptr : given[given.size() == 1 ? 0 : k];
@@ -42,13 +47,17 @@ namespace planex2d::sketch {
                 else
                     failed.push_back(std::move(why));
             }
-            ReportCorners(call, done, failed);
+            ReportCorners(call, done, failed, pairs);
         }
 
     private:
         Sketch &sk;
         const Rule &rule;
         const std::string &call;
+
+        bool IsRepeated(const std::vector<Vertex> &at, size_t k) const {
+            return std::any_of(at.begin(), at.begin() + (std::ptrdiff_t)k, [&](const Vertex &q) { return q.IsClose(at[k], Tol(sk.s.Size())); });
+        }
 
         std::vector<std::pair<size_t, bool>> EndsAt(const Vertex &p) const {
             std::vector<std::pair<size_t, bool>> out;
@@ -92,7 +101,8 @@ namespace planex2d::sketch {
             sk.cornering = false;
             return {sk.s.elements[made.cuts[0]].Point(), {made.cuts[0]}, {made.pieces[piece], corner}};
         }
-        std::string CutCorner(const Vertex &p, const std::optional<std::string> &id, const Properties &given) {
+        // a problem as text, empty for none; plan set only for a corner that can be cut, its edges the sketch's elements
+        std::string PlanCorner(const Vertex &p, std::optional<PlannedCorner> &plan) const {
             const std::string where = "the corner at " + PointText(p);
             std::vector<std::pair<size_t, bool>> ends = EndsAt(p);
             if (ends.empty())
@@ -107,6 +117,16 @@ namespace planex2d::sketch {
             CornerCut cut;
             if (std::string why = CornerCutOf(where, armOne, armTwo, rule, cut); !why.empty())
                 return why;
+            plan = PlannedCorner{p, {ends[0].first, ends[1].first}, {armOne, armTwo}, cut};
+            return {};
+        }
+        std::string CutCorner(const Vertex &p, const std::optional<std::string> &id, const Properties &given) {
+            std::optional<PlannedCorner> plan;
+            if (std::string why = PlanCorner(p, plan); !why.empty())
+                return why;
+            const std::array<std::pair<size_t, bool>, 2> ends{{{plan->edges[0], plan->arms[0].atEnd}, {plan->edges[1], plan->arms[1].atEnd}}};
+            const Arm &armOne = plan->arms[0], &armTwo = plan->arms[1];
+            const CornerCut &cut = plan->cut;
             const Properties merged = Overridden(MergedWithoutPartition(sk.props[ends[0].first], sk.props[ends[1].first]), given);
             const ArmCut from = CutBack(ends[0].first, armOne, cut.first), to = CutBack(ends[1].first, armTwo, cut.second);
             const Options opt{id, merged, false};

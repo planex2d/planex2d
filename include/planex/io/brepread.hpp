@@ -168,7 +168,7 @@ namespace planex2d {
         Vertex InPlane(const Vector3 &p) const {
             const double off = Dot(p - axes.Origin(), axes.Normal());
             if (std::abs(off) > PlaneSlack(axes, p))
-                Fail("a point lies " + NumberText(std::abs(off)) + " off the plane of its part" + readsCurvedShapes);
+                Unread("FromBrep", "a point lies " + NumberText(std::abs(off)) + " off the plane of its part");
             return axes.ToHV(p);
         }
 

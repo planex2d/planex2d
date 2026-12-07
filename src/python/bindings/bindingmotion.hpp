@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <cstddef>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -12,18 +14,7 @@
 #include "bindingbase.hpp"
 #include "bindingdocs.hpp"
 #include "bindingargs.hpp"
-
-template <class T>
-inline auto &IdOwner(T &t) {
-    if constexpr (std::is_same_v<T, Face>)
-        return t.IdWire();
-    else if constexpr (std::is_same_v<T, Shape>)
-        return t.Edges();
-    else
-        return t;
-}
-template <class T>
-constexpr bool HasObjectId = requires(T &t) { IdOwner(t).SetIdKind(std::string()); };
+#include "planex/wire/corner.hpp"
 
 template <class T>
 inline T CopyOf(const T &t, const char *kind) {
@@ -83,8 +74,9 @@ inline void BindCopy(C &cls) {
         cls.def_property("id", [](T &t) { return IdOwner(t).Id(); }, [](T &t, const std::string &id) {
             CheckUserId(id);
             IdOwner(t).SetId(id);
-        }, "id: str\n\nThe object's id: the kind that made it and a number, given when first asked for (Sketch.1, Shape.3), or set "
-           "(an ASCII letter, then letters, digits, _ and single inner spaces); its elements' ids follow it (Shape.3.Line.2).")
+        }, "id: str\n\nThe object's id: the kind that made it and a number, given when the call that makes it hands it back "
+           "(Sketch.1, Shape.3), or set (an ASCII letter, then letters, digits, _ and single inner spaces); its elements' ids "
+           "follow it (Shape.3.Line.2).")
             .def("_SetId", [](T &t, const std::string &id) { IdOwner(t).SetId(id); }, py::arg("id"),
                  "for the Python layer: a scoped id it makes from a user's (board.F.Cu), not checked as a user id")
             .def("_SetIdKind", [](T &t, const std::string &kind) { IdOwner(t).SetIdKind(kind); }, py::arg("kind"),
@@ -206,13 +198,24 @@ inline void BindMotion(C &cls) {
                  "    " + x + ".ToHV([(0, 0, 0), (1, 2, 0)])"));
 }
 
-void AddCorners(const Wire &w, const py::handle &at, const std::string &call, std::vector<Vertex> &out);
+void AddCorners(const Wire &w, const py::handle &at, const std::string &call, std::vector<Vertex> &out, std::vector<size_t> &edges);
 
 inline std::vector<Vertex> CornerPoints(const Wire &w, const py::handle &at, const std::string &call) {
     std::vector<Vertex> corners;
-    AddCorners(w, at, call, corners);
+    std::vector<size_t> edges;
+    AddCorners(w, at, call, corners, edges);
+    if (!edges.empty()) {
+        std::vector<std::array<Arm, 2>> ends;
+        for (size_t k = 0; k < edges.size(); ++k)
+            if (std::find(edges.begin(), edges.begin() + (std::ptrdiff_t)k, edges[k]) == edges.begin() + (std::ptrdiff_t)k)
+                ends.push_back({Arm{w[edges[k]], false}, Arm{w[edges[k]], true}});
+        const std::vector<Vertex> between = CornersAmong(ends);
+        if (between.empty() && corners.empty())
+            throw py::value_error(call + ": the edges given meet at no corner (tangent joints are none)");
+        corners.insert(corners.end(), between.begin(), between.end());
+    }
     if (corners.empty())
-        throw py::value_error(call + ": no corner given; at is a vertex, a point (h, v), a vertex name or a list of them");
+        throw py::value_error(call + ": no corner given; at is a vertex, a point (h, v), a vertex name, edges or a list of them");
     return corners;
 }
 

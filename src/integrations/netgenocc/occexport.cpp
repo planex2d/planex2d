@@ -89,6 +89,8 @@ namespace planex2d {
         return odd;
     }
 
+    // the outer loop runs counterclockwise by its signed area, so the face is bounded: OCC's check of that (MakeFace's
+    // Inside, a 2D classifier of each face) is left out
     TopoDS_Shape BuildFaces(const std::vector<ExportEdge> &edges, const std::vector<Loop> &loops,
                             const Properties &faceProps) {
         static Timer t("planex BuildFaces");
@@ -103,7 +105,7 @@ namespace planex2d {
             size_t depth = info[k].inside.size();
             if (depth % 2 == 1)
                 continue;
-            BRepBuilderAPI_MakeFace face(gp_Pln(gp::XOY()), MakeOCCWire(edges, *info[k].loop, info[k].area < 0.0), true);
+            BRepBuilderAPI_MakeFace face(gp_Pln(gp::XOY()), MakeOCCWire(edges, *info[k].loop, info[k].area < 0.0), false);
             for (const LoopInfo &hole : info)
                 if (hole.inside.size() == depth + 1 && std::find(hole.inside.begin(), hole.inside.end(), k) != hole.inside.end())
                     face.Add(MakeOCCWire(edges, *hole.loop, hole.area > 0.0));

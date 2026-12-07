@@ -104,10 +104,49 @@ def test_smooth_edges_are_narrow_and_stop_short_of_the_outline():
 
 def test_a_pictorial_is_shaded_and_shows_no_hidden_edges():
     iso = px.Drawing(block(), px.Isometric, unit=px.mm)
-    triangles, light = iso._solid.shading
-    assert len(triangles) == len(light) > 0 and all(0 <= x <= 1 for x in light)
+    triangles, light, cols = iso._solid.shading
+    assert len(triangles) == len(light) == len(cols) > 0 and all(0 <= x <= 1 for x in light) and set(cols) == {None}
     assert not iso._solid.hidden and iso.plane.normal == pytest.approx(np.array([1, -1, 1]) / math.sqrt(3))
     assert repr(px.Isometric) == "px.Isometric"
+
+
+def test_a_pictorial_with_colors_draws_faces_and_edges_in_theirs():
+    b = occ.Box(occ.Pnt(0, 0, 0), occ.Pnt(20, 10, 5))
+    b.faces.Max(occ.Z).col = (1, 0, 0)
+    [e for e in b.edges if abs(e.center.y) < 1e-9 and abs(e.center.z - 5) < 1e-9][0].col = (0, 0, 1)
+    iso = px.Drawing(b, px.Isometric, unit=px.mm, colors=True)
+    light, col, low = iso._solid.image(0.2)
+    red = ~np.isnan(col[..., 0])
+    assert red.any() and np.allclose(col[red], (1, 0, 0)) and not np.isnan(light[red]).any()
+    assert [c for c in iso._outline_inks() if c != "#000000"] == [(0, 0, 1)]
+    assert all(c == "#000000" for c in px.Drawing(b, px.Isometric, unit=px.mm)._outline_inks())
+    with pytest.raises(ValueError, match="colors are drawn in a pictorial"):
+        px.Drawing(b, px.Front, unit=px.mm, colors=True)
+    assert "<svg" in iso.ToSVG()
+
+
+def test_a_colored_edge_colors_only_its_own_lines_not_those_it_crosses_in_the_picture():
+    ring = occ.Cylinder(occ.Pnt(0, 0, 0), occ.Z, r=20, h=10) - occ.Cylinder(occ.Pnt(0, 0, -1), occ.Z, r=10, h=12)
+    axis = occ.Segment(occ.Pnt(0, 0, -8), occ.Pnt(0, 0, 18))
+    axis.col = (1, 0, 0)
+    iso = px.Drawing(occ.Compound([ring, axis]), px.Isometric, unit=px.mm, colors=True)
+    colored = [np.asarray(pts) for pts, ink in zip(iso._outline(), iso._outline_inks()) if ink != "#000000"]
+    assert colored and all(np.ptp(pts[:, 0]) < 1e-6 for pts in colored)
+
+
+def test_a_pictorial_shades_a_surface_pale_yellow_and_a_solids_faces_grey_or_in_their_own_colors():
+    b = occ.Box(occ.Pnt(0, 0, 0), occ.Pnt(20, 10, 5))
+    b.faces.Max(occ.Z).col = (1, 0, 0)
+    sheet = occ.Box(occ.Pnt(30, 0, 0), occ.Pnt(50, 10, 5)).faces.Max(occ.Z)
+    both = occ.Compound([b, sheet])
+    yellow = (1.0, 242 / 255, 168 / 255)
+    for colors in (False, True):
+        light, col, low = px.Drawing(both, px.Isometric, unit=px.mm, colors=colors)._solid.image(0.2)
+        painted = col[~np.isnan(col[..., 0])]
+        assert np.isclose(painted, yellow).all(axis=1).any()
+        assert np.isclose(painted, (1, 0, 0)).all(axis=1).any() == colors
+    triangles, light, cols = px.Drawing(both, px.Isometric, unit=px.mm)._solid.shading
+    assert None in cols and all(c is None or c == pytest.approx(yellow) for c in cols)
 
 
 def test_a_pictorial_shows_the_nearest_face_at_every_point():
@@ -118,7 +157,7 @@ def test_a_pictorial_shows_the_nearest_face_at_every_point():
     cube = occ.Box(occ.Pnt(0, 0, 0), occ.Pnt(10, 10, 10))
     tall = occ.Box(occ.Pnt(2, 2, -20), occ.Pnt(8, 8, 30)).Rotate(occ.Axis(occ.Pnt(5, 5, 0), occ.Z), 40).Move(occ.Vec(*(-25 * n)))
     pixel = 0.05
-    light, low = px._planex._ShadedImage(cube + tall, px.Isometric.plane, 0.01, pixel)
+    light, _, low = px._planex._ShadedImage(cube + tall, px.Isometric.plane, 0.01, pixel)
     for center, normal in (((10, 5, 5), (1, 0, 0)), ((5, 0, 5), (0, -1, 0)), ((5, 5, 10), (0, 0, 1))):
         h, v = np.dot(center, x), np.dot(center, y)
         row, col = light.shape[0] - 1 - int((v - low[1]) / pixel), int((h - low[0]) / pixel)
@@ -137,7 +176,7 @@ def test_a_pictorial_shades_an_open_shell_seen_from_inside_as_from_outside():
     expected = np.dot(np.array([1, -1, 0]) / math.sqrt(2), to_light)
     pixel = 0.05
     for shell in (tube, tube.Reversed()):
-        light, low = px._planex._ShadedImage(shell, px.Isometric.plane, 1e-3, pixel)
+        light, _, low = px._planex._ShadedImage(shell, px.Isometric.plane, 1e-3, pixel)
         for point in ((0, 0, 20), (10 / math.sqrt(2), -10 / math.sqrt(2), 10)):
             h, v = np.dot(point, x), np.dot(point, y)
             row, col = light.shape[0] - 1 - int((v - low[1]) / pixel), int((h - low[0]) / pixel)
@@ -191,3 +230,25 @@ def test_wrong_views_name_what_is_wrong():
         px.Drawing(block(), px.Isometric, section=True)
     with pytest.raises(TypeError, match="or an OCC solid"):
         px.Drawing(42)
+
+
+def test_a_large_part_s_isometric_takes_a_smaller_scale_and_fits_its_sheet():
+    from planex._drawing import Sheet
+    px3 = pytest.importorskip("planex.px3")
+    plate = px3.Box((-100, -60, -12), 200, 120, 12)
+    sheet = Sheet(px.Drawing(plate, px.Isometric, view_name=""))
+    a = sheet._arrange()
+    _, boxes, places, paper = sheet._layout(a.ratio, a.lettering)
+    lo, hi = (boxes[0][0] + places[0]) * paper + a.shift, (boxes[0][1] + places[0]) * paper + a.shift
+    assert a.ratio == pytest.approx(1 / 2000) and lo.min() > 0 and hi[0] < sheet.paper[0] and hi[1] < sheet.paper[1]
+
+
+def test_a_part_below_the_smallest_standard_scale_takes_the_next_of_the_series_and_fits():
+    from planex._drawing import Sheet
+    px3 = pytest.importorskip("planex.px3")
+    bar = px3.Box((0, 0, 0), 3000, 200, 100) + px3.Box((1000, 50, 100), 100, 100, 100)
+    sheet = Sheet(px.Drawing(bar, px.Isometric, view_name=""))
+    a = sheet._arrange()
+    _, boxes, places, paper = sheet._layout(a.ratio, a.lettering)
+    lo, hi = (boxes[0][0] + places[0]) * paper + a.shift, (boxes[0][1] + places[0]) * paper + a.shift
+    assert a.ratio == pytest.approx(1 / 20000) and lo.min() > 0 and hi[0] < sheet.paper[0] and hi[1] < sheet.paper[1]

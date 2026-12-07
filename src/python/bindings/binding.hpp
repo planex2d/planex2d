@@ -13,6 +13,7 @@
 inline PyObject *planexWarning = nullptr;
 inline bool quickSketchDefault = true;
 inline std::string drawingStandard = "DIN";
+inline bool exportCurves = false;
 
 int CallerStackLevel();
 

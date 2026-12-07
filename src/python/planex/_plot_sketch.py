@@ -64,10 +64,10 @@ def Plot(sketch: Sketch | QuickSketch, /, ax: Any = None, show_constraints: bool
             moves, a color per motion (those after the eighth in gray), with a legend "motion 3: drag Line.2.end.h (3 elements)"
             (in plotly the dimension that would remove it when hovered); a radius motion has its arrow on the
             circle or arc; a number k draws motion k only (counted from 1). A QuickSketch has none and warns.
-        show_parent: an OCC solid (e.g. the one whose face the sketch lies on) drawn under the sketch, seen along its
-            normal as px.Drawing's isometric view draws a solid: its faces shaded grey, its visible edges wide, its
-            smooth edges narrow, its hidden edges left out (in plotly the edges' names when hovered);
-            only in the plot.
+        show_parent: an OCC solid or a px3 shape or part (e.g. the one whose face the sketch lies on) drawn under the
+            sketch, seen along its normal as px.Drawing's isometric view draws a solid: its faces shaded grey (a face
+            that bounds no solid, a surface, pale yellow), its visible edges wide, its smooth edges narrow, its hidden
+            edges left out (in plotly the edges' names when hovered); only in the plot.
         backend: "matplotlib" or "plotly" (hover) without ax; None is matplotlib.
 
     Returns:
@@ -200,7 +200,7 @@ def _elements(sketch):
 
 def _parent_geometry(sketch, parent):
     """the OCC solid seen along the sketch's normal as px.Drawing's pictorial shows a solid, in the sketch's
-    coordinates (a drawing's view of the sketch's plane): its shaded triangles and their greys, its visible edges as
+    coordinates (a drawing's view of the sketch's plane): its shaded triangles and their colors, its visible edges as
     (name, polyline), its smooth edges' pieces stopped short of the outline; None when nothing of it is seen"""
     import warnings
 
@@ -208,8 +208,10 @@ def _parent_geometry(sketch, parent):
 
     import planex as px
 
-    from ._drawing import _greys, _shortened, _Solid
+    from ._drawing import _is_px3, _shades, _shortened, _Solid
 
+    if _is_px3(parent) or hasattr(parent, "_shape3"):
+        parent = parent.ToOCCShape()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", px.PlanexWarning)
         solid = _Solid(parent, px.Plane(sketch), True, False, False)
@@ -226,9 +228,9 @@ def _parent_geometry(sketch, parent):
     if not visible:
         return None
     visible = [(name_of(run), run) for run in visible]
-    triangles, light = solid.shading
+    triangles, light, cols = solid.shading
     smooth = [np.array([a, b]) for run in solid.smooth for a, b, _ in _shortened(run, PARENT_SHORT * solid.size)]
-    return [np.asarray(t, float) for t in triangles], _greys(light), visible, smooth
+    return [np.asarray(t, float) for t in triangles], _shades(light, cols), visible, smooth
 
 
 def _axis_line(g, mid, reach):
@@ -254,16 +256,16 @@ def _plotly(sketch, fig, show_constraints, show_ends, show_direction, diagnoses,
     if show_parent is not None:
         parent = _parent_geometry(sketch, show_parent)
         if parent is not None:
-            triangles, grey, visible, smooth = parent
-            # one trace per grey (to 1/64): thousands of triangles in a few traces
-            level = np.round(grey * 64) / 64
-            for g in np.unique(level):
+            triangles, rgb, visible, smooth = parent
+            # one trace per color (to 1/64): thousands of triangles in a few traces
+            level = np.round(rgb * 64) / 64
+            for g in np.unique(level, axis=0):
                 xs, ys = [], []
-                for t in (t for t, l in zip(triangles, level) if l == g):
+                for t in (t for t, l in zip(triangles, level) if (l == g).all()):
                     xs.extend(list(t[:, 0]) + [t[0, 0], None])
                     ys.extend(list(t[:, 1]) + [t[0, 1], None])
-                c = int(round(255 * g))
-                fig.add_trace(go.Scatter(x=xs, y=ys, mode="none", fill="toself", fillcolor=f"rgb({c}, {c}, {c})",
+                r, gr, b = (int(round(255 * x)) for x in g)
+                fig.add_trace(go.Scatter(x=xs, y=ys, mode="none", fill="toself", fillcolor=f"rgb({r}, {gr}, {b})",
                                          hoverinfo="skip", showlegend=False))
             if smooth:
                 fig.add_trace(go.Scatter(x=[x for s in smooth for x in (s[0, 0], s[1, 0], None)],
@@ -523,8 +525,7 @@ def _matplotlib(sketch, ax, show_constraints, show_ends, show_direction, diagnos
                            alpha=alpha, transform=at(p), solid_capstyle="round", solid_joinstyle="round", zorder=4))
 
     if parent is not None:
-        triangles, grey, visible, smooth = parent
-        colors = np.column_stack([grey, grey, grey])
+        triangles, colors, visible, smooth = parent
         ax.add_collection(PolyCollection(triangles, facecolors=colors, edgecolors=colors, linewidths=0.3, zorder=1))
         ax.add_collection(LineCollection(smooth, colors=PARENT_EDGE, linewidths=PARENT_NARROW * pt, zorder=1))
         ax.add_collection(LineCollection([run for _, run in visible], colors=PARENT_EDGE, linewidths=PARENT_WIDE * pt, zorder=1))

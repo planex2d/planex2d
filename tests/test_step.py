@@ -3,6 +3,8 @@
 
 """STEP files without OCC: px.WriteStep writes what netgen and OCC read (names, colours, maxh, hpref), px.FromStep reads
 planar files back, each part on its own."""
+import math
+
 import pytest
 
 import planex as px
@@ -82,21 +84,29 @@ def test_netgen_reads_a_model_in_metres_in_millimetres(tmp_path):
 
 @pytest.mark.occ
 def test_a_planar_file_of_occ_reads_as_from_occ_does(tmp_path):
+    from netgen.occ import OCCGeometry
     plate().ToOCCShape().WriteStep(str(tmp_path / "occ.step"))
-    assert px.FromStep(tmp_path / "occ.step", scale=1).mass == pytest.approx(px.FromOCC(tmp_path / "occ.step").mass, rel=1e-12)
+    by_occ = px.FromOCC(OCCGeometry(str(tmp_path / "occ.step")).shape)
+    assert px.FromStep(tmp_path / "occ.step", scale=1).mass == pytest.approx(by_occ.mass, rel=1e-12)
 
 
 @pytest.mark.occ
-def test_curved_and_3d_shapes_name_netgen_occ(tmp_path):
-    from netgen.occ import Box, Cylinder, X, Z
+def test_curved_and_3d_files_come_through_occ(tmp_path, monkeypatch):
+    from netgen.occ import Box, Cylinder, Z
+    import planex._occ
+    px3 = pytest.importorskip("planex.px3")
     Cylinder((0, 0, 0), Z, r=1, h=2).WriteStep(str(tmp_path / "cyl.step"))
-    with pytest.raises(ValueError, match=r"netgen\.occ reads the file \(OCCGeometry\(path\)\.shape\)"):
-        px.FromStep(tmp_path / "cyl.step")
+    cyl = px.FromStep(tmp_path / "cyl.step", scale=1)
+    assert isinstance(cyl, px3.Shape) and cyl.mass == pytest.approx(2 * math.pi, rel=1e-6)
+    assert px.FromStep(tmp_path / "cyl.step").mass == pytest.approx(2 * math.pi * 1e-9, rel=1e-6)
     Box((0, 0, 0), (1, 1, 1)).WriteStep(str(tmp_path / "box.step"))
-    with pytest.raises(ValueError, match=r"several planes; netgen\.occ .*px\.Intersect3d\(plane, shape\)"):
-        px.FromStep(tmp_path / "box.step")
+    assert px.FromStep(tmp_path / "box.step", scale=1).mass == pytest.approx(1, rel=1e-9)
     Box((0, 0, 0), (1, 1, 1)).WriteBrep(str(tmp_path / "box.brep"))
-    with pytest.raises(ValueError, match=r"several planes; netgen\.occ"):
+    assert isinstance(px.FromBrep(tmp_path / "box.brep"), px3.Shape)
+    monkeypatch.setattr(planex._occ, "loaded", False)
+    with pytest.raises(ValueError, match=r"^FromStep: a face lies on a .*, not a plane; with planex2d-occ installed"):
+        px.FromStep(tmp_path / "cyl.step")
+    with pytest.raises(ValueError, match=r"several planes; with planex2d-occ installed \(pip install planex2d\[occ\]\)"):
         px.FromBrep(tmp_path / "box.brep")
 
 

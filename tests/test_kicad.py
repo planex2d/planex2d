@@ -17,6 +17,11 @@ BOARD = os.path.join(os.path.dirname(__file__), "data", "kicad", "small_board.ki
 MM2 = 1e-6
 
 
+def _stack(*args, **kwargs):
+    """the board in 3d as netgen's shape, as these tests read it (px.FromKiCad gives a px3.Shape)"""
+    return px.FromKiCad(*args, **kwargs).ToOCCShape()
+
+
 def areas_by_name(shape):
     out = {}
     for f in shape.faces:
@@ -64,7 +69,7 @@ def test_layer_choice_and_errors():
     with pytest.raises(ValueError, match="F.Cu, B.Cu"):
         px.FromKiCad(BOARD, "In1.Cu")
     with pytest.raises(ValueError, match="2 copper layers need 1"):
-        px.FromKiCad(BOARD, [0.8, 0.8])
+        _stack(BOARD, [0.8, 0.8])
 
 
 def test_kicad_10_nets_by_name_and_unfilled_zones(tmp_path):
@@ -115,7 +120,7 @@ def test_fit_arcs_fits_a_zone_fill_in_2d_and_before_the_3d_build(tmp_path):
     fitted = px.FromKiCad(path, "F.Cu")
     assert len(fitted.arcs) > 0 and len(fitted.lines) == 0
     # a dict of options crashed the prisms (read without the GIL)
-    board = px.FromKiCad(path, [1.5], fit_arcs={"tol": 1e-6})
+    board = _stack(path, [1.5], fit_arcs={"tol": 1e-6})
     assert board.solids[0].mass == pytest.approx(60 * 40 * 1.5 * 1e-9, rel=1e-9)
     assert any(f.name == "A" for f in board.faces)
 
@@ -126,7 +131,7 @@ def test_copper_meeting_part_of_a_hole_stacks_in_3d(tmp_path):
     body = ('(footprint "t:h" (layer "F.Cu") (at 30 20)\n'
             '  (pad "" np_thru_hole circle (at 0 0) (size 1 1) (drill 1) (layers "*.Cu" "*.Mask")))\n'
             ' (gr_rect (start 30 15) (end 40 25) (stroke (width 0) (type solid)) (fill yes) (layer "B.Cu") (net 1))')
-    board = px.FromKiCad(kicad_board(tmp_path, body), [1.5])
+    board = _stack(kicad_board(tmp_path, body), [1.5])
     assert board.solids[0].mass == pytest.approx((60 * 40 - math.pi * 0.25) * 1.5 * 1e-9, rel=1e-9)
     assert any(f.name == "npth" for f in board.faces)
 
@@ -135,7 +140,7 @@ def test_copper_nanometres_from_an_outline_corner_stacks_in_3d(tmp_path):
     # the copper's vertex on the outline 20 nm from its corner: the export's small-edge removal moved the corner
     body = ('(gr_poly (pts (xy 50 40) (xy 59.99998 40) (xy 55 35)) (stroke (width 0) (type solid)) (fill yes) '
             '(layer "B.Cu") (net 1))')
-    board = px.FromKiCad(kicad_board(tmp_path, body), [1.5], remove_edges_smaller=1e-7, close_gaps_smaller=1e-7,
+    board = _stack(kicad_board(tmp_path, body), [1.5], remove_edges_smaller=1e-7, close_gaps_smaller=1e-7,
                          merge_collinear_closer=1e-7, merge_slivers_thinner=0)
     assert px._planex.CheckShape(board)["valid"]
     assert board.solids[0].mass == pytest.approx(60 * 40 * 1.5 * 1e-9, rel=1e-9)
@@ -157,8 +162,8 @@ def test_a_zone_half_a_micrometre_short_of_the_board_edge_reaches_it(tmp_path):
     body = '(gr_rect (start 0.0005 0.0005) (end 59.9995 39.9995) (stroke (width 0) (type solid)) (fill yes) (layer "B.Cu") (net 1))'
     path = kicad_board(tmp_path, body)
     bottom = lambda board: {f.name for f in board.faces if abs(f.center.z) < 1e-9}
-    assert bottom(px.FromKiCad(path, [1.53])) == {"A"}
-    assert None in bottom(px.FromKiCad(path, [1.53], merge_slivers_thinner=0))
+    assert bottom(_stack(path, [1.53])) == {"A"}
+    assert None in bottom(_stack(path, [1.53], merge_slivers_thinner=0))
 
 
 def test_the_cleanup_defaults_are_sizes_no_board_is_made_with():
@@ -196,7 +201,7 @@ def test_fromkicad_takes_its_defaults_from_the_board_options(tmp_path):
 
 
 def test_stackup_in_3d():
-    board = px.FromKiCad(BOARD, [1.6])
+    board = _stack(BOARD, [1.6])
     assert [s.name for s in board.solids] == ["dielectric_1"]
     assert board.solids[0].mass == pytest.approx((40 * 20 - 2 * math.pi * 0.25) * 1.6 * 1e-9, rel=1e-6)
     names = {f.name for f in board.faces}
@@ -267,7 +272,7 @@ def test_copper_is_gold_and_the_board_green():
     assert rgb(profile.faces[0].col) == GREEN
     assert {rgb(e.col) for e in profile.edges if e.name == "pth"} == {GOLD}
     assert {rgb(e.col) for e in profile.edges if e.name != "pth"} == {GREEN}
-    board = px.FromKiCad(BOARD, [1.6])
+    board = _stack(BOARD, [1.6])
     for f in board.faces:
         assert rgb(f.col) in (GOLD, GREEN) and (f.name not in ("pth", "SIG", "GND") or rgb(f.col) == GOLD), f.name
     # copper without a net has no name: gold all the same
@@ -283,7 +288,7 @@ def test_blind_vias_keep_the_colours(tmp_path):
  (gr_rect (start 0 0) (end 10 10) (stroke (width 0.05) (type default)) (fill no) (layer "Edge.Cuts"))
  (via blind (at 5 5) (size 1) (drill 0.4) (layers "F.Cu" "In1.Cu") (net 1))
 )''')
-    board = px.FromKiCad(str(path), [0.5, 1.0])
+    board = _stack(str(path), [0.5, 1.0])
     assert [s.name for s in board.solids] == ["dielectric_1", "dielectric_2"]
     walls = [f for f in board.faces if f.name == "pth"]
     assert walls and {rgb(f.col) for f in walls} == {GOLD}
@@ -440,7 +445,7 @@ def test_plated_and_unplated_holes_are_named_pth_and_npth(tmp_path):
     assert {"pth", "npth"} <= names(layers["Edge.Cuts"])
     assert not any("via" in names(s) for s in layers.values())
     assert layers["Edge.Cuts"].mass / MM2 == pytest.approx(60 * 40 - math.pi * (0.25**2 + 0.5**2 + 1.5**2), rel=1e-12)
-    board = px.FromKiCad(path, [1.6])
+    board = _stack(path, [1.6])
     walls = [f for f in board.faces if f.name in ("pth", "npth")]
     assert {f.name for f in walls} == {"pth", "npth"} and {rgb(f.col) for f in walls} == {GOLD}
 
@@ -525,19 +530,19 @@ def test_a_stackup_gives_the_entry_for_the_boards_copper_layers(tmp_path):
     path = kicad_board(tmp_path, '(via (at 10 10) (size 1) (drill 0.5) (layers "F.Cu" "B.Cu") (net 1))', inner=2)
     area = 60 * 40 - math.pi * 0.25**2
     expected = {"dielectric_1": area * 0.2104, "dielectric_2": area * 1.065, "dielectric_3": area * 0.2104}
-    assert solid_volumes_mm3(px.FromKiCad(path, px.stackups.jlc7628)) == pytest.approx(expected, rel=1e-6)
-    assert solid_volumes_mm3(px.FromKiCad(path, [0.2104, 1.065, 0.2104])) == pytest.approx(expected, rel=1e-6)
+    assert solid_volumes_mm3(_stack(path, px.stackups.jlc7628)) == pytest.approx(expected, rel=1e-6)
+    assert solid_volumes_mm3(_stack(path, [0.2104, 1.065, 0.2104])) == pytest.approx(expected, rel=1e-6)
     six = kicad_board(tmp_path, "", inner=4)
-    volumes = solid_volumes_mm3(px.FromKiCad(six, px.stackups.jlc7628))
+    volumes = solid_volumes_mm3(_stack(six, px.stackups.jlc7628))
     assert [volumes["dielectric_%d" % k] for k in range(1, 6)] == pytest.approx(
         [2400 * t for t in (0.2104, 0.4, 0.2028, 0.4, 0.2104)], rel=1e-6)
 
 
 def test_a_stackup_without_an_entry_for_the_board_raises():
     with pytest.raises(ValueError, match="the stackup has entries for 4 and 6 copper layers, the board has 2"):
-        px.FromKiCad(BOARD, px.stackups.jlc7628)
+        _stack(BOARD, px.stackups.jlc7628)
     with pytest.raises(ValueError, match="the stackup has entries for 6 copper layers, the board has 2"):
-        px.FromKiCad(BOARD, px.stackups.jlc7628d)
+        _stack(BOARD, px.stackups.jlc7628d)
 
 
 def test_the_stackup_in_the_board_file(tmp_path):
@@ -547,10 +552,10 @@ def test_the_stackup_in_the_board_file(tmp_path):
                'addsublayer (thickness 0.2 locked) (material "FR4") (epsilon_r 4.5)) '
                '(layer "B.Cu" (type "copper") (thickness 0.035)) (layer "B.Mask" (type "Bottom Solder Mask") '
                '(thickness 0.01)))')
-    board = px.FromKiCad(kicad_board(tmp_path, "", setup=stackup), px.stackups.kicad)
+    board = _stack(kicad_board(tmp_path, "", setup=stackup), px.stackups.kicad)
     assert solid_volumes_mm3(board) == pytest.approx({"dielectric_1": 2400 * 0.3}, rel=1e-6)
     with pytest.raises(ValueError, match=r"px.stackups.kicad\): the board file has no stackup"):
-        px.FromKiCad(BOARD, px.stackups.kicad)
+        _stack(BOARD, px.stackups.kicad)
 
 
 def test_video_board_own_stackup_is_its_dielectrics():
@@ -743,7 +748,7 @@ def test_a_board_of_another_program_is_converted_by_kicad_cli(no_kicad, eagle):
     for name in native:
         assert areas_by_name(layers[name]) == pytest.approx(areas_by_name(native[name]), rel=1e-12)
     with pytest.raises(ValueError, match=re.escape("FromKiCad(%r, stackup): 2 copper layers need 1" % eagle)):
-        px.FromKiCad(eagle, [0.8, 0.8])
+        _stack(eagle, [0.8, 0.8])
 
 
 def test_kicad_cli_is_taken_from_the_variable_the_path_then_where_kicad_installs_it(no_kicad, eagle):
@@ -1014,7 +1019,7 @@ def test_copper_on_and_past_the_outline_stacks_in_3d(tmp_path):
     body = ('(gr_rect (start -1 10) (end 3 14) (stroke (width 0) (type solid)) (fill yes) (layer "F.Cu") (net 1))\n'
             '(gr_rect (start 20 36) (end 26 40) (stroke (width 0) (type solid)) (fill yes) (layer "F.Cu") (net 1))\n'
             '(gr_rect (start 50 0) (end 55 3) (stroke (width 0) (type solid)) (fill yes) (layer "B.Cu") (net 1))')
-    board = px.FromKiCad(kicad_board(tmp_path, body), [1.5])
+    board = _stack(kicad_board(tmp_path, body), [1.5])
     assert [s.name for s in board.solids] == ["dielectric_1"]
     assert board.solids[0].mass == pytest.approx(60 * 40 * 1.5 * 1e-9, rel=1e-6)
     copper = sorted(round(f.mass * 1e6, 6) for f in board.faces if f.name == "A")

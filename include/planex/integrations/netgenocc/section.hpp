@@ -4,6 +4,7 @@
 #pragma once
 
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include <BRepAdaptor_Surface.hxx>
@@ -65,6 +66,7 @@ namespace planex2d {
         return std::move(s.shape);
     }
 
-    Shape FromOCC(const TopoDS_Shape &shape);
+    Shape FromOCC(const TopoDS_Shape &shape, const std::string &call);
+    bool IsPlanar(const TopoDS_Shape &shape);
 
 }

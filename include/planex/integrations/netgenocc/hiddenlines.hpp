@@ -194,22 +194,36 @@ namespace planex2d {
         std::vector<FoldAxis> foldAxes;
     };
 
+    TopoDS_Shape DrawableShape(const TopoDS_Shape &shape);
     ViewEdges ViewLines(const TopoDS_Shape &shape, const AxisSystem &axes);
 
     struct Shading {
         std::vector<std::array<Vertex, 3>> triangles;
         std::vector<double> light;
         std::vector<std::array<double, 3>> depth;
+        std::vector<std::optional<std::array<double, 4>>> col;
     };
 
-    Shading ShadedTriangles(const TopoDS_Shape &shape, const AxisSystem &axes, double deflection);
+    // #fff2a8: a face that bounds no solid, a surface, in planex's pictures
+    constexpr std::array<double, 4> surfaceColor = {1.0, 242.0 / 255.0, 168.0 / 255.0, 1.0};
 
+    Shading ShadedTriangles(const TopoDS_Shape &shape, const AxisSystem &axes, double deflection, bool ownColors);
+
+    // col: per pixel its face's color, NaN for a face without one
     struct ShadedImage {
         Vertex low;
         size_t width = 0, height = 0;
         std::vector<double> light;
+        std::vector<std::array<double, 3>> col;
     };
 
     ShadedImage Rasterized(const Shading &s, double pixel);
+
+    struct ColoredWire {
+        Wire wire;
+        std::array<double, 4> col;
+    };
+
+    std::vector<ColoredWire> ColoredEdges(const TopoDS_Shape &shape, const AxisSystem &axes);
 
 }

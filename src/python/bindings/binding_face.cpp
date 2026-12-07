@@ -17,21 +17,26 @@ void BindFace(py::class_<Face> &face) {
         .def(py::init<>(),
              "Face()\n"
              "Face(wires: list[Wire])\n"
+             "Face(wire: Wire)\n"
              "Face(view: FaceView)\n\n"
-             "The region bounded by the wires, a copy of a face of a shape, or an empty face.\n\n"
+             "The region bounded by the wires (or the one wire), a copy of a face of a shape, or an empty face.\n\n"
              "Holes come by nesting; stretches drawn twice by closed wires cancel, an open wire's stretch on another edge "
              "is left out.\n\n"
              "Args:\n"
              "    wires: the wires that bound the region.\n"
+             "    wire: one wire that bounds it, as the list of that one wire.\n"
              "    view: a face of a shape (shape.faces[0]).\n\n"
              "Raises:\n"
              "    ValueError: the region has several parts (px.Shape(wires) keeps them all); the wires bound no region "
              "because a wire is open.\n\n"
              "Examples:\n"
              "    px.Face([outline, hole])\n"
+             "    px.Face(px.Circle((0, 0), 5))\n"
              "    px.Face(shape.faces[0])")
         .def(py::init([](const WireList &wires) { return wires.Region("Face(wires)").SingleFace("Face(wires)"); }),
              py::arg("wires"), "")
+        .def(py::init([](const Wire &wire) { return WireList{{wire}}.Region("Face(wire)").SingleFace("Face(wire)"); }),
+             py::arg("wire"), "")
         .def_property_readonly("lines", &Face::Lines, "lines: list[LineEdge]\n\nThe lines among the edges, copies.")
         .def_property_readonly("arcs", &Face::Arcs, "arcs: list[ArcEdge]\n\nThe arcs among the edges, copies.")
         .def_property_readonly("circles", &Face::Circles, "circles: list[CircleEdge]\n\nThe circles among the edges, copies.")

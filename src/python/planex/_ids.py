@@ -9,7 +9,7 @@ import re
 from . import _planex as px
 
 ID_TEXT = ("the id of what it returns (of a list's items id.1, id.2, ..., of a dict's id.key); default the kind that made "
-           "it and a number, given when first asked for.")
+           "it and a number, given when it is made.")
 ID_DOC = "\n\nid: " + ID_TEXT
 
 # the calls that return new objects, per class
@@ -61,6 +61,11 @@ def _named(obj, id):
         obj._id = id
 
 
+def _numbered(obj):
+    """obj with its number: asking for its id gives it the next one of its kind if it has none yet"""
+    getattr(obj, "id", None)
+
+
 def with_id(f, kind=None):
     """f with id=; kind: the kind its results' auto ids count in"""
 
@@ -68,11 +73,17 @@ def with_id(f, kind=None):
     def call(*args, id=None, **kwargs):
         if id is not None:
             px._CheckUserId(id)
-        r = f(*args, **kwargs)
+        px._PauseIds()
+        try:
+            r = f(*args, **kwargs)
+        finally:
+            outermost = px._ResumeIds()
         if kind is not None:
             _each(r, lambda x: x._SetIdKind(kind) if hasattr(x, "_SetIdKind") else None)
         if id is not None:
             _named(r, id)
+        elif outermost:
+            _each(r, _numbered)
         return r
 
     call.__doc__ = _with_id_doc(f.__doc__ or "")

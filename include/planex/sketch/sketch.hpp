@@ -96,7 +96,7 @@ namespace planex2d {
         template <class Other>
         explicit BasicSketch(const BasicSketch<Other> &o)
             : s(o.s), axes(o.axes), book(o.book), props(o.props), roles(o.roles), pointElementOf(o.pointElementOf), pen(o.pen), parked(o.parked),
-              normalPen(o.normalPen) {
+              normalPen(o.normalPen), projectionSources(o.projectionSources) {
             if constexpr (std::is_same_v<Store, sketch::Geometry>)
                 WithoutConstraints();
         }
@@ -152,6 +152,13 @@ namespace planex2d {
         BasicSketch &AddProjection(const Projection &p, bool asConstruction, const std::optional<std::string> &name, const std::string &kind,
                                    const std::optional<std::string> &id, bool hold = true);
         std::string ProjectedReference(const Projection &p, const std::string &call);
+        virtual BasicSketch &Reproject(const std::vector<std::pair<std::string, Projection>> &projections, const std::string &call);
+        const std::map<std::string, ProjectionSource> &ProjectionSources() const { return projectionSources; }
+        void RenameProjectionOwner(const std::string &from, const std::string &to) {
+            for (auto &[scope, source] : projectionSources)
+                if (source.owner == from)
+                    source.owner = to;
+        }
         BasicSketch &NamedPoint(const std::string &name, const Vertex &p);
         std::string AddAxisLine(const Vertex &p, const Vertex &along, const std::string &prefix, const std::optional<std::string> &id);
         std::string AddCentreBisector(const std::string &a, const std::string &b, const std::optional<std::string> &id);
@@ -178,6 +185,11 @@ namespace planex2d {
         BasicSketch &Rotate(const Axis &axis, double angle);
         BasicSketch &Translate(const Vertex &d);
         BasicSketch &Translate(const Vector3 &v);
+        // the plane goes to axes, what is drawn stays where it is in it
+        BasicSketch &SetAxes(const AxisSystem &to) {
+            axes = to;
+            return *this;
+        }
         BasicSketch &Scale(const Vertex &c, double f, bool scaleMaxh = false, bool scaleMinh = false);
         BasicSketch &Scale(const Vector3 &p, double f, bool scaleMaxh = false, bool scaleMinh = false);
         BasicSketch &Mirror(const std::string &axis);
@@ -227,6 +239,9 @@ namespace planex2d {
         BasicSketch &TrimChain(const std::string &wire, const std::vector<std::string> &cutterIds, const Vertex &nearPoint);
         virtual BasicSketch &Fillet(const std::vector<Vertex> &at, double r, bool curvature, const std::vector<std::string> &ids, const std::vector<Properties> &given);
         virtual BasicSketch &Chamfer(const std::vector<Vertex> &at, const ChamferRule &rule, const std::vector<std::string> &ids, const std::vector<Properties> &given);
+        std::optional<std::vector<size_t>> CurvesOf(const std::string &id) const;
+        std::vector<Vertex> CornersBetween(const std::vector<size_t> &elements);
+        std::vector<size_t> DrawnCurves() const;
         virtual BasicSketch &Connect(const std::string &a, const std::string &b, sketch::Kind continuity, bool reverse, const sketch::Options &opt);
 
         // sketchremove.hpp
@@ -312,6 +327,8 @@ namespace planex2d {
         size_t PenPoint(const Options &opt);
         size_t EndPoint(const Vertex &end, const Options &opt);
         BasicSketch &ArcThrough(const Vertex &center, const Vertex &end, bool ccw, const Vertex &heading, const std::vector<sketch::Kind> &flags, const Options &opt);
+        bool IsShapedLike(const sketch::Element &mine, const sketch::Geometry &g, const sketch::Element &other) const;
+        void TakePlace(const sketch::Element &mine, const sketch::Geometry &g, const sketch::Element &other);
 
         // sketchconstruct.hpp
         sketch::Pen HelperPen() const;
@@ -405,9 +422,13 @@ namespace planex2d {
         std::unordered_map<size_t, size_t> pointElementOf;
         sketch::PenState pen;
         std::optional<sketch::PenState> parked, normalPen;
+        std::map<std::string, ProjectionSource> projectionSources;
         // set while an arm is cut, for the constraint sketch: the constraints of the element cut stay on its far end and
         // the corner
         bool cornering = false;
+        // set while a Fillet or Chamfer of several corners runs: its call's id, which its new elements and dimensions
+        // stand under
+        std::optional<std::string> cornerScope;
     };
 
     using Sketch = BasicSketch<sketch::Geometry>;

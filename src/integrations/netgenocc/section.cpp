@@ -5,9 +5,12 @@
 
 #include <optional>
 
+#include "planex/integrations/netgenocc/occprops.hpp"
+
 namespace planex2d {
 
-    Wire SectionEdges(const TopoDS_Shape &shape, const AxisSystem &axes) {
+    Wire SectionEdges(const TopoDS_Shape &given, const AxisSystem &axes) {
+        const TopoDS_Shape shape = CopiedForOCC(given);
         Wire out(axes);
         BRepAlgoAPI_Section section(shape, gp_Pln(ToOCC(axes)), false);
         section.Approximation(true);
@@ -122,11 +125,11 @@ namespace planex2d {
         return {parts.size() == 1 ? parts.front() : Glue(parts), std::move(free.points)};
     }
 
-    Shape FromOCC(const TopoDS_Shape &shape) {
+    Shape FromOCC(const TopoDS_Shape &shape, const std::string &call) {
         const std::string advice = "; px.Intersect3d(plane, shape) gives a section, px.Project(shape, plane) a projection";
         AxisSystem axes;
         try {
-            axes = SketchAxes(shape, std::nullopt, std::nullopt, "FromOCC");
+            axes = SketchAxes(shape, std::nullopt, std::nullopt, call);
         } catch (const std::invalid_argument &e) {
             throw std::invalid_argument(e.what() + advice);
         }
@@ -134,7 +137,7 @@ namespace planex2d {
         for (TopExp_Explorer f(shape, TopAbs_FACE); f.More(); f.Next()) {
             const TopoDS_Face &face = TopoDS::Face(f.Current());
             if (!InPlane(face, axes))
-                throw std::invalid_argument("FromOCC: a face is curved or not in the plane of the rest" + advice);
+                throw std::invalid_argument(call + ": a face is curved or not in the plane of the rest" + advice);
             if (Wire region = InitialClean(ProjectedFaceEdges(face, axes)); !region.Empty())
                 parts.emplace_back(std::move(region), PropertiesOf(face));
         }
@@ -150,6 +153,20 @@ namespace planex2d {
         if (parts.empty())
             throw std::invalid_argument("FromOCC: the shape has no edges");
         return parts.size() == 1 ? parts.front() : Glue(parts);
+    }
+
+    bool IsPlanar(const TopoDS_Shape &shape) {
+        if (TopExp_Explorer(shape, TopAbs_SOLID).More() || !TopExp_Explorer(shape, TopAbs_EDGE).More() ||
+            TopExp_Explorer(shape, TopAbs_VERTEX, TopAbs_EDGE).More())
+            return false;
+        BRepLib_FindSurface find(shape, -1.0, true);
+        if (!find.Found() || GeomAdaptor_Surface(find.Surface()).GetType() != GeomAbs_Plane)
+            return false;
+        const AxisSystem axes = SketchAxes(shape, std::nullopt, std::nullopt, "IsPlanar");
+        for (TopExp_Explorer f(shape, TopAbs_FACE); f.More(); f.Next())
+            if (!InPlane(TopoDS::Face(f.Current()), axes))
+                return false;
+        return true;
     }
 
 }

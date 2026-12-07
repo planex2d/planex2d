@@ -12,6 +12,7 @@
 #include <TopExp_Explorer.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Face.hxx>
+#include <gp_Dir.hxx>
 #include <gp_Pln.hxx>
 
 #include "planex/core/axissystem.hpp"
@@ -20,6 +21,22 @@
 namespace planex2d {
 
     gp_Pln PlaneOf(const TopoDS_Shape &shape, const std::string &call);
+
+    // out of the face's solid: the surface's normal is X x Y, against the frame's axis where the frame is left-handed (a
+    // mirrored plane), and the face's orientation turns it round
+    inline gp_Dir OutwardNormalOf(const gp_Pln &surface, const TopoDS_Face &face) {
+        const bool along = surface.Position().Direct() == (face.Orientation() != TopAbs_REVERSED);
+        return along ? surface.Axis().Direction() : surface.Axis().Direction().Reversed();
+    }
+
+    // the normal points out of the face's solid
+    inline std::optional<gp_Pln> FlatPlaneOf(const TopoDS_Face &face) {
+        const BRepAdaptor_Surface s(face);
+        if (s.GetType() != GeomAbs_Plane)
+            return std::nullopt;
+        const gp_Pln p = s.Plane();
+        return p.Position().Direct() && face.Orientation() != TopAbs_REVERSED ? p : gp_Pln(p.Location(), OutwardNormalOf(p, face));
+    }
 
     // the plane of a planar OCC shape, its origin the global origin projected onto it
     inline AxisSystem SketchAxes(const TopoDS_Shape &shape, const std::optional<Vector3> &origin, const std::optional<Vector3> &axis,

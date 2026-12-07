@@ -75,7 +75,8 @@ def FromNACA(code: str, /, chord: float = 1.0, trailing_edge: OffsetForm = px.Of
 
     Each side is the exact contour of the series' formulas, as parametric curves fitted to about 1e-12 of the chord, a
     side in two where its camber line changes formula (a cambered airfoil has four curves, a symmetric one two); the
-    sides meet at the leading edge with one tangent and curvature.
+    sides meet at the leading edge with one tangent and curvature. Where the camber line changes formula its curvature
+    jumps, so the formulas' own contour turns there by a fraction of a milliradian (3e-4 rad on a '2412').
 
     Args:
         code: the airfoil, 4 digits ('2412') or 5 digits ('23012', reflex '23112').

@@ -9,7 +9,21 @@ import numpy as np
 import pytest
 
 import planex as px
+
 from planex._drawing import _Lettering
+
+
+def _pad(*args, **kwargs):
+    from planex import px3
+
+    return px3.Pad(*args, **kwargs).ToOCCShape()
+
+
+def _pocket(*args, **kwargs):
+    from planex import px3
+
+    return px3.Pocket(*args, **kwargs).ToOCCShape()
+
 
 pytest.importorskip("matplotlib")
 
@@ -49,18 +63,18 @@ def lever():
     sk.Constrain("hub.center", "eye.center", px.Distance, 100)
     sk.Constrain("hub", px.Radius, 22)
     sk.Constrain("eye", px.Radius, 16)
-    part = px.Pad(sk, 12, length2=12)
+    part = _pad(sk, 12, length2=12)
     for face in (part.faces.Max(occ.Z), part.faces.Min(occ.Z)):
         boss = px.Sketch(face)
         boss.Circle(22, id="boss")
         boss.Constrain("boss.center", "origin", px.Coincident)
         boss.Constrain("boss", px.Radius, 22)
-        part = part + px.Pad(boss, 4)
+        part = part + _pad(boss, 4)
     bore = px.Sketch(part.faces.Max(occ.Z))
     bore.Circle(10, id="bore")
     bore.Constrain("bore.center", "origin", px.Coincident)
     bore.Constrain("bore", px.Radius, 10)
-    return px.Pocket(part, bore, until=px.last)
+    return _pocket(part, bore, until=px.last)
 
 
 def slanted():

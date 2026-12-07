@@ -175,6 +175,15 @@ namespace planex2d {
         // ends apart by rounding only (a closed curve converted or projected) make a closed curve
         if (nodes.front() != nodes.back() && nodes.front().IsClose(nodes.back(), Tol(all.NormInf())))
             nodes.back() = nodes.front();
+        // a span whose ends meet (a loft's section: one closed span of degree 14) gets a node in its middle: a fit from a point to
+        // itself is empty; its halves are not checked again, so a span that is one point stays empty and Pieces refuses it
+        for (size_t k = 1; k < u.size(); ++k)
+            if (nodes[k] == nodes[k - 1]) {
+                const double m = 0.5 * (u[k - 1] + u[k]);
+                u.insert(u.begin() + (long)k, m);
+                nodes.insert(nodes.begin() + (long)k, c.At(m));
+                ++k;
+            }
         return Pieces(c, u, nodes, ApproximationTol(nodes));
     }
 

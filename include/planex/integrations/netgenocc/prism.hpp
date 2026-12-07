@@ -14,6 +14,7 @@
 #include <BRepAlgoAPI_Common.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
 #include <BRepBndLib.hxx>
+#include <BRepBuilderAPI_MakeShape.hxx>
 #include <BRepGProp.hxx>
 #include <BRepLib.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
@@ -50,8 +51,9 @@ namespace planex2d {
     struct PrismEnd {
         Until reach = Until::No;
         std::optional<gp_Pln> plane;
+        std::optional<TopoDS_Face> face;
 
-        bool IsGiven() const { return reach != Until::No || plane; }
+        bool IsGiven() const { return reach != Until::No || plane || face; }
     };
 
     struct Profile {
@@ -67,6 +69,8 @@ namespace planex2d {
         PrismEnd until;
         // with until: the end this far from the plane along its normal, past it if positive
         double offset = 0.0;
+        // radians; positive narrows the solid away from the profile's plane
+        double draft = 0.0;
         TopoDS_Shape target;
 
         gp_Vec Along(double d) const { return gp_Vec(dir).Multiplied(d); }
@@ -102,10 +106,12 @@ namespace planex2d {
     }
 
     // netgen keys properties by shape and location: the moved base's parts take those of the profile's parts
-    inline void MergeGenerated(BRepPrimAPI_MakePrism &prism, const TopoDS_Shape &moved, const TopoDS_Shape &source) {
-        for (const TopoDS_Shape &made : prism.Generated(moved))
+    inline void MergeGenerated(BRepBuilderAPI_MakeShape &sweep, const TopoDS_Shape &moved, const TopoDS_Shape &source) {
+        for (const TopoDS_Shape &made : sweep.Generated(moved))
             MergeProperties(source, made);
     }
+
+    void MergeSweptProperties(BRepBuilderAPI_MakeShape &sweep, const TopoDS_Shape &base, const TopoDS_Shape &profile);
 
     inline Bnd_Box OCCBox(const TopoDS_Shape &s) {
         Bnd_Box box;
@@ -130,6 +136,10 @@ namespace planex2d {
     }
 
     TopoDS_Solid Swept(const Profile &profile, const gp_Vec &back, const gp_Vec &along);
+
+    TopoDS_Solid Extruded(const Profile &profile, const PrismCall &c, double back, double along);
+
+    TopoDS_Solid EndedAtFace(const TopoDS_Face &end, const Profile &profile, const PrismCall &c, bool last = false);
 
     // a box on the far side of the plane, as wide as the prism's reach: it takes the prism's far end off
     struct FarSide {
@@ -180,6 +190,13 @@ namespace planex2d {
         return OneOrCompound(PrismsOf(profile, c));
     }
 
-    TopoDS_Shape PocketSolid(const TopoDS_Shape &profile, const PrismCall &c);
+    struct CutMessages {
+        std::string failed, removesAll, removesNothing;
+    };
+
+    TopoDS_Shape CutFrom(const TopoDS_Shape &target, const std::vector<TopoDS_Solid> &cutters, const CutMessages &messages,
+                         const std::string &scope);
+
+    TopoDS_Shape PocketSolid(const TopoDS_Shape &profile, const PrismCall &c, const std::string &scope);
 
 }

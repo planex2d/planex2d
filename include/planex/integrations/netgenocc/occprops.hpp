@@ -3,9 +3,9 @@
 
 #pragma once
 
+#include <string>
 #include <vector>
 
-#include <BRepBuilderAPI_MakeShape.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopTools_ListOfShape.hxx>
 #include <TopoDS_Shape.hxx>
@@ -23,6 +23,20 @@ namespace planex2d {
     }
 
     void SetProperties(const TopoDS_Shape &s, const Properties &p);
+    void ReplaceProperties(const TopoDS_Shape &s, const Properties &p);
+
+    // px3's ids live next to netgen's table, keyed the same way; "" = none
+    std::string IdOf(const TopoDS_Shape &s);
+    void SetIdOf(const TopoDS_Shape &s, const std::string &id);
+    void PassId(const std::string &id, const TopTools_ListOfShape &pieces);
+    void PassId(const std::string &id, const TopoDS_Shape &to);
+    void ClearIdsOf(const TopoDS_Shape &s);
+    std::vector<TopoDS_Shape> WithIdsApart(std::vector<TopoDS_Shape> operands, const std::string &scope);
+
+    std::vector<TopoDS_Shape> CopiedForOCC(const std::vector<TopoDS_Shape> &shapes);
+    size_t IdCount();
+    size_t PropertyCount();
+    inline TopoDS_Shape CopiedForOCC(const TopoDS_Shape &shape) { return CopiedForOCC(std::vector<TopoDS_Shape>{shape}).front(); }
 
     // fractions of the OCC curve's parameter range, as netgen's edge division reads them
     inline void SetPartition(const TopoDS_Shape &edge, const std::vector<double> &params) {
@@ -34,16 +48,34 @@ namespace planex2d {
         netgen::OCCGeometry::GetProperties(edge).partition = std::move(a);
     }
 
-    // netgen::PropagateProperties also carries identifications, which needs netgen symbols that are not exported
-    inline void PropagateProperties(BRepBuilderAPI_MakeShape &builder, const TopoDS_Shape &original) {
-        for (TopAbs_ShapeEnum type : {TopAbs_FACE, TopAbs_EDGE, TopAbs_VERTEX})
+    // netgen::PropagateProperties also carries identifications, which needs netgen symbols that are not exported; the builder
+    // is any of OCC's with Modified (BRepOffset_MakeOffset is no BRepBuilderAPI_MakeShape)
+    template <class Builder>
+    void PropagateProperties(Builder &builder, const TopoDS_Shape &original) {
+        for (TopAbs_ShapeEnum type : {TopAbs_SOLID, TopAbs_FACE, TopAbs_EDGE, TopAbs_VERTEX})
             for (TopExp_Explorer e(original, type); e.More(); e.Next()) {
+                if (const std::string id = IdOf(e.Current()); !id.empty())
+                    PassId(id, builder.Modified(e.Current()));
                 if (!netgen::OCCGeometry::HaveProperties(e.Current()))
                     continue;
                 netgen::ShapeProperties prop = netgen::OCCGeometry::GetProperties(e.Current());
                 for (const TopoDS_Shape &m : builder.Modified(e.Current()))
                     netgen::OCCGeometry::GetProperties(m).Merge(prop);
             }
+    }
+
+    // OCC's draft leaves the faces it tilts out of Modified; ModifiedShape has them
+    template <class Modifier>
+    void PropagateToModifiedFaces(Modifier &modifier, const TopoDS_Shape &original) {
+        for (TopExp_Explorer f(original, TopAbs_FACE); f.More(); f.Next()) {
+            const TopoDS_Shape image = modifier.ModifiedShape(f.Current());
+            if (const std::string id = IdOf(f.Current()); !id.empty())
+                PassId(id, image);
+            if (netgen::OCCGeometry::HaveProperties(f.Current())) {
+                const netgen::ShapeProperties prop = netgen::OCCGeometry::GetProperties(f.Current());
+                netgen::OCCGeometry::GetProperties(image).Merge(prop);
+            }
+        }
     }
 
 }

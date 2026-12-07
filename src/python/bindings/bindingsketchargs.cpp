@@ -37,6 +37,11 @@ Vertex PointArg(const py::handle &h, const std::string &call) {
 
 std::optional<Vertex> StartArg(const py::handle &h, const std::string &call) {
     const auto shown = [&] { return py::repr(h).cast<std::string>(); };
+    // a selection (Max, Min) stands for its one element: a point is the start, a face gives the plane
+    if (py::hasattr(h, "_items")) {
+        const py::list items = h.attr("_items");
+        return items.size() == 1 && py::hasattr(items[0], "_hv") ? std::optional(PointArg(items[0], call)) : std::nullopt;
+    }
     if (py::hasattr(h, "_hv"))
         return PointArg(h, call);
     if (py::isinstance<py::str>(h))
@@ -53,23 +58,15 @@ std::optional<Vertex> StartArg(const py::handle &h, const std::string &call) {
     return std::nullopt;
 }
 
+// id= names the call: one corner's element, several corners' scope (id.1, id.2, ...)
 std::vector<std::string> CornerIds(const py::object &id, const std::string &call) {
-    std::vector<std::string> out;
     if (id.is_none())
-        return out;
-    if (py::isinstance<py::str>(id))
-        out.push_back(id.cast<std::string>());
-    else if (py::isinstance<py::list>(id) || py::isinstance<py::tuple>(id))
-        for (const py::handle &x : id) {
-            if (!py::isinstance<py::str>(x))
-                throw py::type_error(call + "(id=...): an id is a str, not " + py::repr(x).cast<std::string>());
-            out.push_back(x.cast<std::string>());
-        }
-    else
-        throw py::type_error(call + "(id=...): id is a str for one corner or a list of str for several");
-    for (const std::string &one : out)
-        CheckUserId(one);
-    return out;
+        return {};
+    if (!py::isinstance<py::str>(id))
+        throw py::type_error(call + "(id=...): id is a str, the call's id; several corners are id.1, id.2, ... (not " +
+                             py::repr(id).cast<std::string>() + ")");
+    CheckUserId(id.cast<std::string>());
+    return {id.cast<std::string>()};
 }
 
 std::vector<Properties> CornerProps(const py::kwargs &kw, const std::string &call) {

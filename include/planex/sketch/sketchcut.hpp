@@ -3,7 +3,14 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <optional>
+#include <string>
+#include <vector>
+
 #include "planex/sketch/sketch.hpp"
+#include "planex/wire/corner.hpp"
 
 namespace planex2d {
 
@@ -326,21 +333,80 @@ namespace planex2d {
         return {{{ea, pa[i]}, {eb, pb[j]}}};
     }
 
+    // the drawn elements with ends an id names: the element, a wire's in its order, or a call group's as they were
+    // drawn; construction ones left out; nothing for a point or an id of no curve
+    template <class Store>
+    std::optional<std::vector<size_t>> BasicSketch<Store>::CurvesOf(const std::string &id) const {
+        std::vector<std::string> ids;
+        const auto element = book.byId.find(id);
+        if (element != book.byId.end() && element->second.isElement)
+            ids = {id};
+        else if (const auto wire = book.wires.find(id); wire != book.wires.end())
+            ids = wire->second;
+        else if (const auto group = book.idsUnder.find(id); group != book.idsUnder.end())
+            ids.assign(group->second.begin(), group->second.end());
+        std::vector<size_t> out;
+        bool curves = false;
+        for (const std::string &one : ids)
+            if (const auto it = book.byId.find(one); it != book.byId.end() && it->second.isElement && s.elements[it->second.index].HasEnds()) {
+                curves = true;
+                if (IsDrawn(it->second.index))
+                    out.push_back(it->second.index);
+            }
+        if (!curves)
+            return std::nullopt;
+        if (!book.wires.contains(id))
+            std::sort(out.begin(), out.end());
+        return out;
+    }
+
+    template <class Store>
+    std::vector<size_t> BasicSketch<Store>::DrawnCurves() const {
+        std::vector<size_t> out;
+        for (size_t e = sketch::ownElements; e < s.elements.size(); ++e)
+            if (IsDrawn(e) && s.elements[e].HasEnds())
+                out.push_back(e);
+        return out;
+    }
+
+    template <class Store>
+    std::vector<Vertex> BasicSketch<Store>::CornersBetween(const std::vector<size_t> &elements) {
+        std::vector<std::array<Arm, 2>> ends;
+        for (size_t e : elements) {
+            Wire w(axes);
+            AddEdges(e, w, VertexProps());
+            ends.push_back({Arm{w[0], false}, Arm{w[w.Size() - 1], true}});
+        }
+        return CornersAmong(ends);
+    }
+
+    // a call of several corners is one scope, its own id or the next Fillet.k / Chamfer.k, its elements numbered under
+    // it in the order of the corners (k.1, k.2); a call of one corner names its element itself
     template <class Store>
     template <class Rule>
     BasicSketch<Store> &BasicSketch<Store>::CutCorners(const std::vector<Vertex> &at, const Rule &rule, const std::vector<std::string> &ids,
                                                        const std::vector<Properties> &given, const std::string &call) {
         rule.Check(call);
-        if (!ids.empty() && ids.size() != at.size())
-            throw std::invalid_argument(call + ": " + std::to_string(ids.size()) + " ids for " + std::to_string(at.size()) +
-                                        " corners; give one id per corner (a str for one corner, a list for several)");
         if (given.size() > 1 && given.size() != at.size())
             throw std::invalid_argument(call + ": " + std::to_string(given.size()) + " values of a property for " +
                                         std::to_string(at.size()) + " corners; give one value for all or one per corner");
         Flush();
         Finish();
         sketch::Undoable(*this, [&] {
-            sketch::CornerMaker<BasicSketch, Rule>(*this, rule, call).Make(at, ids, given);
+            std::vector<std::string> named = ids;
+            if (at.size() > 1) {
+                cornerScope = book.NewId(call, ids.empty() ? std::nullopt : std::optional<std::string>(ids[0]));
+                named.clear();
+                for (size_t k = 0; k < at.size(); ++k)
+                    named.push_back(*cornerScope + "." + std::to_string(k + 1));
+            }
+            try {
+                sketch::CornerMaker<BasicSketch, Rule>(*this, rule, call).Make(at, named, given);
+            } catch (...) {
+                cornerScope.reset();
+                throw;
+            }
+            cornerScope.reset();
         });
         return *this;
     }

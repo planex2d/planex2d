@@ -32,6 +32,7 @@
 #include "planex/sketch/cornerparts.hpp"
 #include "planex/sketch/guards.hpp"
 #include "planex/sketch/offsetsides.hpp"
+#include "planex/sketch/projection.hpp"
 #include "planex/sketch/relationfinder.hpp"
 #include "planex/sketch/sketch.hpp"
 
@@ -73,6 +74,7 @@ namespace planex2d {
         // constraintsketchcalls.cpp
         ConstraintSketch &Mirror(const std::vector<std::string> &ids, const std::string &axis);
         ConstraintSketch &SetOrigin(const Vertex &p) override;
+        ConstraintSketch &Reproject(const std::vector<std::pair<std::string, Projection>> &projections, const std::string &call) override;
         ConstraintSketch &Cut(const std::string &id, const std::vector<std::string> &cutterIds, std::optional<Vertex> nearPoint, bool reverse,
                               bool trim, bool tied = true) override;
         ConstraintSketch &Fillet(const std::vector<Vertex> &at, double r, bool curvature, const std::vector<std::string> &ids,
@@ -235,7 +237,9 @@ namespace planex2d {
         void CornerMade(const FilletRule &rule, const sketch::CornerParts &c) override;
         void CornerMade(const CurvatureFilletRule &rule, const sketch::CornerParts &c) override;
         std::optional<std::string> ReverseOf(const std::string &id) const;
-        void ChamferDimensions(const std::string &id, const cs::ChamferInfo &info, double d, double second);
+        void ChamferDimensions(const std::string &element, const std::string &named, const cs::ChamferInfo &info, double d, double second);
+        void Dimensioned(cs::Constraint c, const std::string &name);
+        const cs::ChamferInfo &ChamferOf(const std::string &id) const;
         void CornerMade(const ChamferRule &rule, const sketch::CornerParts &c) override;
         void ApplyFlips();
         void Reversed();
@@ -373,6 +377,9 @@ namespace planex2d {
         std::map<std::string, std::vector<std::string>> companions;
         std::map<std::string, cs::PatternInfo> patterns;
         std::map<std::string, cs::ChamferInfo> chamfers;
+        // a dimension of a call of several corners: the hidden constraints of its other corners, which take its value;
+        // a chamfer call: its chamfers in order
+        std::map<std::string, std::vector<std::string>> followers, cornerCalls;
         std::map<std::string, cs::OffsetInfo> offsetInfos;
         std::map<std::string, cs::MirrorInfo> mirrors;
         std::vector<std::pair<std::string, std::string>> mirroredInCall;

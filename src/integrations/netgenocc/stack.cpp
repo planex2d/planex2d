@@ -3,13 +3,23 @@
 
 #include "planex/integrations/netgenocc/stack.hpp"
 
+#include <algorithm>
+
+#include <BRepBuilderAPI_Transform.hxx>
+#include <gp_Ax3.hxx>
+#include <gp_Trsf.hxx>
+
+#include "planex/integrations/netgenocc/convert.hpp"
+#include "planex/integrations/netgenocc/occprops.hpp"
+#include "planex/shape/shapeops.hpp"
+
 namespace planex2d {
 
     Interface InterfaceAt(const Shape &shape, double z, double q, const ArcFit &arcs, const SplineFit &fit, const Cleanup &cleanup) {
         Interface in;
         Shape s = shape;
         s.Translate(Vector3{0.0, 0.0, z});
-        for (const TopoDS_Shape &part : ToOCCParts(s, arcs, fit, cleanup, false)) {
+        for (const TopoDS_Shape &part : ToOCCParts(s, arcs, fit, cleanup, false, &in.edgeOf)) {
             for (TopExp_Explorer f(part, TopAbs_FACE); f.More(); f.Next())
                 in.caps.push_back(TopoDS::Face(f.Current()));
             for (TopExp_Explorer e(part, TopAbs_EDGE); e.More(); e.Next()) {
@@ -53,6 +63,9 @@ namespace planex2d {
         TopExp::Vertices(e, a, b);
         double f, l;
         Handle(Geom_Curve) c = BRep_Tool::Curve(e, f, l);
+        // a piece lies along the edge within the edge's own tolerance: planex reads an arc whose ends miss its circle with its
+        // center moved, off the OCC curve by far more than q
+        const double tol = std::max(q, BRep_Tool::Tolerance(e));
         const PointKey end = KeyOf(BRep_Tool::Pnt(b), q);
         PointKey at = KeyOf(BRep_Tool::Pnt(a), q);
         double along = f;
@@ -66,7 +79,7 @@ namespace planex2d {
                 double xf, xl;
                 Handle(Geom_Curve) xc = BRep_Tool::Curve(it->second, xf, xl);
                 GeomAPI_ProjectPointOnCurve on(xc->Value(0.5 * (xf + xl)), c, f, l);
-                if (on.NbPoints() > 0 && on.LowerDistance() <= q && on.LowerDistanceParameter() > along) {
+                if (on.NbPoints() > 0 && on.LowerDistance() <= tol && on.LowerDistanceParameter() > along) {
                     next = it->second;
                     along = on.LowerDistanceParameter();
                 }
@@ -225,8 +238,8 @@ namespace planex2d {
                                const std::vector<std::string> &names, const ArcFit &arcs,
                                const SplineFit &fit, const Cleanup &cleanup) {
         const size_t n = interfaces.size();
-        if (n < 2 || z.size() != n || names.size() != n - 1)
-            throw std::invalid_argument("StackedPrisms: n interfaces need n heights and n - 1 names");
+        if (n < 2 || z.size() != n || (!names.empty() && names.size() != n - 1))
+            throw std::invalid_argument("StackedPrisms: n sections need n heights and n - 1 names");
         // coordinates one rounding apart share a cell, distinct points of the geometry are far more than this apart
         const double q = 1e-9 * std::max(1.0, region.Box().NormInf());
         Shape shared = region;
@@ -250,10 +263,59 @@ namespace planex2d {
         builder.MakeCompound(all);
         for (size_t i = 0; i + 1 < n; ++i) {
             const TopoDS_Solid solid = PrismBetween(shared, at, i, z, q, arcs, fit, inner);
-            netgen::OCCGeometry::GetProperties(solid).name = names[i];
+            if (!names.empty())
+                netgen::OCCGeometry::GetProperties(solid).name = names[i];
             builder.Add(all, solid);
         }
         return all;
+    }
+
+    namespace {
+
+        Shape InFrame(const Shape &section, const AxisSystem &frame) {
+            const AxisSystem &a = section.Axes();
+            if (Norm(Cross(a.Normal(), frame.Normal())) > config::state->axes_angle || Dot(a.Normal(), frame.Normal()) < 0.0 ||
+                Norm(Cross(a.XDirection(), frame.XDirection())) > config::state->axes_angle || Dot(a.XDirection(), frame.XDirection()) < 0.0)
+                throw std::invalid_argument("StackedPrisms: the sections and the region lie on parallel planes with the same h and v axes");
+            Shape s = section;
+            s.Edges().SetAxes(AxisSystem());
+            s.Translate(frame.ToHV(a.Origin()));
+            return s;
+        }
+
+    }
+
+    TopoDS_Shape StackedPrismsOfSections(const ShapeList &sections, const std::optional<Shape> &region, const std::vector<double> &heights,
+                                         const std::vector<std::string> &names, const ArcFit &arcs, const SplineFit &fit, const Cleanup &cleanup) {
+        const size_t n = sections.size();
+        if (n < 2)
+            throw std::invalid_argument("StackedPrisms: give two sections or more");
+        if (!heights.empty() && heights.size() != n)
+            throw std::invalid_argument("StackedPrisms: n sections need n heights");
+        const AxisSystem frame = sections.front().Axes();
+        const Shape outline = region ? InFrame(*region, frame) : Unify(ShapeList{InFrame(sections.front(), frame)});
+        ShapeList flat;
+        std::vector<double> z;
+        for (size_t k = 0; k < n; ++k) {
+            const Shape s = InFrame(sections[k], frame);
+            flat.push_back(region ? Glue(ShapeList{Intersect(ShapeList{s, outline}), outline}) : s);
+            z.push_back(heights.empty() ? frame.Height(sections[k].Axes().Origin()) : heights[k] - Dot(frame.Origin(), frame.Normal()));
+        }
+        for (size_t k = 1; k < n; ++k)
+            if (z[k] == z[k - 1] || (k + 1 < n && (z[k] - z[k - 1]) * (z[k + 1] - z[k]) <= 0.0))
+                throw std::invalid_argument("StackedPrisms: the sections are not in order along their normal");
+        std::vector<std::string> named = names;
+        if (z.back() > z.front()) {
+            std::reverse(flat.begin(), flat.end());
+            std::reverse(z.begin(), z.end());
+            std::reverse(named.begin(), named.end());
+        }
+        const TopoDS_Shape stack = StackedPrisms(flat, outline, z, named, arcs, fit, cleanup);
+        gp_Trsf place;
+        place.SetDisplacement(gp_Ax3(), ToOCC(frame));
+        BRepBuilderAPI_Transform move(stack, place, true);
+        PropagateProperties(move, stack);
+        return move.Shape();
     }
 
 }

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <optional>
 #include <variant>
@@ -147,6 +148,10 @@ namespace planex2d {
     std::optional<CornerCut> ExactRounding(const Arm &a, const Arm &b, double r, double side, const CornerCut &seed);
 
     std::optional<CornerCut> RoundingOf(const Arm &a, const Arm &b, double r);
+
+    // a point where exactly two of the curves (each by its arms at start and end) end and turn; a tangent joint, or one
+    // curve closing on itself, is none
+    std::vector<Vertex> CornersAmong(const std::vector<std::array<Arm, 2>> &ends);
 
     std::optional<CornerCut> ChamferingOf(const Arm &a, const Arm &b, double d, double d2, const std::optional<double> &angle);
 

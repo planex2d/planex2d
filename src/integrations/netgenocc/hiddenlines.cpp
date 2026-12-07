@@ -7,6 +7,11 @@
 #include <limits>
 #include <string>
 
+#include <BRepCheck_Analyzer.hxx>
+#include <BRepTools_ReShape.hxx>
+
+#include "planex/integrations/netgenocc/stack.hpp"
+
 namespace planex2d {
 
     // the point of surface s at (u, v) moved onto its exact fold seen along n: the least Newton steps on (Su x Sv).n = 0
@@ -327,6 +332,31 @@ namespace planex2d {
             }
     };
 
+    // OCC's hidden lines can crash on a face its check refuses (a 2D curve half a turn off its 3D one): the shape without
+    // those faces, each named by its box's middle (its size is not measured: OCC integrates over the broken curve)
+    TopoDS_Shape DrawableShape(const TopoDS_Shape &shape) {
+        const BRepCheck_Analyzer check(shape);
+        if (check.IsValid())
+            return shape;
+        TopTools_IndexedMapOfShape faces;
+        TopExp::MapShapes(shape, TopAbs_FACE, faces);
+        const Handle(BRepTools_ReShape) without = new BRepTools_ReShape;
+        std::string at;
+        int left = 0;
+        for (int k = 1; k <= faces.Extent(); ++k) {
+            if (check.IsValid(faces(k)))
+                continue;
+            without->Remove(faces(k));
+            Bnd_Box box;
+            BRepBndLib::Add(faces(k), box);
+            at += (left++ > 0 ? ", " : "") + PointText(gp_Pnt((box.CornerMin().XYZ() + box.CornerMax().XYZ()) * 0.5));
+        }
+        if (left > 0)
+            Warning() << "Drawing: OCC's check refuses " << left << (left > 1 ? " faces" : " face") << " of the shape (around " << at
+                      << "); drawn without " << (left > 1 ? "them" : "it");
+        return without->Apply(shape);
+    }
+
     // the lines of a view of shape along the normal of axes, in its coordinates: OCC's exact hidden-line algorithm's
     // edges and fold lines in 3d, projected (the fold lines OCC traces only approximately refined onto the exact surface);
     // the smooth edges (where faces meet tangentially) visible only. OCC's visibility of an edge is checked by a ray from
@@ -336,7 +366,8 @@ namespace planex2d {
         return ViewTracer(shape, axes).Lines();
     }
 
-    Shading ShadedTriangles(const TopoDS_Shape &shape, const AxisSystem &axes, double deflection) {
+    // a face's color: its own col with ownColors, else surfaceColor for a face that bounds no solid, else none
+    Shading ShadedTriangles(const TopoDS_Shape &shape, const AxisSystem &axes, double deflection, bool ownColors) {
         BRepMesh_IncrementalMesh mesh(shape, deflection);
         TopTools_IndexedMapOfShape bounding;
         for (TopExp_Explorer s(shape, TopAbs_SOLID); s.More(); s.Next())
@@ -351,6 +382,9 @@ namespace planex2d {
             if (t.IsNull())
                 continue;
             const bool reversed = f.Orientation() == TopAbs_REVERSED, bothSides = !bounding.Contains(f);
+            const Properties props = PropertiesOf(f);
+            const std::optional<std::array<double, 4>> own = ownColors && props ? props->col : std::nullopt;
+            const std::optional<std::array<double, 4>> col = own ? own : bothSides ? std::optional(surfaceColor) : std::nullopt;
             for (int k = 1; k <= t->NbTriangles(); ++k) {
                 int a, b, c;
                 t->Triangle(k).Get(a, b, c);
@@ -371,6 +405,7 @@ namespace planex2d {
                 out.triangles.push_back(flat);
                 out.light.push_back(std::max(0.0, normal.Normalized().Dot(toLight)));
                 out.depth.push_back(depth);
+                out.col.push_back(col);
             }
         }
         std::sort(order.begin(), order.end());
@@ -379,6 +414,7 @@ namespace planex2d {
             sorted.triangles.push_back(out.triangles[k]);
             sorted.light.push_back(out.light[k]);
             sorted.depth.push_back(out.depth[k]);
+            sorted.col.push_back(out.col[k]);
         }
         return sorted;
     }
@@ -396,7 +432,9 @@ namespace planex2d {
         out.low = low;
         out.width = (size_t)std::ceil((high.x - low.x) / pixel) + 1;
         out.height = (size_t)std::ceil((high.y - low.y) / pixel) + 1;
-        out.light.assign(out.width * out.height, std::numeric_limits<double>::quiet_NaN());
+        const double none = std::numeric_limits<double>::quiet_NaN();
+        out.light.assign(out.width * out.height, none);
+        out.col.assign(out.width * out.height, {none, none, none});
         std::vector<double> nearest(out.light.size(), -std::numeric_limits<double>::infinity());
         // a pixel's centre on an edge two triangles share belongs to both, up to rounding
         const double onEdge = -1e-9;
@@ -420,8 +458,28 @@ namespace planex2d {
                     if (z > nearest[at]) {
                         nearest[at] = z;
                         out.light[at] = s.light[k];
+                        out.col[at] = s.col[k] ? std::array<double, 3>{(*s.col[k])[0], (*s.col[k])[1], (*s.col[k])[2]}
+                                               : std::array<double, 3>{none, none, none};
                     }
                 }
+        }
+        return out;
+    }
+
+    std::vector<ColoredWire> ColoredEdges(const TopoDS_Shape &shape, const AxisSystem &axes) {
+        TopTools_IndexedMapOfShape edges;
+        TopExp::MapShapes(shape, TopAbs_EDGE, edges);
+        std::vector<ColoredWire> out;
+        for (int i = 1; i <= edges.Extent(); ++i) {
+            const TopoDS_Edge &edge = TopoDS::Edge(edges(i));
+            const Properties props = PropertiesOf(edge);
+            if (!props || !props->col || BRep_Tool::Degenerated(edge))
+                continue;
+            Wire w(axes);
+            for (Edge &e : ProjectEdge(edge, axes, nullptr).edges)
+                w.Add(std::move(e));
+            if (w.Size() > 0)
+                out.push_back({std::move(w), *props->col});
         }
         return out;
     }

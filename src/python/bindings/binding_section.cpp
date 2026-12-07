@@ -29,6 +29,6 @@ void BindSection(py::module_ &m) {
           "Examples:\n"
           "    px._planex.Intersect3d(px.XY, occ_shape)\n"
           "    px._planex.Intersect3d(px.Plane(origin=(0, 0, 5)), occ_shape)");
-    m.def("_FromOCC", [](const TopoDS_Shape &shape) { return ToCore("Shape", FromOCC(shape)); }, py::arg("shape"), py::pos_only(),
-          "px.FromOCC of an OCC shape");
+    m.def("_FromOCC", [](const py::object &shape, const std::string &call) { return ToCore("Shape", FromOCC(ShapeArg(shape, call), call)); },
+          py::arg("shape"), py::pos_only(), py::arg("call") = "FromOCC", "px.FromOCC of an OCC shape; call names the call in messages");
 }

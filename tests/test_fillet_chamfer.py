@@ -42,7 +42,7 @@ def test_filleted_leaves_the_original():
     g = f.Filleted([(4, 4), (0, 0)], 0.5, id="round")
     assert len(f.edges) == 4 and len(arcs(g)) == 2
     assert g.mass == pytest.approx(16 - 2 * 0.25 * (1 - math.pi / 4), rel=TOL)
-    assert g.id == "round" and sorted(a.id[len(g.id) + 1:] for a in arcs(g)) == ["Fillet.1", "Fillet.2"]
+    assert g.id == "round" and sorted(a.id[len(g.id) + 1:] for a in arcs(g)) == ["Fillet.1.1", "Fillet.1.2"]
 
 
 def test_a_chamfer_cuts_the_corner_symmetric_or_by_two_lengths():
@@ -143,7 +143,9 @@ def test_fillets_may_use_an_edge_up():
 def test_the_largest_size_is_named_as_it_fits():
     with pytest.raises(ValueError, match=r"the largest that fits is radius 4\b"):
         plate().Fillet((4, 4), 5)
-    with pytest.warns(px.PlanexWarning, match=r"the largest that fits is radius 1\b"):
+    # two corners on one edge share it: neither is cut, whatever the order (was: the second got what the first left)
+    with pytest.raises(ValueError, match=r"the corners at \(4, 0\) and \(4, 4\): radius 3 does not fit at both on the edge "
+                                         r"between them, the largest both fit is radius 2\b"):
         plate().Fillet([(4, 0), (4, 4)], 3)
 
 
@@ -152,3 +154,36 @@ def test_a_corner_just_off_a_vertex_names_the_nearest_and_how_to_select_it():
     with pytest.raises(ValueError, match=r"the corner at \(40\.0000000000\d+, 0\) is on no vertex \(the nearest, \(40, 0\), "
                                          r"is 1e-12 away; select it with vertices\(near=\.\.\.\)\)"):
         face.Fillet([(40 + 1e-12, 0)], 4)
+
+
+def test_edges_given_round_every_corner_between_them():
+    face = px.Move((0, 0)).Rectangle(40, 30).Face()
+    assert face.Filleted(face.edges, 5).mass == pytest.approx(1200 - (4 - math.pi) * 25, rel=1e-9)
+    two = face.edges.Min(px.x) + face.edges.Min(px.y)
+    assert face.Filleted(two, 5).mass == pytest.approx(1200 - (1 - math.pi / 4) * 25, rel=1e-9)
+    round_end = px.Move((0, 0)).Slot(10, 0, 2).Face()
+    with pytest.raises(ValueError, match="meet at no corner"):
+        round_end.Fillet(round_end.edges, 0.2)
+
+
+def test_a_calls_corners_are_named_under_it_and_the_next_call_counts_on():
+    f = plate().Fillet([(4, 4), (0, 0)], 0.5).Chamfer((4, 0), 0.5).Fillet((0, 4), 0.5)
+    local = {e.id[len(f.id) + 1:]: e for e in f.edges if ".Fillet." in e.id or ".Chamfer." in e.id}
+    assert sorted(local) == ["Chamfer.1", "Fillet.1.1", "Fillet.1.2", "Fillet.2"]
+    assert (local["Fillet.1.1"].edge.center.x, local["Fillet.1.1"].edge.center.y) == pytest.approx((3.5, 3.5), abs=TOL)
+    assert (local["Fillet.2"].edge.center.x, local["Fillet.2"].edge.center.y) == pytest.approx((0.5, 3.5), abs=TOL)
+
+
+@pytest.mark.parametrize("order", [[(10, 0), (10, 3), (0, 0)], [(0, 0), (10, 3), (10, 0)]])
+def test_two_corners_on_a_short_edge_are_left_together_whatever_their_order(order):
+    f = px.Move((0, 0)).Rectangle(10, 3).Face()
+    with pytest.warns(px.PlanexWarning, match=r"the corners at \(10, [03]\) and \(10, [03]\): radius 2 does not fit at both on the "
+                                              r"edge between them, the largest both fit is radius 1\.5, both left as they are"):
+        f.Fillet(order, 2)
+    assert len(arcs(f)) == 1 and arcs(f)[0].edge.center.x == pytest.approx(2, abs=TOL)
+    meeting = px.Move((0, 0)).Rectangle(10, 3).Face().Fillet([(10, 0), (10, 3)], 1.5)
+    assert len(arcs(meeting)) == 2
+    with pytest.raises(ValueError, match=r"no corner can be cut: the corners at"):
+        px.Move((0, 0)).Rectangle(10, 3).Face().Fillet([(10, 0), (10, 3)], 2)
+    with pytest.warns(px.PlanexWarning, match=r"the largest both fit is d 1\.5, both left as they are"):
+        px.Move((0, 0)).Rectangle(10, 3).Face().Chamfer([(10, 0), (10, 3), (0, 0)], 2)

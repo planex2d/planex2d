@@ -25,7 +25,8 @@ namespace planex2d {
         std::optional<S> curvature;
     };
 
-    void CheckSpline(const std::vector<Vertex> &pts, const std::map<size_t, Vertex> &tangents, bool periodic, double tol,
+    template <class P>
+    void CheckSpline(const std::vector<P> &pts, const std::map<size_t, P> &tangents, bool periodic, double tol,
                      const std::map<size_t, TangentSetting<double>> &settings = {});
 
     template <class S, class P>

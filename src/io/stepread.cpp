@@ -227,7 +227,7 @@ namespace planex2d {
         const StepRecord *shape = e.Record("B_SPLINE_CURVE");
         if (bs && (shape || r.type == "B_SPLINE_CURVE_WITH_KNOTS"))
             return Pieces(BSplineCurve(BSplineOf(e, *bs, shape), false), same ? p : q, same ? q : p, p == q);
-        Fail("an edge is a " + r.type + ", which FromStep does not read; FromOCC reads it");
+        Unread("FromStep", "an edge is a " + r.type + ", which FromStep does not read");
     }
 
     EdgeList StepReader::Pieces(const Curve<double, Vertex> &c, const Vertex &a, const Vertex &b, bool closed) {
@@ -237,7 +237,7 @@ namespace planex2d {
             const double tol = 1e-9 * std::max(1.0, NormInf(pieces.front().Start()) + NormInf(pieces.back().End()));
             if (!a.IsClose(pieces.front().Start(), tol) || !b.IsClose(pieces.back().End(), tol)) {
                 if (pieces.size() != 1)
-                    throw std::invalid_argument("FromStep: an edge on a part of a spline of several pieces is not read yet; FromOCC reads it");
+                    Unread("FromStep", "an edge on a part of a spline of several pieces is not read yet");
                 pieces.front() = pieces.front().Part(a.IsClose(pieces.front().Start(), tol) ? std::nullopt : std::optional<Vertex>(a),
                                                      b.IsClose(pieces.front().End(), tol) ? std::nullopt : std::optional<Vertex>(b));
             }
@@ -283,7 +283,7 @@ namespace planex2d {
                 else
                     curves.push_back(Ref(v));
         } else {
-            Fail("an item is a " + type + ", which FromStep does not read; FromOCC reads it");
+            Unread("FromStep", "an item is a " + type + ", which FromStep does not read");
         }
     }
 
@@ -311,7 +311,7 @@ namespace planex2d {
             const std::vector<StepValue> &poles = List(shape ? shape->params[1] : r.params[2]);
             edges = CurveEdges(id, PointOf(Ref(poles.front())), PointOf(Ref(poles.back())), true);
         } else {
-            Fail("a curve is a " + r.type + ", which FromStep does not read; FromOCC reads it");
+            Unread("FromStep", "a curve is a " + r.type + ", which FromStep does not read");
         }
         const Properties p = PropsOfItem(id);
         for (Edge &x : edges)
@@ -359,7 +359,7 @@ namespace planex2d {
         for (size_t f : faces) {
             const StepRecord &face = Only(f);
             if (!IsSamePlane(PlaneOf(Ref(face.params[2])), axes))
-                Fail(std::string("the faces of a part lie on several planes") + readsCurvedShapes);
+                Unread("FromStep", "the faces of a part lie on several planes");
             Wire w(axes);
             for (const StepValue &bound : List(face.params[1])) {
                 const StepRecord &loop = Only(Ref(Only(Ref(bound)).params[1]));

@@ -60,7 +60,30 @@ namespace py = pybind11;
 // Windows' headers (through OCC) declare a global function Arc: at global scope planex's Arc is planex2d::Arc
 using namespace planex2d;
 
+template <class T>
+inline auto &IdOwner(T &t) {
+    if constexpr (std::is_same_v<T, Face>)
+        return t.IdWire();
+    else if constexpr (std::is_same_v<T, Shape>)
+        return t.Edges();
+    else
+        return t;
+}
+template <class T>
+constexpr bool HasObjectId = requires(T &t) { IdOwner(t).SetIdKind(std::string()); };
+
 namespace pybind11::detail {
+    // an object gets its number when a call hands it to Python: its id follows the calls made, not what was looked at
+    template <class T>
+    struct type_caster<T, std::enable_if_t<HasObjectId<T>>> : type_caster_base<T> {
+        using type_caster_base<T>::cast;
+        static handle cast(T &&src, return_value_policy policy, handle parent) {
+            if (planex2d::config::state->id_pause == 0)
+                IdOwner(src).Id();
+            return type_caster_base<T>::cast(std::move(src), policy, parent);
+        }
+    };
+
     template <class T>
     constexpr bool IsPlanexList = std::is_same_v<T, EdgeList> || std::is_same_v<T, WireList> || std::is_same_v<T, FaceList> ||
                                   std::is_same_v<T, ShapeList>;

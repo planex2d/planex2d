@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <vector>
+
 #include <BRepBuilderAPI_Transform.hxx>
 #include <TopTools_HSequenceOfShape.hxx>
 #include <TopoDS_Shape.hxx>
@@ -16,6 +18,7 @@
 namespace planex2d {
 
     TopoDS_Shape Placed(const TopoDS_Shape &s, const AxisSystem &axes);
+    TopoDS_Shape Placed(const TopoDS_Shape &s, const AxisSystem &axes, std::vector<TopoDS_Shape> &follow);
 
     inline void Place(Handle(TopTools_HSequenceOfShape) &shapes, const AxisSystem &axes) {
         for (int i = 1; i <= shapes->Length(); ++i)

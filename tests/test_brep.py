@@ -3,9 +3,14 @@
 
 """BREP files (OCC's text format) without OCC: px.WriteBrep writes what OCC reads, px.FromBrep reads planar files back,
 each part on its own."""
+import math
+from pathlib import Path
+
 import pytest
 
 import planex as px
+
+MESHES = Path(__file__).parent / "data" / "brep_meshes"
 
 
 def square(x0, y0, x1, y1, plane=None):
@@ -53,5 +58,12 @@ def test_faces_with_curves_on_surfaces_and_curved_faces(tmp_path):
     Box(Pnt(0, 0, 0), Pnt(1, 2, 3)).faces[0].WriteBrep(str(tmp_path / "boxface.brep"))
     assert px.FromBrep(tmp_path / "boxface.brep").mass == pytest.approx(6, rel=1e-12)
     Cylinder(Pnt(0, 0, 0), Z, r=1, h=2).WriteBrep(str(tmp_path / "cyl.brep"))
-    with pytest.raises(ValueError, match=r"curved surface; netgen\.occ reads the file"):
-        px.FromBrep(tmp_path / "cyl.brep")
+    cyl = px.FromBrep(tmp_path / "cyl.brep")
+    from planex import px3
+
+    assert isinstance(cyl, px3.Shape) and cyl.mass == pytest.approx(2 * math.pi, rel=1e-6)
+
+
+def test_a_meshed_occ_file_reads_past_its_meshes():
+    face = px.FromBrep(MESHES / "meshed_square.brep")
+    assert isinstance(face, px.Face) and face.mass == pytest.approx(100, rel=1e-12)

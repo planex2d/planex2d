@@ -20,10 +20,6 @@ _ALL = weakref.WeakSet()
 
 
 def _same(part):
-    if isinstance(part, Compound):
-        same = Compound(part.parts)
-        same._id = part._id
-        return same
     return part._Same() if hasattr(part, "_Same") else part
 
 
@@ -69,7 +65,7 @@ class Compound:
 
     Args:
         parts: the faces, shapes, wires and compounds.
-        id: the compound's id; None gives Compound.N when first asked for.
+        id: the compound's id; None gives Compound.N when it is made.
 
     Raises:
         ValueError: id does not follow the rule of a user-given id.
@@ -81,7 +77,6 @@ class Compound:
 
     # attached by the planex module, as to Face, Shape and Wire; declared so that type checkers see them
     Plot: Callable[..., Any]
-    Plot3d: Callable[..., Any]
     WriteStep: Callable[..., None]
     WriteBrep: Callable[..., None]
     WriteDXF: Callable[..., None]
@@ -96,12 +91,21 @@ class Compound:
         self.parts = [_same(p) for p in parts]
         if id is not None:
             _planex._CheckUserId(id)
-        self._id = id
+        # numbered when made; made inside a call of the id= wrapper, when that call ends
+        self._id = id if id is not None or _planex._IdsPaused() else _planex._NextId("Compound")
         _ALL.add(self)
+
+    def _Same(self):
+        """a copy that keeps the id (a compound's part)"""
+        same = object.__new__(Compound)
+        same.parts = [_same(p) for p in self.parts]
+        same._id = self._id
+        _ALL.add(same)
+        return same
 
     @property
     def id(self) -> str:
-        """The compound's id: Compound.N, given when first asked for, or the one set."""
+        """The compound's id: Compound.N, given when it is made, or the one set."""
         if self._id is None:
             self._id = _planex._NextId("Compound")
         return self._id

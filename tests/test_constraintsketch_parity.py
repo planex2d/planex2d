@@ -145,4 +145,6 @@ def test_writers_and_conversions(tmp_path, monkeypatch):
     assert all((tmp_path / n).stat().st_size > 0 for n in ("p.step", "p.brep", "p.dxf"))
     assert sk.ToShapely().area == pytest.approx(8)
     stub_webgui(monkeypatch, lambda obj, **kwargs: obj)
-    assert len(sk.Plot3d(backend="webgui").edges) == 4
+    from planex import px3
+
+    assert len(px3.Plot3d(sk, backend="webgui").shape.edges) == 4

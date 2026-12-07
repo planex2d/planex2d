@@ -76,13 +76,15 @@ void BindShape(py::module_ &m, py::class_<Shape> &shape, py::class_<Face> &face,
         .def(py::init<>(),
              "Shape()\n"
              "Shape(face: Face)\n"
-             "Shape(wires: list[Wire])\n\n"
-             "A shape of one face, the regions bounded by the wires, or an empty shape.\n\n"
+             "Shape(wires: list[Wire])\n"
+             "Shape(wire: Wire)\n\n"
+             "A shape of one face, the regions bounded by the wires (or the one wire), or an empty shape.\n\n"
              "Holes come by nesting; stretches drawn twice by closed wires cancel, an open wire's stretch on another edge "
              "is left out.\n\n"
              "Args:\n"
              "    face: the one face.\n"
-             "    wires: the wires that bound the regions.\n\n"
+             "    wires: the wires that bound the regions.\n"
+             "    wire: one wire that bounds them, as the list of that one wire.\n\n"
              "Raises:\n"
              "    ValueError: the wires bound no region because a wire is open.\n\n"
              "Examples:\n"
@@ -90,6 +92,7 @@ void BindShape(py::module_ &m, py::class_<Shape> &shape, py::class_<Face> &face,
              "    px.Shape([outline, hole])")
         .def(py::init<const Face &>(), py::arg("face"), "")
         .def(py::init([](const WireList &wires) { return Shape(wires.Region("Shape(wires)"), nullptr); }), py::arg("wires"), "")
+        .def(py::init([](const Wire &wire) { return Shape(WireList{{wire}}.Region("Shape(wire)"), nullptr); }), py::arg("wire"), "")
         .def_property_readonly("lines", [](const Shape &s) { return s.Edges().All<Line>(); }, "lines: list[LineEdge]\n\nThe lines among the edges, copies.")
         .def_property_readonly("arcs", [](const Shape &s) { return s.Edges().All<Arc>(); }, "arcs: list[ArcEdge]\n\nThe arcs among the edges, copies.")
         .def_property_readonly("circles", [](const Shape &s) { return s.Edges().All<Circle>(); }, "circles: list[CircleEdge]\n\nThe circles among the edges, copies.")
@@ -335,6 +338,10 @@ void BindShape(py::module_ &m, py::class_<Shape> &shape, py::class_<Face> &face,
           "each face's boundary; refined: the face's refined thinnest or thickest, on the exact curves");
     m.def("_EmptyShape", [](const py::object &plane) { return Shape(AxesArg(plane, "Intersect3d")); }, py::arg("plane"),
           "the empty shape on a plane, for the cut of a mesh that misses it");
+    m.def("_PauseIds", [] { ++config::state->id_pause; }, "for the id= wrapper: what the call makes takes no number");
+    m.def("_ResumeIds", [] { return --config::state->id_pause == 0; },
+          "for the id= wrapper: True when the outermost call ends, which numbers what it returns");
+    m.def("_IdsPaused", [] { return config::state->id_pause > 0; }, "for the Python objects: True while a call runs inside the id= wrapper");
     m.def("ResetIdCounters", [] { IdCounters().clear(); },
           "ResetIdCounters() -> None\n\n"
           "Starts every kind of auto id at 1 again (Sketch.1, Shape.1, ...), so a script run from the top gets the same "

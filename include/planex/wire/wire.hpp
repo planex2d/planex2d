@@ -155,7 +155,7 @@ namespace planex2d {
                 size_t last = 0;
                 for (const Edge &e : edges)
                     if (const Properties &p = PropsOf(e); p && p->id)
-                        last = std::max(last, NumberAfter(*p->id, prefix));
+                        last = std::max(last, NumberAfter(p->id->substr(0, p->id->find('.', prefix.size())), prefix));
                 return last;
             }
             bool IsIdTaken(const std::string &id) const {

@@ -94,6 +94,22 @@ namespace planex2d {
         return *this;
     }
 
+    ConstraintSketch &ConstraintSketch::Reproject(const std::vector<std::pair<std::string, Projection>> &projections, const std::string &call) {
+        Flush();
+        const ConstraintSketch saved = *this;
+        BasicSketch::Reproject(projections, call);
+        analysis.reset();
+        if (!s.Solve().solved || OutOfDomain()) {
+            *this = saved;
+            std::vector<std::string> scopes;
+            for (const auto &[scope, p] : projections)
+                scopes.push_back(scope);
+            throw std::invalid_argument(call + ": the constraints have no solution with " + Joined(scopes) + " projected again");
+        }
+        Sync();
+        return *this;
+    }
+
     ConstraintSketch &ConstraintSketch::Cut(const std::string &id, const std::vector<std::string> &cutterIds, std::optional<Vertex> nearPoint, bool reverse,
                                             bool trim, bool tied) {
         const std::string call = std::string(trim ? "Trim" : "Split") + "('" + id + "')";
@@ -161,11 +177,21 @@ namespace planex2d {
         return *this;
     }
 
+    // the dimension of a call of several corners is made at its first corner; the others follow it
+    void ConstraintSketch::Dimensioned(cs::Constraint c, const std::string &name) {
+        if (!cornerScope || !book.ConstraintAt(name)) {
+            AddConstraint(std::move(c), name);
+            return;
+        }
+        AddTie(std::move(c));
+        followers[name].push_back(constraintIds.back());
+    }
+
     void ConstraintSketch::CornerMade(const FilletRule &rule, const sketch::CornerParts &c) {
         FixCorners();
         AddConstraint({sketch::Kind::Tangent, {{c.arms[0]}, {c.made}}}, std::nullopt);
         AddConstraint({sketch::Kind::Tangent, {{c.made}, {c.arms[1]}}}, std::nullopt);
-        AddConstraint({sketch::Kind::Radius, {{c.made}}, rule.r}, book.elementIds[c.made] + ".r");
+        Dimensioned({sketch::Kind::Radius, {{c.made}}, rule.r}, cornerScope.value_or(book.elementIds[c.made]) + ".r");
     }
 
     void ConstraintSketch::CornerMade(const CurvatureFilletRule &rule, const sketch::CornerParts &c) {
@@ -179,7 +205,7 @@ namespace planex2d {
         AddElement(s.AddBlend(arc.Start(), arc.End(), {{c.arms[0], c.arms[1]}, c.made, true}), "Fillet", {id, props[c.made], false});
         AddConstraint({sketch::Kind::Tangent, {{c.arms[0]}, {c.made}}}, std::nullopt);
         AddConstraint({sketch::Kind::Tangent, {{c.made}, {c.arms[1]}}}, std::nullopt);
-        AddConstraint({sketch::Kind::Radius, {{c.made}}, rule.r}, id + ".r");
+        Dimensioned({sketch::Kind::Radius, {{c.made}}, rule.r}, cornerScope.value_or(id) + ".r");
     }
 
     void ConstraintSketch::CornerMade(const ChamferRule &rule, const sketch::CornerParts &c) {
@@ -194,10 +220,16 @@ namespace planex2d {
         info.corner = {low == 0 ? armOne[2] : armTwo[2], high == 0 ? armOne[2] : armTwo[2]};
         info.reverse = rule.reverse;
         info.angled = rule.angle.has_value();
-        ChamferDimensions(id, info, rule.d, rule.angle ? *rule.angle : rule.d2.value_or(rule.d));
+        const std::string named = cornerScope.value_or(id);
+        const bool lead = !cornerScope || !book.ConstraintAt(named + ".d");
+        ChamferDimensions(id, named, info, rule.d, rule.angle ? *rule.angle : rule.d2.value_or(rule.d));
         chamfers[id] = info;
-        companions[id].push_back(id + ".d");
-        companions[id].push_back(id + (info.angled ? ".angle" : ".d2"));
+        if (cornerScope)
+            cornerCalls[*cornerScope].push_back(id);
+        if (lead) {
+            companions[id].push_back(named + ".d");
+            companions[id].push_back(named + (info.angled ? ".angle" : ".d2"));
+        }
     }
 
     std::optional<std::string> ConstraintSketch::ReverseOf(const std::string &id) const {
@@ -205,33 +237,40 @@ namespace planex2d {
         if (id.size() <= suffix.size() || !id.ends_with(suffix))
             return std::nullopt;
         const std::string chamfer = id.substr(0, id.size() - suffix.size());
-        return chamfers.contains(chamfer) ? std::optional<std::string>{chamfer} : std::nullopt;
+        return chamfers.contains(chamfer) || cornerCalls.contains(chamfer) ? std::optional<std::string>{chamfer} : std::nullopt;
     }
 
-    void ConstraintSketch::ChamferDimensions(const std::string &id, const cs::ChamferInfo &info, double d, double second) {
+    // a chamfer call's first chamfer stands for it
+    const cs::ChamferInfo &ConstraintSketch::ChamferOf(const std::string &id) const {
+        const auto call = cornerCalls.find(id);
+        return chamfers.at(call == cornerCalls.end() ? id : call->second.front());
+    }
+
+    void ConstraintSketch::ChamferDimensions(const std::string &element, const std::string &named, const cs::ChamferInfo &info, double d,
+                                             double second) {
         const size_t f = info.reverse ? 1 : 0, o = 1 - f;
         const sketch::Ref corner = RefOf(info.corner[f]), cut = RefOf(info.cut[f]), other = RefOf(info.cut[o]);
-        AddConstraint({sketch::Kind::Distance, {corner, cut}, d}, id + ".d");
+        Dimensioned({sketch::Kind::Distance, {corner, cut}, d}, named + ".d");
         if (!info.angled) {
-            AddConstraint({sketch::Kind::Distance, {RefOf(info.corner[o]), other}, second}, id + ".d2");
+            Dimensioned({sketch::Kind::Distance, {RefOf(info.corner[o]), other}, second}, named + ".d2");
             return;
         }
-        const size_t line = RefOf(info.arm[f]).element, chamfer = book.byId.at(id).index;
+        const size_t line = RefOf(info.arm[f]).element, chamfer = book.byId.at(element).index;
         if (s.elements[line].kind != sketch::ElementKind::Line)
-            throw std::invalid_argument(id + ".angle: the first element, '" + info.arm[f] + "', is not a line; the angle is to a line (give d2 instead)");
+            throw std::invalid_argument(named + ".angle: the first element, '" + info.arm[f] + "', is not a line; the angle is to a line (give d2 instead)");
         const Vertex p = corner.PointValue(s), q = cut.PointValue(s);
         const bool left = Cross(p - q, other.PointValue(s) - q) > 0.0;
-        AddConstraint({sketch::Kind::Angle, left ? std::vector<sketch::Ref>{{line}, {chamfer}} : std::vector<sketch::Ref>{{chamfer}, {line}}, second},
-                      id + ".angle");
+        Dimensioned({sketch::Kind::Angle, left ? std::vector<sketch::Ref>{{line}, {chamfer}} : std::vector<sketch::Ref>{{chamfer}, {line}}, second},
+                    named + ".angle");
     }
 
     void ConstraintSketch::ApplyFlips() {
         const std::vector<std::pair<std::string, bool>> changes = std::exchange(pending.flips, {});
         for (const auto &[id, reverse] : changes) {
-            cs::ChamferInfo &info = chamfers.at(id);
-            if (info.reverse == reverse)
+            const cs::ChamferInfo &first = ChamferOf(id);
+            if (first.reverse == reverse)
                 continue;
-            const std::string second = id + (info.angled ? ".angle" : ".d2");
+            const std::string second = id + (first.angled ? ".angle" : ".d2");
             for (const std::string &dimension : {id + ".d", second}) {
                 const size_t k = DimensionAt(dimension);
                 if (s.DriverOf(k) || s.constraints[k].valueAt != sketch::none)
@@ -239,11 +278,24 @@ namespace planex2d {
             }
             const double d = s.constraints[DimensionAt(id + ".d")].value, other = s.constraints[DimensionAt(second)].value;
             for (const std::string &dimension : {id + ".d", second}) {
+                for (const std::string &f : std::exchange(followers[dimension], {}))
+                    if (const std::optional<size_t> k = book.ConstraintAt(f)) {
+                        DropConstraint(*k);
+                        Reindex();
+                    }
                 DropConstraint(DimensionAt(dimension));
                 Reindex();
             }
-            info.reverse = reverse;
-            ChamferDimensions(id, info, d, other);
+            const auto call = cornerCalls.find(id);
+            const std::vector<std::string> members = call == cornerCalls.end() ? std::vector<std::string>{id} : call->second;
+            const std::optional<std::string> scope = call == cornerCalls.end() ? std::nullopt : std::optional<std::string>(id);
+            cornerScope = scope;
+            for (const std::string &m : members) {
+                cs::ChamferInfo &info = chamfers.at(m);
+                info.reverse = reverse;
+                ChamferDimensions(m, id, info, d, other);
+            }
+            cornerScope.reset();
         }
     }
 

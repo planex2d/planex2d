@@ -29,6 +29,7 @@
 
 #include "bindingbase.hpp"
 #include "bindingargs.hpp"
+#include "binding_px3.hpp"
 
 inline TopoDS_Compound CompoundOf(const Handle(TopTools_HSequenceOfShape) &wires) {
     BRep_Builder builder;
@@ -41,11 +42,9 @@ inline TopoDS_Compound CompoundOf(const Handle(TopTools_HSequenceOfShape) &wires
 
 inline TopoDS_Shape ShapeArg(const py::handle &h, const std::string &call) {
     const auto shape = [&](const py::handle &x) {
-        try {
-            return x.cast<TopoDS_Shape>();
-        } catch (const py::cast_error &) {
-            throw py::type_error(call + ": " + py::repr(x).cast<std::string>() + " is no OCC shape; give a shape or a list of shapes");
-        }
+        if (std::optional<TopoDS_Shape> s = OCCShapeOf(x))
+            return *s;
+        throw py::type_error(call + ": " + py::repr(x).cast<std::string>() + " is no OCC shape; give a shape or a list of shapes");
     };
     if (!py::isinstance<py::list>(h) && !py::isinstance<py::tuple>(h))
         return shape(h);
@@ -122,8 +121,8 @@ inline TopoDS_Shape TargetOCC(const py::handle &target) {
     }
     if (std::optional<Thing> t = AsThing(target))
         return OCCOf(t->AsPlanar(), t->axes);
-    if (py::isinstance<TopoDS_Shape>(target))
-        return target.cast<TopoDS_Shape>();
+    if (std::optional<TopoDS_Shape> s = OCCShapeOf(target))
+        return *s;
     throw py::type_error("a target is a point, a Face, Shape, Wire, Edge, Vertex or an OCC shape");
 }
 
@@ -142,16 +141,27 @@ inline std::optional<Vector3> OCCDirectionOf(const py::handle &h) {
 inline std::optional<AxisSystem> OCCAxesOf(const py::handle &h, const std::string &call) {
     if (py::isinstance<gp_Ax3>(h))
         return AxisSystemOf(h.cast<gp_Ax3>());
-    if (py::isinstance<TopoDS_Shape>(h))
-        return SketchAxes(h.cast<const TopoDS_Shape &>(), std::nullopt, std::nullopt, call);
+    if (std::optional<TopoDS_Shape> s = OCCShapeOf(h))
+        return SketchAxes(*s, std::nullopt, std::nullopt, call);
     return std::nullopt;
 }
-inline bool IsOCCShape(const py::handle &h) { return py::isinstance<TopoDS_Shape>(h); }
+// a selection of px3 elements stands for them
+inline bool IsOCCShape(const py::handle &h) {
+    if (!py::hasattr(h, "_items"))
+        return IsOCCShapeLike(h);
+    for (const py::handle &x : h)
+        if (!IsOCCShapeLike(x))
+            return false;
+    return py::len(h) > 0;
+}
 inline bool IsOCCAxes(const py::handle &h) { return py::isinstance<gp_Ax3>(h); }
 inline std::optional<Projection> OCCProjected(const py::handle &h, const AxisSystem &axes, bool ids) {
-    if (!py::isinstance<TopoDS_Shape>(h))
+    if (!IsOCCShape(h))
         return std::nullopt;
-    return Project(h.cast<const TopoDS_Shape &>(), axes, ids);
+    const ProjectionInput in = ProjectionInputOf(h, "Constrain");
+    Projection p = Project(in.shape, axes, ids);
+    p.source = in.source;
+    return p;
 }
 inline Wire ProjectedAcross(const Planar &s, const AxisSystem &from, const AxisSystem &to) { return Project(OCCOf(s, from), to).wire; }
 inline Pair3 NearestAcross(const Planar &s, const std::optional<Vertex> &point, const AxisSystem &axes, const py::handle &target) {

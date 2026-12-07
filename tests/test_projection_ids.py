@@ -79,3 +79,20 @@ def test_constrain_projects_an_occ_edge_given_as_a_reference():
     projected = sorted({i for ids in sk.elements.values() for i in ids if ".Edge." in i})
     assert len(projected) == 1
     assert sk.Measure("pocket.Point.1", to=projected[0])["distance"] == pytest.approx(15, abs=1e-9)
+
+
+@pytest.mark.occ
+def test_projected_px3_elements_take_their_px3_ids_and_netgens_keep_the_numbers():
+    px3 = pytest.importorskip("planex.px3")
+    box = px3.Box((0, 0, 0), 4, 2, 1)
+    top = box.faces.Max(px.z)[0]
+    sk = px.Sketch(top)
+    sk.Project(top)
+    assert set(projected(sk, "Projection.1")) == {f"Projection.1.{x._local}" for x in [*top.edges, *top.vertices]}
+    rim = box.edges[(px.z > 0.5) & (px.y < 0.5)][0]
+    rim.id = "rim"
+    sk.Project(rim)
+    assert "Projection.2.rim" in projected(sk, "Projection.2")
+    sk.Project(occ.Box(occ.Pnt(0, 0, 0), occ.Pnt(4, 2, 1)))
+    assert all(re.fullmatch(r"Projection\.3\.(Edge|Vertex)\.\d+", i) for i in projected(sk, "Projection.3"))
+    assert sk._projections == [("Projection.1", box.id, [top._local]), ("Projection.2", box.id, ["rim"])]

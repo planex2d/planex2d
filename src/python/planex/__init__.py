@@ -24,7 +24,7 @@ except ImportError as _e:
 from . import _occ
 from ._planex import (Arc, ArcEdge, Circle, CircleEdge, Constraint, Curve, EdgeView, EdgesView, Ellipse, Face, FaceView,
                       FacesView, FromNumpy, FromPolyline, GetTransformation, Glue, H, Intersect, Line, LineEdge, Move,
-                      OCCGeometry, Offset, Pad, Plane, PlanexWarning, Pocket, Project, QuickSketch, ResetIdCounters, Rotation,
+                      OCCGeometry, Offset, Plane, PlanexWarning, Project, QuickSketch, ResetIdCounters, Rotation,
                       Shape, Spline, SplineEdge, Subtract, SymmetricDifference, Translation, Unify, V, Vertex, VertexView,
                       VerticesView, Wire, Wires, XY, XZ, YZ, ZX, origin)
 from ._planex import Bottom, Front, Left, Rear, Right, Top
@@ -42,7 +42,7 @@ from ._dxf import FromDXF, WriteDXF
 from ._svgfile import FromSVG, WriteSVG
 from ._drawing import Drawing, Isometric, Sheet
 from ._gmsh import WriteGeo
-from ._io import FromBrep, FromOCC, FromStep, WriteBrep, WriteStep
+from ._io import FromBrep, FromIges, FromOCC, FromStep, WriteBrep, WriteIges, WriteStep
 from ._meshsection import Intersect3d
 from ._kicad import FromKiCad
 from ._catpart import FromCATPart
@@ -52,7 +52,6 @@ from ._levelset import FromLevelSet
 from ._naca import FromNACA
 from . import _plot
 from ._plot import Plot, PlotField, PlotMesh
-from ._plot3d import Plot3d
 from ._workplane import WorkPlane
 from . import _plot_sketch
 from ._ocpio import FromBuild123d, FromCadQuery, ToBuild123d, ToCadQuery
@@ -65,9 +64,9 @@ from ._views import Edge
 
 for _cls in (Face, Shape, Wire, Compound):
     _cls.Plot = Plot
-    _cls.Plot3d = Plot3d
     _cls.WriteStep = WriteStep
     _cls.WriteBrep = WriteBrep
+    _cls.WriteIges = WriteIges
     _cls.WriteDXF = WriteDXF
     _cls.WriteSVG = WriteSVG
     _cls.WriteGeo = WriteGeo
@@ -85,9 +84,9 @@ OffsetForm.__repr__ = lambda self: "px." + self.name
 from ._sketches import Sketch, sketch_types as _sketch_types  # noqa: E402
 for _cls in _sketch_types:
     _cls.ToSVG = ToSVG
-    _cls.Plot3d = Plot3d
     _cls.WriteStep = WriteStep
     _cls.WriteBrep = WriteBrep
+    _cls.WriteIges = WriteIges
     _cls.WriteDXF = WriteDXF
     _cls.WriteSVG = WriteSVG
     _cls.WriteGeo = WriteGeo
@@ -121,18 +120,25 @@ _select.add_selectors()
 _measurements.add_measures()
 # coordinates of an element's centre (3d, and h, v in its plane) for conditions; the axes for Min, Max and Sorted
 x, y, z, h, v = (_select.Coordinate(c) for c in "xyzhv")
+# an element's measures for conditions and for Min, Max and Sorted
+length, area, volume, radius, angle, half_angle = (_select.Quantity(m) for m in ("length", "area", "volume", "radius", "angle", "half_angle"))
+# how an element points, for conditions
+normal, direction, axis = (_select.Direction(d) for d in ("normal", "direction", "axis"))
 X, Y, Z = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
+for _sized in (Face, Shape, Wire, EdgeView, FaceView, Compound):
+    if hasattr(_sized, "mass"):
+        _sized.__getattr__ = _select.size_hint
 
-# not x, y, z, h, v, X, Y, Z, BSpline and config: a star import after NGSolve's or netgen.occ's keeps theirs
+# not x, y, z, h, v, X, Y, Z, the measures (length, ...) and directions (normal, ...), BSpline and config: a star import after NGSolve's or netgen.occ's keeps theirs
 __all__ = ["Angle", "Arc", "ArcEdge", "Auto", "Bottom", "Chamfer", "Circle", "CircleEdge", "ClosedOpenWires", "Coincident", "Compound", "Concentric", "Constraint", "Curvature", "CurvatureRadius", "Curve",
            "DeformableShape", "Diameter", "Distance", "Drawing", "Edge", "EdgeView",
-           "EdgesView", "Ellipse", "Equal", "Face", "FaceView", "FacesView", "Find", "Fix", "FixH", "FixV", "Flat", "FromBrep", "FromBuild123d", "FromCATPart", "FromCadQuery", "FromDXF", "FromKiCad", "FromLevelSet",
+           "EdgesView", "Ellipse", "Equal", "Face", "FaceView", "FacesView", "Find", "Fix", "FixH", "FixV", "Flat", "FromBrep", "FromBuild123d", "FromCATPart", "FromCadQuery", "FromDXF", "FromIges", "FromKiCad", "FromLevelSet",
            "FromNACA", "FromNumpy", "FromOCC", "FromPolyline", "FromSVG", "FromShapely", "FromStep", "Front", "GetTransformation", "Glue", "H", "Horizontal", "Intersect",
-           "Intersect3d", "Isometric", "Left", "Line", "LineEdge", "Minimal", "Move", "OCCGeometry", "Offset", "OffsetForm", "Pad", "Parallel", "Parameters", "Perpendicular", "Plane",
-           "PlanexWarning", "Plot", "Plot3d", "PlotField", "PlotMesh", "Pocket", "Project", "QuickSketch", "Radius", "Rear", "ResetIdCounters",
+           "Intersect3d", "Isometric", "Left", "Line", "LineEdge", "Minimal", "Move", "OCCGeometry", "Offset", "OffsetForm", "Parallel", "Parameters", "Perpendicular", "Plane",
+           "PlanexWarning", "Plot", "PlotField", "PlotMesh", "Project", "QuickSketch", "Radius", "Rear", "ResetIdCounters",
            "Right", "RigidGroup", "Rotation", "Round", "Selection", "Shape", "Sharp", "Sheet", "Sketch", "Spline", "SplineEdge", "Square", "Subtract", "Symmetric", "SymmetricDifference",
            "SymmetricCarriers", "Tangent", "ToBuild123d", "ToCadQuery", "ToSVG", "ToShapely", "Top", "Translation", "Unify", "V", "Vertex", "VertexView",
-           "Vertical", "VerticesView", "Wire", "Wires", "WorkPlane", "WriteBrep", "WriteDXF", "WriteGeo", "WriteKiCad",
+           "Vertical", "VerticesView", "Wire", "Wires", "WorkPlane", "WriteBrep", "WriteDXF", "WriteGeo", "WriteIges", "WriteKiCad",
            "WriteSVG", "WriteStep", "XY", "XZ", "YZ", "ZX", "cm", "inch", "m", "mil", "mm", "origin", "um"]
 
 types._unquote_annotations([globals()[name] for name in __all__] + [getattr(measurements, name) for name in measurements.__all__])

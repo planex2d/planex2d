@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstddef>
 #include <optional>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "planex/core/axissystem.hpp"
@@ -13,7 +15,14 @@
 
 namespace planex2d {
 
-    inline constexpr const char *readsCurvedShapes = "; netgen.occ reads the file (OCCGeometry(path).shape), px.Intersect3d(plane, shape) cuts a section from it, px.Project(shape, plane) projects it";
+    struct UnreadContent : std::invalid_argument {
+        using std::invalid_argument::invalid_argument;
+    };
+
+    [[noreturn]] inline void Unread(const char *call, const std::string &what) {
+        throw UnreadContent(std::string(call) + ": " + what + "; with planex2d-occ installed (pip install planex2d[occ]) the call reads "
+                                                               "such a file through OCC, as a px3.Shape");
+    }
 
     // OCC's confusion, plus the rounding of the 12 digits other programs write
     inline double PlaneSlack(const AxisSystem &axes, const Vector3 &p) {

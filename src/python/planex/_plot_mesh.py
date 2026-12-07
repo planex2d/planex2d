@@ -60,11 +60,10 @@ def _is_occ(obj):
 
 
 def _flat(shape):
-    """a flat OCC shape as a planex Shape on its plane (px.FromOCC); anything else raises with the way to a section"""
-    from ._io import FromOCC
-
+    """a flat OCC shape as a planex Shape on its plane (as px.FromOCC reads it); anything else raises with the way to a
+    section"""
     try:
-        return FromOCC(shape)
+        return px._FromOCC(shape)
     except ValueError as e:
         raise ValueError(f"Plot: an OCC shape is drawn when it is flat, or cut at the axes given: px.Plot(shape, "
                          f"px.XY); {e}") from None

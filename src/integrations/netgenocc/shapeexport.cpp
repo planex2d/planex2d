@@ -46,7 +46,7 @@ namespace planex2d {
 
     std::vector<TopoDS_Shape> ToOCCParts(const Shape &shape, const ArcFit &arcs,
                                          const SplineFit &fit, const Cleanup &cleanup,
-                                         bool wires) {
+                                         bool wires, std::vector<MadeEdge> *edgeOf) {
         const Shape::ExportPlan plan = shape.Export(arcs, fit, cleanup);
         const Wire &c = plan.edges;
         const size_t groups = plan.groupProps.size();
@@ -73,7 +73,21 @@ namespace planex2d {
         for (size_t k = groups; wires && k < byPart.size(); ++k)
             for (const Loop &loop : BuildLoops(byPart[k], nverts))
                 builder.Add(all, MakeOCCWire(byPart[k], loop, false));
-        TopoDS_Shape placed = Placed(all, c.Axes());
+        std::vector<TopoDS_Shape> made;
+        if (edgeOf)
+            for (const ExportEdge &e : out)
+                made.push_back(e.edge);
+        TopoDS_Shape placed = Placed(all, c.Axes(), made);
+        if (edgeOf) {
+            edgeOf->assign(c.Size(), {});
+            for (size_t k = 0; k < out.size(); ++k) {
+                MadeEdge &m = (*edgeOf)[out[k].source];
+                if (m.edge.IsNull())
+                    m = {TopoDS::Edge(made[k]), out[k].pieces.front().second, {}};
+                else
+                    m.secondHalf = TopoDS::Edge(made[k]);
+            }
+        }
         ApplyIdentifications(placed, c.Axes(), plan.ids);
         std::vector<TopoDS_Shape> parts;
         for (TopoDS_Iterator it(placed); it.More(); it.Next())

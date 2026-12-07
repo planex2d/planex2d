@@ -7,16 +7,19 @@
 
 const char *SketchCornerDoc(bool chamfer, const std::string &sk, bool constraints) {
     const std::string kind = chamfer ? "Chamfer" : "Fillet";
-    const std::string at = "Id | Point | list[Id | Point]";
+    const std::string at = "Id | Point | Selection | Wire | Face | list[Id | Point]";
     const std::string sizes = chamfer ? "d: float, /, d2: float | None = None, angle: float | None = None, reverse: bool = False, *, "
-                                        "id: str | list[str] | None = None, **options"
-                                      : "r: float, continuity: Constraint = px.Tangent, /, *, id: str | list[str] | None = None, **options";
+                                        "id: str | None = None, **options"
+                                      : "r: float, continuity: Constraint = px.Tangent, /, *, id: str | None = None, **options";
     std::string text = kind + "(at: " + at + ", " + sizes + ") -> " + sk + "\n\n" +
                        (chamfer ? "Cut corners with a straight line, in place." : "Round corners with an arc tangent to both elements, in place.") +
                        "\n\n"
                        "A corner is a point that is the end of exactly two drawn elements (construction elements do not count) whose "
-                       "directions differ. The new " + std::string(chamfer ? "line" : "arc") + " is the element '" + kind + ".k' (k counts per "
-                       "sketch, in the order the corners are given) with the properties of the two elements merged, the name of the first "
+                       "directions differ. Corners are given as points, or by elements: a wire's id, an element's id or a selection of "
+                       "elements gives every corner where two of them meet (tangent joints are none and are left out quietly). The "
+                       "new " + std::string(chamfer ? "line" : "arc") + " of one corner is the element '" + kind + ".k' (k counts per "
+                       "sketch); a call of several corners is '" + kind + ".k' and its new elements '" + kind + ".k.1', '" + kind +
+                       ".k.2', ... in the order of the corners. Each has the properties of the two elements merged, the name of the first "
                        "winning (the first element is the one drawn first), and the properties given in options set over them. The two elements keep their ids, cut back to the " +
                        (chamfer ? "cut" : "touch") + " points. What is cut off stays as a construction element named as Trim names it "
                        "('Line.1.trimmed.1', 'Line.2.trimmed.1'; the sharp corner is the end the two share, 'Line.1.trimmed.1.end'). An "
@@ -27,13 +30,13 @@ const char *SketchCornerDoc(bool chamfer, const std::string &sk, bool constraint
                        "A corner that cannot be cut (a tangent joint, a point on no vertex, more or fewer than two ends, a size that "
                        "does not fit) is skipped with a PlanexWarning that names why and the largest size that fits; if none can be "
                        "cut the call raises and changes nothing.\n\n" +
-                       (constraints ? std::string(chamfer ? "The line is held by its ends on the two elements and the dimensions 'Chamfer.k.d' (from the "
+                       (constraints ? std::string(chamfer ? "One call has one set of dimensions, which drives every corner of it. The line is held by its ends on the two elements and the dimensions 'Chamfer.k.d' (from the "
                                                               "sharp corner along the first element, as the straight distance) and 'Chamfer.k.d2' (the second), or "
                                                               "'Chamfer.k.angle' if angle was given (the first element must be a line), and 'Chamfer.k.reverse' "
                                                               "(0 or 1: which element takes d); the dimensions are changed like every sketch value: "
                                                               "sk['Chamfer.1.d'] = 2 or sk['Chamfer.1.reverse'] = True, then Update(). A change of "
                                                               "reverse moves d and d2 (angle) to the other elements."
-                                                            : "The arc is held by its tangency to the two elements and the dimension 'Fillet.k.r', which drives it: "
+                                                            : "The arc is held by its tangency to the two elements and the dimension 'Fillet.k.r', the call's, which drives every arc of it: "
                                                               "sk['Fillet.1.r'] = 2, then Update() moves the touch points. With px.Curvature that arc "
                                                               "stays hidden (not drawn, listed or exported) and sets where the blend starts and ends; "
                                                               "the blend follows the two elements and r, and constraints on it act through them.") + "\n\n"
@@ -46,7 +49,9 @@ const char *SketchCornerDoc(bool chamfer, const std::string &sk, bool constraint
                                               "arc's 0.41 r at a right angle).\n\n")) +
                        "Args:\n"
                        "    at: the corners: a point id ('Line.1.end', 'A'), a sketch point or a selection of points, a point (h, v) "
-                       "on a corner, or a list of these; there is no default.\n";
+                       "on a corner; or elements: a wire's id ('plate', 'Chain.-1'), an element's id or a selection of elements "
+                       "(sk('plate'), sk(name='outline')), every corner between them; a Wire or Face, its vertices; or a list of "
+                       "these; there is no default.\n";
     if (chamfer)
         text += "    d: the length on the first element, a length > 0; also on the second if d2 and angle are None.\n"
                 "    d2: the length on the second element, a length > 0.\n"
@@ -56,20 +61,21 @@ const char *SketchCornerDoc(bool chamfer, const std::string &sk, bool constraint
     else
         text += "    r: the radius, a length > 0.\n"
                 "    continuity: px.Tangent the arc, px.Curvature the curvature-continuous blend.\n";
-    text += "    id: the id of the new element for one corner (a str), or one id per corner (a list); default '" + kind + ".k'.\n"
+    text += "    id: the call's id, a str: the new element's for one corner, for several the scope of id.1, id.2, ...; default '" + kind + ".k'.\n"
             "    options: the new element's properties name=, maxh=, minh=, hpref=, layer=, col=, each one value for all "
             "corners or a list of one per corner (col=[(1, 0, 0), (0, 0, 1)]); they replace the merged ones.\n\n"
             "Returns:\n    this sketch, so calls chain.\n\n"
             "Raises:\n"
-            "    TypeError: at is none of the forms above, id is neither a str nor a list of str, or an option is no property.\n"
+            "    TypeError: at is none of the forms above, id is no str, or an option is no property.\n"
             "    ValueError: a size is not positive and finite" + std::string(chamfer ? ", the angle is not between 0 and 180 or d2 and "
-            "angle are both given" : ", continuity is neither px.Tangent nor px.Curvature") + ", no corner is given, an id is no point, or no corner can be cut (the message names each "
-            "corner and why); an id is taken, or the number of ids or of a property's values differs from the number of corners.\n\n"
+            "angle are both given" : ", continuity is neither px.Tangent nor px.Curvature") + ", no corner is given, the elements given meet at no corner, an id is no point, or no corner can be cut (the message "
+            "names each corner and why); an id is taken, or the number of a property's values differs from the number of corners.\n\n"
             "Examples:\n";
     if (chamfer)
-        text += "    sk.Chamfer(\"Line.2.end\", 1)\n    sk.Chamfer([(4, 0), (4, 4)], 1, d2=2, id=[\"a\", \"b\"])";
+        text += "    sk.Chamfer(\"Line.2.end\", 1)\n    sk.Chamfer([(4, 0), (4, 4)], 1, d2=2, id=\"edges\")";
     else
-        text += "    sk.Fillet(\"Line.2.end\", 0.5)\n    sk.Fillet([(4, 0), (4, 4)], 0.5, px.Curvature, name=[\"r1\", \"r2\"])";
+        text += "    sk.Fillet(\"Line.2.end\", 0.5)\n    sk.Fillet([(4, 0), (4, 4)], 0.5, px.Curvature, name=[\"r1\", \"r2\"])\n"
+                "    sk.RectangleC(150, 56, id=\"plate\").Fillet(\"plate\", 8)";
     return Doc(text);
 }
 

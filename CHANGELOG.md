@@ -3,7 +3,63 @@
 ## v0.5.0
 
 ### Added
+- `px.config.occ_fuse_merge_faces` (default True): False keeps the faces of px3's unions, differences, common parts and
+  of the pieces of Split and Trim as OpenCASCADE makes them, instead of merging the faces that lie on one surface and
+  touch.
+- `px3.WriteHtml(objects, path, options=None, width=800, height=600)` writes the 3D view as an HTML page, as the
+  toolbar's Save > HTML page does, from a script too; the page answers the cursor (a face's, edge's or vertex's name,
+  place and id) and Measure item without Python, picking on the GPU as the view in the notebook does, and a shift click
+  turns the view about the point clicked. Its options are px3.Plot3d's (a clip is left out: a page has no clipping
+  plane). It needs planex2d-webgpu and, with no view open, Google Chrome with WebGPU
+  (started headless). A page saved from the toolbar answers the cursor and Measure item the same way.
+- `px3.Plot3d`'s Save > PNG image includes the view cube and its axes, as the view shows them.
+- `px3.Plot3d`'s vertex dots (shown by Measure) keep their size on the screen zooming in and shrink with the part when
+  zoomed out past the fitted view, so they no longer cover a part seen from afar.
+- Selections by how an element points: `px.normal` (a planar face's outward normal; `part.faces[px.normal == px.Z]` the
+  faces facing up), `px.direction` (a line edge's) and `px.axis` (a cylinder's, cone's, arc's or circle's), the last
+  two either sense (`edges[px.direction == px.X]`, `faces[px.axis == px.Z]`); 2D objects and px3 parts.
+- `px.Face(wire)` and `px.Shape(wire)` take one wire as the list of that one wire (`px.Face(px.Circle((0, 0), 5))`).
+- A plane's repr names where its h and v point, after the call that makes it (`Plane(origin=..., normal=..., axis=...)
+  # h (1, 0, 0), v (0, 0, 1)`); `px.Plane`'s docstring lists the named planes' h, v and normal.
+- An element's measures select and order: `px.length`, `px.area`, `px.volume`, `px.radius`, `px.angle` and
+  `px.half_angle` compare like `px.x` (`edges(kind="circle")[px.radius == 22.5]` within the tolerance,
+  `faces[px.area > 100]`, `edges.Max(px.length)`), in 2D and on px3 parts; an element without the measure does not
+  meet the condition. An arc's or circle's edge reads its `radius` (2D and px3). `.length`, `.area` and `.volume`
+  raise an AttributeError that names `.mass`, an object's size.
+- `px3.Cylinder`, `px3.Cone` and `px3.Box` from one point to another: `px3.Cylinder((0, 0, 0), (40, 0, 0), 5)`,
+  `px3.Cone(a, b, r1, r2)` and `px3.Box(a, b)` (corner to opposite corner), the points in `plane=`'s frame; the forms
+  with a base point and sizes stay.
+- Assemblies hold an instance along one direction: `asm.Constrain("slider", px3.FixZ)` (`px3.FixX`, `px3.FixY`), or
+  `asm.Constrain("slider", px3.Fix, dir=(1, 1, 0))` for any other: every point of the instance keeps its coordinate
+  along it, so it still slides across the direction and turns about it (three degrees of freedom left).
+- `Fillet` and `Chamfer` round or cut every corner of what they are given by elements: in a sketch a wire's id
+  (`sk.RectangleC(150, 56, id="plate").Fillet("plate", 8)`), an element's id or a selection of elements
+  (`sk.Fillet(sk("plate"), 8)`), and a Wire or Face (its vertices); on `px.Wire`, `px.Face` and `px.Shape` (and
+  `Filleted`, `Chamfered`) edges (`face.Fillet(face.edges, 2)`). A corner is where two of them meet and turn; tangent
+  joints are left out quietly. Points work as before.
 
+- `px3.Blend(reverse=)` and `px3.MultiSections(reverse=)`: a curve or section given reversed runs the other way, as a
+  pinched (hourglass) skin needs; with `starts=` they give a closed curve's start and direction. `px3.Blend` takes a
+  curve with several faces, `(tube.edges.Max(px.z), tube.faces)`, each edge of the curve leaving the face it bounds; a
+  curve with corners gives the blend a crease there, a face per smooth stretch, so it meets the curve exactly; a square
+  blends to a circle.
+- Selections add: `a + b` takes the elements of both, each once, `a`'s first (in 2D and in px3:
+  `block.Filleted(block.edges(near=p) + block.edges(near=q), 5)`), next to `a - b`.
+- `px.Drawing(solid, px.Isometric, colors=True)`: a pictorial in the solid's colors, each face shaded in its `col`, each
+  visible edge in its `col`; faces and edges without one stay grey and black (`colors=True` for a view that is no
+  pictorial raises).
+- `px3.Plot3d(objects, options=None, width=800, height=600, backend="webgpu")`: the 3D view, drawn by the new package
+  planex2d-webgpu (a browser with WebGPU). The cursor shows a face's, edge's or vertex's name, its place in the part's
+  list and its id; the toolbar has the views, the display, the projection, a clipping plane cut with a hatched face,
+  Measure item and Measure between (what `Measure` gives, in a panel), a Show menu for the sketch and the planes, and
+  saving as a picture or an HTML page. It draws parts, planex objects, one sketch over the part on its plane and planes
+  as squares; `options=` sets the camera, projection, display, clip, tessellation, what is shown, the toolbar and the
+  element info, and `view.settings()` gives them back. `backend="webgui"` draws netgen's plain view, which needs only
+  netgen. `part.Plot3d(...)` is the same call.
+- `px.config.tessellation`: the tessellation of the 3D view (`px3.Plot3d`) as a dict, `deflection` (the chord error,
+  relative) and `angle` (the most an edge segment turns, in degrees: at most 360/angle segments per full circle);
+  netgen's defaults 0.01 and 28.65. Set it as a dict, which changes only the values it names; coarser values draw
+  large models faster.
 - `px.config.pcb_simplify_options`: the defaults of the board readers (`px.FromKiCad`), a dict of `Simplify`'s
   options. Set it to change them for the session; a dict changes only the options it names.
 - `remove_holes_smaller=` in `Simplify`, `Simplified` and the exports of a Shape: the holes of less area than it
@@ -29,9 +85,323 @@
   sketches on a CadQuery face. CadQuery and build123d are imported only by these calls; neither is a dependency.
   With planex2d-occ installed, import build123d before planex: netgen's OpenCASCADE loaded before OCP 8 crashes the
   process.
+- `planex.px3`, 3D parts on OpenCASCADE (with planex2d-occ): `from planex import px3`. A `px3.Shape` holds any 3D
+  shape (a solid, several solids, a shell, wires off one plane). Its `faces`, `edges` and `vertices` are views that know
+  the part, so a name, maxh or color set on a face is the part's and reaches netgen with `ToOCCShape()`; a name set
+  on the part names its solids. The primitives `px3.Box`, `Cylinder`, `Cone`, `Sphere`, `Torus`, `Wedge` and
+  `Ellipsoid` take their reference point (`corner` for Box and Wedge, `base`, the base's center, for Cylinder and
+  Cone, `center` for the others), their sizes and `plane=` (anything with axes), and `angle=` in degrees for a sector:
+  `px3.Cylinder(base, r, h)`, `px3.Wedge(corner, l, w, h, l_top)`. A part has `+`, `-` and `*` (each face keeps its
+  properties), `Translate`, `Rotate`, `Mirror` (in a `px.Plane`, a flat face, or the plane through a point with a
+  normal) and `Scale` (with `scale_maxh=` and `scale_minh=`) with their `-ed` copies, `mass`, `center`,
+  `bounding_box`, `Distance`, `WriteStep`, `WriteBrep` and `Plot3d`; a notebook shows it as an isometric line
+  drawing. `px3.Unify`, `Intersect`, `Subtract`, `Glue` and `Compound` combine lists of parts as the 2D calls do, on
+  several threads by default; faces of the parts that lie on one surface stay separate faces, as OpenCASCADE's Boolean
+  operations leave them, and a part made of several solids counts as their union.
+- Selecting in 3D as in 2D: `part.faces(top, propagate=px.Tangent)` adds the faces that continue across tangent edges,
+  `part.edges(e, propagate=px.Tangent)` the edges of a tangent chain (up to a branch, as in 2D), and `kind=` picks
+  faces by surface ("plane", "cylinder", ...) and edges by curve ("line", "circle", "arc", ...). `px3.Faces` and
+  `px3.Wires` join a selection's faces or edges into one part. A px3 result stays a `px3.Shape` also when it lies in
+  one plane; `.ToPX()` on a part, solid, face, edge or vertex makes it a planex object, read as `px.FromOCC` reads
+  netgen's flat shape (the file readers and `px.FromOCC` still give a planar file or shape as a planex object).
+- Ids in 3D, as in a 2D sketch: every `px3.Shape` has its own id, `Shape.1`, `Shape.2`, ... (counted with the 2D
+  shapes), given when the call that makes it hands it back (counted across the session, so the same script gives the
+  same ids whatever is drawn or printed), or set with `part.id = "housing"`; every solid, face, edge and vertex has an
+  id within it, under the call that made it, and its full id is the part's id in front: `px3.Box` makes `Shape.1` with
+  the faces `Box.1.Face.1` (the bottom) to `Box.1.Face.6` (the top) in a pad's order, the top's full id
+  `Shape.1.Box.1.Face.6` (Cylinder and Cone: bottom, side, top; a sector, `angle=`, its two cut faces first and last as
+  a partial Revolve lists them); `px3.Pad`, `Revolve`, `Sweep` and `MultiSections`
+  list the start cap, the sides in the profile's edge order (the outer loop from its start, then the holes) and the
+  end cap, and number every face, edge and vertex (`Pad.1.Face.1` to `Pad.1.Face.-1`). On the part the id within it
+  chooses (`part.faces("Box.1.Face.6")`, `part("Pad.1")` everything the pad still contributes), the full id too, by
+  what lies under an id and by glob as in 2D. Ids are given once and travel through later calls as names do: a face
+  split by a cut numbers its pieces under its id (`Box.1.Face.6.1`, in the order of their centres), a feature (`Fillet`, `Chamfer`, `Filleted`, `Chamfered`, `px3.Shell`, `px3.Pocket`, `px3.Hole`,
+  ...) numbers only what it makes under its own scope (`Fillet.1.Face.1`, in the order the edges were given) while the
+  faces it only changes keep their ids, call after call, and a boolean numbers the edges and vertices it makes
+  (`Subtract.1.Edge.1`, the rim of a hole). Every call that returns a part returns a new part with the next number (a
+  copy, `Translated`, `Filleted`, `px3.Pocket(part, ...)`, a boolean), the ids within it as before (a copy of
+  `Shape.1` is `Shape.2` with `Shape.2.Box.1.Face.6`), and a copy's `id=` names it (`part.Translated((20, 0, 0),
+  id="right")`: `right.Box.1.Face.6`); a call in place keeps the part's id. Where parts are combined (`px3.Unify`,
+  `Subtract`, `Intersect`, `Glue`, `Compound`, `Join`, `Faces`, `Wires`, the operators) and an id of one operand is
+  also an id of one before it, as for a part and its copy, the call's scope and the operand's place go in front of it
+  (`Unify.1.2.Box.1.Face.6`). A pattern names its copies by their step, as a sketch's pattern does
+  (`LinearPattern.1.2.Box.1.Face.6` the copy at step 2, in a grid `LinearPattern.1.2.1.Box.1.Face.6`, the part itself
+  keeping its ids; a skipped step stays unused). A file or netgen's shape read through OCC is numbered under its format (`STEP.1.Face.12`, `OCC.1`,
+  `KiCad.1`). The calls that make a part take `id=`, which names the call's scope: `px3.Box(..., id="block")` gives
+  `block.Face.6`. A part's lists keep netgen's order: `Box.1.Face.6` is `part.faces[5]`, before and after
+  `ToOCCShape()`, and netgen's mesh numbers the faces so. A string that is a name, not an id, raises an error that
+  says so and points to `name=`.
+- `px3.Assembly(id=None)`: parts placed as instances under constraints between their elements. `asm.Add(part, id=None,
+  at=None)` places a `px3.Part` or `px3.Shape`, kept by reference (`at=` a point or a `px.Plane` for the part's
+  origin; the instance id defaults to the part's id, further instances of it `pin.2`, `pin.3`).
+  `asm.Constrain(a, b, kind, value, id=None, orientation=px3.Auto)` joins two instances' elements by their ids in the
+  assembly (`"pin1.Pad.1.Face.2"`, or taken from `asm("pin1").faces`) and solves at once, the parts moving as little as
+  the constraints let them: `px3.Concentric` (two axes), `px3.Coincident`, `px3.Contact` (planes, cylinders and circle
+  edges, spheres, cones of one half angle; always facing), `px3.Distance` (a length), `px3.Angle` (degrees),
+  `px3.Parallel`, `px3.Perpendicular`, and `px3.Fix` (one instance held where it stands). A face, edge or vertex stands
+  for what the constraint needs: a circle edge for its axis, its centre in Distance and Coincident, its axis and radius in
+  Contact; a line edge for its whole line. Between a line (an axis) and a plane, `Perpendicular` stands the line along
+  the plane's normal, `Parallel` lays it along the plane, and `Angle` is the angle to the plane itself, as in CAD
+  programs. `orientation=px3.Same` or `px3.Opposite` fixes how two directions stand;
+  `px3.Auto` takes them as they stand at each solve. `asm.Update(values=None, steps=1)` reads every part anew, looks every
+  element up in it by its id and walks to new values (`{"lift": 10}`); `asm.Replace(instance or part, new)` swaps a part;
+  both raise and change nothing when an element is gone or no placement satisfies the constraints. `Translate`, `Rotate`
+  (`respect_constraints=True`), `Drag` and `Place` move instances, given by their ids first, or the whole assembly.
+  `asm.ToOCCShape(glue=None)` hands the placed parts to netgen, the instances named in `glue=` glued (a list of ids, a
+  list of lists, or `True`; glued instances that overlap raise); `asm.Plot3d()` draws them; export, drawing and
+  `Plot3d` warn when a part changed since the last `Update`. `asm("pin1")` is the instance (`part`, `placement`,
+  `shape`, `faces`). `asm.WriteStep(path, unit=px.m, scale=px.Auto)` writes a STEP file with the assembly's structure: a
+  part once, each instance a component at its placement named by its id, the parts' solid and face names along. A
+  `px3.Assembly` added to another is a rigid sub-assembly, its elements named through it
+  (`"axle.wheel1.Pad.1.Face.2"`) and kept as an assembly of its own in the STEP file. `asm.dof`, `asm.status` ('full' or
+  'under') and `asm.redundant` (the constraints that follow from the others) tell how far the constraints hold the
+  instances. `asm.Measure(name=None, to=None)` measures the placed instances or their elements, as
+  `px3.Shape.Measure` does (`asm.Measure("pin1.foot", to="plate.top")["distance"]`). `asm.FreeMotions()` gives the ways the
+  instances can still move, one dict per degree of freedom naming each moving instance's slide or turn (an axis and a
+  point on it), slides before turns.
+- An element of a px3 shape or part takes an id of its own: `part.faces.Max(px.z).id = "top"` gives the face the
+  id `top` within its part (full id `Part.1.top`) for a solid, face, edge or vertex: an ASCII letter, then letters,
+  digits and _, unique in the part and not the head of another id there (else `ValueError`). It travels through later
+  calls as the ids given where an element was made do (a face cut in two becomes `top.1` and `top.2`), so a selection
+  or a reference by it holds whatever made the part. A selection of one element passes `id` on to it (several raise:
+  an id names one element).
+- A sketch's `Project(x)` and `Constrain(..., x, ...)` with a px3 shape, part, face or edge name the projected edges
+  and vertices by their px3 ids under the projection's scope (`Projection.1.Pad.1.Edge.4`, an own id
+  `Projection.1.rim`); an OCC shape's keep netgen's numbers (`Projection.1.Edge.3`).
+- `px3.Part(id=None)`: a part, one body built by its features in order, with the sketches they take; a feature tree
+  that rebuilds. `part.Sketch(plane)` and `part.QuickSketch(plane)` start a sketch on a plane, a face of the body or a
+  face's id (`"Pad.1.Face.-1"`); a sketch on a face moves with it when the part rebuilds. The features take a sketch, its
+  id (`"Sketch.-1"` the last one) or a planex face or wire, with the px3 calls' arguments less the target and `id=`:
+  `Pad`, `Revolve`, `Sweep`, `MultiSections` and `Add` unite with the body (the first one starts it), `Pocket`, `Hole`,
+  `RevolvedCut`, `SweptCut` and `Remove` cut from it, `Fillet`, `Chamfer`, `Shell`, `Thickness`, `Draft`,
+  `RemoveFaces`, `Trim` and `Intersect` change it; each returns the part, so they chain:
+  `part.Pad(sk, 8).Fillet("Pad.1.Edge.4", 1)`. A part's id is `Part.1`, `Part.2`, ... (or `id=`, `part.id = ...`); its
+  features and sketches are numbered within it (`Pad.1`, `Sketch.2`), their full ids behind the part's
+  (`Part.1.Pad.1.Face.6`). Each feature keeps its inputs, its faces and edges by the ids they had when it was made, and
+  its values by the call's names: `part.values` lists them (`Pad.1.length`, `Fillet.1.r`), `part.Update({"Pad.1.length":
+  12})` sets them and rebuilds from the first feature whose inputs changed (a value, a sketch, a parameter, another
+  body); a sketch changed directly enters with the next `part.Update()`, and exporting, drawing or measuring the part
+  warns until then. `part.Use(px.Parameters(th=4))` and `part.Expression("Pad.1.length = 2 * th")` drive values by
+  formulas of parameters, other values and the sketches' dimensions (`Sketch.1.w`); the set's `Update` rebuilds the
+  parts that use it (`part.RemoveExpression(value)` frees a value again). A sketch of the part that projects the part's
+  own faces and edges (`sk.Project(part("Pad.1.Edge.4"))`, or a constraint to one: `sk.Constrain("c.center", edge,
+  px.Distance, 5)`) projects them again at each rebuild, from the body the first feature taking the sketch is made
+  from, keeping their ids, so its constraints follow the edges; one gone, or projecting to another shape, raises and
+  changes nothing. A silhouette and `Intersect3d` stay as they were drawn. `part.Edit("Fillet.1", edges=..., r=2)` gives
+  a feature new inputs, `part.Delete`, `part.Deactivate` and `part.Activate` change the tree; an id a feature links to
+  that is gone, or a feature others use, raises and changes nothing. `part.features` lists the features (kind, id,
+  active), `part.sketches` the sketches; `faces`, `edges`, `vertices`, `solids`, `part("Pad.1")`, `Measure`, `Plot3d`,
+  `ToOCCShape` and the writers work on the body, and `part.shape` hands it out as a `px3.Shape` with the same ids in it.
+  Several bodies are several parts: px3's booleans take parts. Patterns and `Split` stay calls on shapes.
+- Curves and points in space on a `px3.Part`, each a feature of the part that follows what it was given by id when the
+  part rebuilds: `part.Vertex(point)` (at a point, offset by dx, dy, dz, between two points at a ratio, or on a curve
+  with `at=`); `part.Line(a, b)` (between two points, by dx, dy, dz, or a length along `dir=`, `parallel=`,
+  `perpendicular=`, `tangent=` or `through=`, with `length2=`, `reverse=` and `until=` a face); `part.Arc(a, b, ...)`
+  (`through=`, `center=`, `tangent=`, or a radius with `normal=`); `part.Polyline(points, closed=False, radii=None)`
+  with rounded corners; `part.Spline(points, ...)`, the sketch's Spline in space (tangents as a direction, a line, a
+  curve or `px3.Normal(face)`, tensions, curvature radii); `part.Connect(a, b, continuity, reverse=, tensions=)`. A
+  point is coordinates, a Vertex or a body vertex by id, or a point word on a curve or on any edge of the body
+  (`.start`, `.end`, `.mid`, `.center`, a spline's `.p0`, ...: `"Pocket.1.Edge.2.center"`). The operations change the
+  curves in place and keep their ids: `part.Join(curves)` (the chain `Join.1`), `part.Split(curve, cutter)` (the
+  pieces `Spline.1.1`, `Spline.1.2`), `part.Trim((curve, point), cutter, reverse=)`, `part.Fillet(corner, r,
+  continuity)` at a point where two curves meet, `part.Extend(end, length or target, continuity=px.Curvature)`;
+  `part.Intersection(a, b)` and `part.Projection(curve, face, ...)` make new curves. `part("Spline.1")` chooses a
+  curve's edges and `part.curves` lists them; the part's features and px3's calls take them, a list of curves chained
+  end to end (a gap or a branch raises naming the ends); `part.Plot3d()` draws them; the exports hold them only with
+  `px.config.export_curves = True`. A part may hold curves only. `px3.Normal(face)` is a face's normal as a direction.
+- Measuring in 3D: `part.Measure(name=None, to=None)` and `Measure(to=None)` on a solid, face, edge or vertex give a
+  dict as the 2D `Measure` does: the type (the kind; a face's surface, an edge's curve), the counts of solids, faces and
+  edges, volume, area, length, center and inertia (of the volume, without solids of the area, without faces of the
+  length) and the bounding box; a line's direction, a circle's or arc's center, radius, angle and axis, a plane's normal
+  and its section values (`Ih`, `Iv`, `Ihv`, `I1`, `I2`, `principal_angle`) in the axes a sketch on it gets, and a
+  cylinder's, cone's, sphere's or torus's axis and radius (a torus also `radius2`, a cone `half_angle`). `name=` takes
+  an id, a glob, a name, a view or a selection; with `to=` (a point, an id, a part, a view, ...) the dict holds the
+  distance, `dx`, `dy`, `dz`, the two nearest points, the angle between two directions (lines, plane normals, axes; 0
+  to 90 degrees; a line's to a plane is the angle to the plane itself, 0 along it) and `axis_distance` between two
+  axes, such as two holes' centre distance. Measurements attach as in
+  2D: `part.Measure(f, id=...)` stores one, `part.measures` evaluates the standard and the stored ones, and
+  `part.RemoveMeasure(id)` drops it; `px3.measurements.PrincipalMoments()` gives the principal moments of inertia and
+  their axes.
+- Volumes, areas and centers of parts with B-spline and other free-form faces (`mass`, `center`, `Measure`) are
+  integrated by OCC's adaptive rule to a relative error of 1e-10; parts of planes, cylinders, cones, spheres and tori
+  alone keep OCC's default rule, which is exact for them. An area counts each face once and a length each edge once,
+  also where several solids share a face.
+- `px3.Develop(obj, face)` lays a wire, edge, sketch or Shape of wires onto a surface of revolution (a cylinder, cone,
+  sphere, torus or revolved profile), from the point nearest the object's plane origin (`origin=` moves it): exactly on
+  a cylinder and a cone, elsewhere with `px3.DevelopHV` (the default), `px3.DevelopVH`, `px3.DevelopH` or
+  `px3.DevelopV` choosing how h and v are laid along the circles and the profile; the result goes round as often as
+  it needs, each edge with its name. `px3.Projection(obj, face)` projects it onto any face along the normal of its
+  plane, a `direction=` or the face's normals (`px3.Normal`); `nearest=False` keeps every piece hit, not only the near
+  side.
+- `part.solids`: a part's solids as views (`px3.SolidView`), so each solid of a board stackup or a glued part takes its
+  own name (netgen's material), maxh and color.
+- `px3.StackedPrisms(sections, names=None, region=None, heights=None)`: the prisms between planar sections placed in
+  3D (or put at `heights=`), each section's faces shared as the caps between two prisms; fast, without OCC booleans, as
+  `px.FromKiCad` builds a board.
+- `vertices=True` in `px3.Develop` and `px3.Projection` takes a sketch's named points (`sk.Vertex`) along as vertices.
+- `px.config.max_preview_edges_3d` (200): a part with more edges shows as text in a notebook instead of its drawing.
+- `-` between selections: `box.faces - box.faces(top, propagate=px.Tangent)`, also on a 2D shape's `edges`, `faces`
+  and `vertices`; a selection call takes a selection as a key.
+- `px.OCCGeometry`, `px.Project`, `px.Intersect3d`, `px.Drawing`, a sketch on a face and
+  `px.debug.CheckShape` take a `px3.Shape` and its faces, edges and vertices, besides netgen's shapes.
+- Fillets and chamfers on a part: `part.Fillet(edges, r)` rounds edges in place, `part.Filleted(edges, r)` returns a
+  copy; each edge takes the chain of edges that continue it tangentially. A radius that changes along a chain is given
+  at points, `[((0, 0, 5), 1), ((10, 0, 5), 3)]`, smooth between them. `part.Chamfer(edges, d, d2=None, angle=None,
+  reverse=False)` and `part.Chamfered` cut one or two lengths or a length and an angle, the first length on the edge's
+  face that comes first in `part.faces`. Where OCC cannot round or cut, the error names the chains that fail.
+- `px3.Revolve(profile, axis, angle=360, angle2=0, solid=True)` turns a profile about an axis into a solid, or with
+  `solid=False` a sketch or wire into a surface, and `px3.RevolvedCut(target, profile, axis, ...)` cuts the revolved
+  profile from a part. The axis is a line (a sketch's line id, `px.H` or `px.V` of the profile's plane, a straight
+  wire, a straight edge of a part) or a point and a direction.
+- `px3.Sweep(profile, spine, solid=True, ...)` moves a profile along a spine into a solid or a surface, and
+  `px3.SweptCut(target, profile, spine, ...)` cuts it from a part. The profile keeps its angle to the spine (the
+  default), stays upright to a pull direction (`direction=`), keeps its angle to a surface the spine lies on
+  (`surface=`, turned further by `angle=`, a number or values along the spine), stays parallel to itself
+  (`fixed=True`) or follows a guide curve (`guides=`, one curve). `move_to_path=True` places the profile on the
+  spine's start; `corners=px.Round` rounds where the spine turns sharply.
+- `px3.MultiSections(sections, solid=False, ruled=False, coupling=px.Auto, starts=None, spine=None, guides=None)`
+  makes a smooth skin through sections in order (a loft): faces give a solid, sketches and wires a surface unless
+  `solid=True`; a point may close the first or last end. `coupling=px3.Ratio` or `px3.Vertices` matches the sections
+  by length or vertex to vertex, `starts=` sets where each closed section starts, against a twist, and `spine=` makes
+  the skin follow a curve. `guides=` (two or more curves, each crossing every section) makes the skin run through
+  them; it needs OpenCASCADE 8 (netgen's builds on OpenCASCADE 7 raise).
+- `px3.Shell(part, faces, t, outside=0.0, others=None, corners=px.Sharp)` hollows a part to walls of thickness `t`
+  with the given faces open (none: a closed hollow), `outside=` adding material outside and `others=` giving faces a
+  wall thickness of their own; `px3.Thickness(part, faces, t)` moves faces along their normals, adding or removing
+  material; `px3.Draft(part, faces, angle, neutral, direction=None)` tilts faces about a neutral plane or face for
+  release from a mould.
+- `px3.Face(boundary, surface=None, through=None, tol=None)` makes a face from its boundary: a planar boundary gives the
+  planar face, holes included (as a `px3.Shape`); with `surface=` a boundary lying on a face's surface gives that piece
+  of the surface; any other closed 3D boundary gives a filling surface. A piece of the boundary given as
+  `(curve, face)` makes the fill tangent to that face, and `through=` takes points and curves it passes through. A
+  fill is approximate: a `PlanexWarning` names each piece it misses by more than `tol` (by default 1e-4 of the
+  boundary's size) or where it is not tangent within 1e-4 rad.
+- `px3.Blend(first, second, ...)` joins two curves with a surface, tangent to the faces given with them:
+  `px3.Blend((edge1, face1), (edge2, face2))`. Its cross sections are the 2D `Connect`'s curves; `tensions=` stretches
+  them (a number, or values along each curve), `trim=` cuts the faces along their curves and returns them joined with
+  the blend, `borders=` makes its side edges tangent to the faces' borders, and `coupling=` and `starts=` match the
+  curves as in `px3.MultiSections`.
+- `px3.Join(parts, tol=None)` sews surfaces into one shell where their edges meet, or joins curves into wires, without
+  cutting anything or changing a surface; `px3.Faces` and `px3.Wires` take `tol=` and join faces and edges of several
+  parts within it.
+- `px3.CloseSurface(surface)` makes a closed surface a solid, or one whose openings are planar, with a planar cap on
+  each; `px3.ThickSurface(surface, t, t2=0.0)` makes a surface a solid of thickness `t` along its normals and `t2`
+  against them.
+- `px3.LinearPattern(part, dir, count, spacing, ...)` and `px3.CircularPattern(part, axis, count, angle=px.Auto, ...)`
+  copy a part along one or two directions or round an axis, the part itself counted, and unite the instances in one
+  boolean (`unify=False` gives them as one part, nothing fused); a spacing or an angle may be a list for uneven
+  steps, and `skip=` leaves instances out. A part and its mirror image is `px3.Unify([part, part.Mirrored(plane)])`.
+- `part.Split(cutter)` and `part.Trim(cutter, ...)` cut a part as the 2D calls do, by a plane or a flat face (along
+  its whole plane), a surface or a curve; `keep_left=` keeps the side the cutter's normal points to.
+- `px3.RemoveFaces(part, faces, keep=None)` removes faces and closes the gap by extending their neighbours: a fillet
+  back to a sharp edge, a hole or a boss gone. With `keep=` the faces to remove grow from the given ones up to the
+  faces to keep.
+- `px3.Auto` is `px.Auto`.
+- `px3.MergeFaces(part, groups=None)` merges faces that lie on one plane, cylinder, cone, sphere, torus or free-form
+  surface (one surface object, as the pieces of a loft's side) and touch into one face, a
+  new part: each group (a selection, a list of faces, or their ids or names) becomes one face with the outline its
+  faces had together, the edges around unchanged, the first face's id and its faces' names, colors and settings (the
+  first face's where several have one); without groups every set of touching
+  faces on one surface merges. On a curved surface a merged face has a seam only where it goes all the way round.
+  Groups that do not lie on one surface or do not touch, and bands round whose seams do not line up raise naming them;
+  the result is checked (valid, closed, the same volume).
+- px3's Boolean operations (unions, differences, common parts, `Glue`, `Split`, `Trim`, `Pocket`) first split the faces
+  of the parts that lie on one plane, cylinder, cone, sphere, torus or free-form surface (one surface object, as a loft's
+  side and the pieces a Split makes of it) against each other in planex, with the parts' own edges and corners kept, so
+  that OpenCASCADE has almost nothing left to intersect there (`px.config.occ_fuse_pre_split`,
+  default `True`; `False` leaves it all to OpenCASCADE). A board's two copper layers glued onto its slab:
+  pic_programmer 2.1 s with OpenCASCADE alone, 0.65 s; larger boards 4.6-5.5 s, 0.9-1.3 s. A surface the split cannot
+  take whole (a circle the pieces cut, an edge the reader refuses) is left to OpenCASCADE.
+- `px.config.occ_fuse_pre_split_cleanup` (a dict of Simplify's cleanup options, as `px.config.pcb_simplify_options`):
+  where px3's Booleans, Glue and Split split the faces on one plane in planex first, the cleanup the edges get that no
+  other face holds (a sheet's edges, edges between two faces of that plane); edges a face off the plane holds stay as
+  they are. Defaults: 1e-7 for edges, gaps and collinear points, the rest off.
+- `px.config.non_destructive` (default `True`): px3's operations leave the parts they are given as they were:
+  OpenCASCADE's Boolean operations (unions, differences, common parts, `Glue`, `Split`, `Trim`, sections, `Pad` and
+  `Pocket` up to a face, `Shell`) work on a copy of the parts, in OpenCASCADE's normal mode. Its own safe mode loses
+  faces where the parts share edges, and is slower (a board's slab glued to both copper layers: 2.2 s on the copy, 2.9 s
+  in the safe mode). `False` lets OpenCASCADE work on the parts themselves, which may raise the tolerances of their
+  edges and add curves to them, for batch work that never uses a part again.
+- `px3.Hole(target, sketch, ...)` drills holes at a sketch's circles (their own diameters) and named points (`d=`, one
+  diameter or `(name, diameter)` pairs): blind (`length=`), up to a plane or face, `px.first` or `px.last`
+  (`until=`, `offset=`) or through the part; a flat bottom or a drill point (`point_angle=`), a counterbore
+  (`counterbore=(d, depth)`) or countersink (`countersink=(d, angle)`).
+- `px3.Pad` and `px3.Pocket`: `draft=` tapers the sides by an angle, narrowing away from the profile's plane, for
+  moulded parts; `until=` takes curved faces, and `px.first` and `px.last` reach curved faces too; `dir=px3.Normal`
+  with `face=` raises an outline lying on a curved face along its normals (embossing) or cuts it in (engraving), such
+  as text laid onto a cylinder with `px3.Develop`.
+- `px.FromIges` and `px.WriteIges` read and write IGES files through OCC (with planex2d-occ), with `unit=` and
+  `scale=` as the STEP calls. `px.WriteStep` and `px.WriteBrep` write a `px3.Shape` too (through OCC, with its names),
+  with the same `unit=` and `scale=`. The file calls are the same in `px3` (`px3.FromStep is px.FromStep`).
 
 ### Changed
+- `px3.MergeFaces` and the merge after px3's Booleans merge a free-form face (a B-spline or other surface) that lies as
+  a whole on the plane, cylinder, cone, sphere or torus of a face it meets, within planex's tolerance: the merged face
+  lies on that surface (a loft's flat side and the box's side it continues, a ball's half stored as a B-spline and the
+  other half); before, they stayed apart. A face lying on it only in part never merges. `px.config.occ_recognize_analytic_faces`
+  (default `True`) turns this off, also in the pre-split.
+- px3's Booleans split a free-form face of one part that lies as a whole on another part's plane, cylinder, cone,
+  sphere or torus (a ring stored as a B-spline lying on a ball) on that surface in planex first, as faces of one
+  description; before, OpenCASCADE alone intersected them.
+- `px3.MergeFaces` and the merge after px3's Booleans no longer merge across an edge that faces outside the group hold
+  too, where the part touches itself (two tori touching along a circle keep their four faces and the circle); a group
+  given to `px3.MergeFaces` that would raises naming its faces.
+- `px3.MergeFaces` and the merge after px3's Booleans accept a merge whose size differs by what the removed edges'
+  tolerance allows (their tolerance times their length times the part's size): a file with loose edges between
+  faces on one surface (tolerance 2.7e-4) merges; before, its blurred size counted as a change and the faces
+  stayed apart.
+- `px3.FromBrep` and `px3.FromStep` read every file through OpenCASCADE and always give a px3.Shape, a planar file
+  too (`px.FromBrep` and `px.FromStep` still read planar files themselves, as planex objects). A STEP file's own
+  unit is read only for `unit=` or `scale=`.
+- `px.FromBrep` and `px.FromStep` hand a file to OpenCASCADE whenever planex's own reader cannot take it, not only
+  where it holds curved faces; a file that is neither BREP nor STEP still raises the reader's error.
+- px3's Booleans split faces on one free-form surface in planex also where the surface is described twice: B-spline and
+  Bezier surfaces of one definition, also with u or v reversed, the range shifted or scaled, knots inserted or the degree
+  raised (parts read from files, a surface built twice); extrusions also with their curve shifted along the direction,
+  surfaces of revolution with it turned about the axis, offset surfaces by the surface they offset. The merge after the
+  Booleans takes them as one surface too.
+- `Fillet` and `Chamfer` of corners whose cuts would overlap on an edge they share leave both corners as they are,
+  whatever order the corners come in, with one warning naming them and the largest size both fit; before, the first
+  corner given took the edge and the second was skipped.
+- A sketch's `Fillet` or `Chamfer` of several corners is one call with one id: its arcs or lines are `Fillet.1.1`,
+  `Fillet.1.2`, ... (were `Fillet.1`, `Fillet.2`, ...), `sk("Fillet.1")` selects them all, and `id=` is a str, the
+  call's id (no longer a list of one per corner). A call of one corner keeps `Fillet.k`. In a constraint sketch the call
+  has one set of dimensions, `Fillet.1.r` (`Chamfer.1.d`, `d2`, `angle`, `reverse`), which drives every corner of it.
+  The same on `px.Wire`, `px.Face` and `px.Shape`: `Fillet`, `Chamfer`, `Filleted` and `Chamfered` of several corners
+  name the new edges `Fillet.1.1`, `Fillet.1.2`, ... (were `Fillet.1`, `Fillet.2`, ...); the next call is `Fillet.2`.
 
+- A face that bounds no solid, a surface (from `px3.Fill`, `Blend`, a `Revolve` with `solid=False`, an imported
+  surface model), is drawn in pale yellow `#fff2a8` in planex's pictures: `px.Drawing`'s pictorial views (with or
+  without `colors=True`), a sketch plot's `show_parent`, and `px3.Plot3d` in both views; a face of a solid stays grey.
+  A face's own `col` wins where the picture shows colors; `px3.Plot3d`'s webgpu view shows faces' own colors now. The
+  shape itself and its exports (STEP, `ToOCCShape`) are unchanged.
+- Auto ids are given when an object is made, not when its id is first asked for: a shape, face, wire or compound gets
+  its number (`Shape.3`, `Face.2`, `Compound.1`) when the call that makes it hands it back, so the same script gives
+  the same ids whatever is drawn, printed or selected; what a call makes on its way (a reader's pieces) takes no
+  number. A compound's part keeps the id of what it holds. A plain string that is a name, not an id, raises an error
+  that says so and points to `name=`.
+- `px.Pad` and `px.Pocket` are now `px3.Pad` and `px3.Pocket` and return a `px3.Shape`; `ToOCCShape()` gives netgen's
+  solid as they gave it before. They are no longer in `px`.
+- `px3.Assembly.Update` after `Place`, or a `Translate` or `Rotate` with `respect_constraints=False`, keeps the instances
+  placed that way where they were put whenever the others can follow, and moves them only as little as the constraints
+  need otherwise; it shared the correction among all instances, so a crankshaft turned by 30 degrees came back up to
+  2.6 degrees short while the rods and pistons could have followed it exactly.
+- `px3.Draft` of a face with a recess cut into it, which OpenCASCADE cannot draft alone, names the recess's floor
+  in its error: give the floor too (the recess then stays parallel to the drafted face), or draft before cutting the
+  recess; it said only that OpenCASCADE could not draft the faces.
+- `px3.Plot3d`: a view whose 3D engine has not started after 5 seconds says so in the view (another notebook open in the
+  same browser tab may hold the engine: close it, or open the notebook in a tab of its own); it stayed empty.
+- `px.FromOCC` closes a gap in a face's outline where two edges end on different OpenCASCADE vertices no farther apart
+  than OpenCASCADE's tolerance of them: the later edge's end moves onto the earlier one's by the gap measured, without a
+  message. Where the gap is longer than the edge it would move, it raises naming that edge.
+- `px.FromOCC` reads netgen's OCC objects only: a file path raises a TypeError; read files with `px.FromStep`,
+  `px.FromBrep` or `px.FromIges`. A shape that does not lie in one plane comes back as a `px3.Shape` with its names,
+  where it raised before; a planar one comes back as before. `px3.FromOCC` is the same call.
+- `px.FromStep` and `px.FromBrep` read a file with curved faces, parts off one plane or curves planex does not read
+  through OCC (with planex2d-occ) and return a `px3.Shape`, where they raised before; planar files come back as
+  before, without OCC.
+- `px.FromKiCad` with a stackup returns the board in 3d as a `px3.Shape` (before netgen's shape; `ToOCCShape()` gives
+  that).
 - `px.FromKiCad` cleans with sizes no board is made with and fits arcs: its cleanup options default to None, which
   takes `px.config.pcb_simplify_options`. `remove_edges_smaller`, `close_gaps_smaller`, `merge_collinear_closer`
   and the new `merge_slivers_thinner` are 1e-5 there (10 um, before 1e-7 from `px.config`), the new
@@ -68,9 +438,234 @@
 - The C++ sources are split into headers and compiled code: the headers are in `include/planex/<topic>/`
   (`#include "planex/shape/shape.hpp"`), the definitions in `src/<topic>/*.cpp`, compiled into the static libraries
   the Python modules link. The Python API and its results are unchanged.
+- px3's booleans (`Unify`, `Subtract`, `Intersect`, `+`, `-`, `*`), `Split` and `Trim` merge the faces of their result
+  that lie on one surface (a plane, cylinder, cone, sphere, torus or free-form surface) and touch, as `px3.MergeFaces`
+  does (planex, not OpenCASCADE's merge): two boxes side by side unite into 6 faces, not 10; a ball's two halves into
+  one sphere face; a loft's halves into one side face. `Glue` keeps them apart. A merged face takes the first
+  face's id and the names, colors and settings of its faces (the first face's where several have one); a merge the
+  check refuses leaves those faces apart.
+- Faces handed from planex to OpenCASCADE (`ToOCCShape`, the profiles of `Pad`, `Pocket` and the other features,
+  the pre-split's pieces) are built faster: OpenCASCADE's check of which side of each face's outer wire is inside is
+  no longer run, as planex orients that wire itself (a board's 383 faces in 0.006 s, were 0.09 s). The faces are
+  the same.
+- Conditions on an element's center (`px.x > 0`, `px.z <= 5`, ...) count a center within planex's tolerance of the
+  number as lying on it: `[px.x > 0]` leaves out a px3 face centered on the plane x = 0, `[px.x >= 0]` keeps it. A px3
+  element's center is OpenCASCADE's integration, which read an axis at x = 0 as 3.6e-15, so such faces fell on either
+  side by rounding. 2D centers are exact, so 2D selections are as before.
+- The pieces of a split face numbered under its id (`Face.6.1`, `Face.6.2`, ...) take a flat piece's center exactly
+  from its outline, and centers within planex's tolerance of each other count as equal in a coordinate: pieces in a
+  row along y with one x are numbered by y. Before, rounding in the integrated centers could decide between them, so
+  such pieces may be numbered differently. Numbering is also faster: on a board's two copper layers glued onto its
+  substrate, 0.04 s instead of 0.15 s.
+
+### Removed
+
+- `px.Plot3d` and the `.Plot3d()` of faces, wires, shapes, compounds and sketches: the 3D view is `px3.Plot3d(obj)`
+  (planex2d-occ with planex2d-webgpu), which draws them too (`px.Plot3d(face)` becomes `px3.Plot3d(face)`).
 
 ### Fixed
+- `px3.MergeFaces` and the merge after px3's Booleans merge flat faces whose corners OpenCASCADE computed with the much
+  larger tools a part was cut with (a cylinder's cap cut twice through its axis by large boxes stayed in four pieces,
+  depending on the order of the cuts): faces count as on one surface within planex's tolerance of the whole part, not of
+  the two faces alone.
+- `px3.MergeFaces` and the merge after px3's Booleans give a valid cone where a cut line becomes the merged face's seam
+  (a cone's halves on frames turned apart): the seam's two sides lie exactly a turn apart on the surface.
+- `px3.MergeFaces` no longer raises "does not lie on the plane" on a part whose flat faces it found itself (a fan of thin
+  triangles), and the merge after a Boolean no longer leaves every face of such a part unmerged: a face off its group's
+  plane stays apart and the others merge.
+- `px3.MergeFaces`, the merge after px3's Booleans and their pre-split take faces on copies of one B-spline or Bezier
+  surface as one surface where the faces cover different parts of it (a B-spline cylinder's cells cut through and
+  across its axis stayed in up to four side faces): the surfaces' own corners are compared, not the faces'.
+- `px3.MergeFaces` and the merge after px3's Booleans merge coplanar faces of a part far from the origin whose planes
+  agree to rounding only (a part 2000 mm out: 25 merges were missed); the planes' tilt is weighed by the face's own size.
+- px3's Booleans: two lofted parts whose caps share a plane and touch (a loft's sections are circles only within its
+  approximation) gave an empty common and a wrong difference; such a plane is now left to OpenCASCADE, and a loft's
+  closed section curves are read where before the plane was refused.
+- `Measure()`'s area, centre and inertia, and a face's `mass`, of faces on surfaces of extrusion and B-spline surfaces
+  are right: OpenCASCADE's adaptive integration was up to 0.7 % off there (an extruded ellipse) while reporting an error
+  of 1e-16; planex integrates those faces itself.
+- `px3.MergeFaces` and the merge after px3's Booleans lay out every seam they build on a cylinder, cone, sphere or torus
+  as OpenCASCADE lays out its own; before, a cone merged from a flipped description (its axis reversed) got a seam
+  OpenCASCADE's mesher could not mesh.
+- `px3.MergeFaces` and the merge after px3's Booleans merge the halves of a cylinder, cone, sphere or torus cut
+  exactly through the body's own seam; before, the merged face's seam had one 2D curve on both sides and the merge was
+  refused.
+- `px3.MergeFaces` and the merge after px3's Booleans merge faces of one cylinder, cone, sphere or torus that come
+  from turned, mirrored or flipped descriptions of the surface and go round it (a band, or the whole surface), where no
+  edge lies on the surface's own seam line or edges only part of the way; before, they were refused ("seams that do not
+  line up"), and a cone described from its apex was mapped a turn off.
+- `px3.MergeFaces` on a part OpenCASCADE's check refuses as given (a shell left open, as in parts sewn from a mesh)
+  says so and names what fails; before, it blamed the merge.
+- `px3.MergeFaces` names at most three faces of a group and three groups in its messages and counts the others;
+  before, a refused merge on a part sewn from a mesh listed some 600 faces.
+- `px3.MergeFaces` and the merge after px3's Booleans merge a torus groove that OpenCASCADE's cut leaves in two
+  faces meeting at the torus's seam line (a ring cut by a torus): the merged face's loops did not close and the halves
+  stayed apart.
+- `px3.MergeFaces` and the merge after px3's Booleans merge faces that together cover a whole closed surface (a
+  pipe's torus in four quarters, each on a trimmed copy of the torus) into one face with its two seams; before, the
+  merged face had no edges, lay on the first quarter's trimmed patch and measured a negative volume.
+- `px3.MergeFaces` and the merge after px3's Booleans merge two sets of faces at once where they share an edge and
+  each set lies on surfaces described apart (a cylinder and a cone from two turned frames): each merge copied the
+  shared edge for itself, the solid's shell came apart, and nothing was merged.
+- `px3.MergeFaces` and the merge after px3's Booleans merge faces of a sphere that meet at its pole (a cap's halves,
+  also from two turned frames of one sphere): the copied pole edge got an endless range on the merged face, which
+  then failed OpenCASCADE's check and stayed apart.
+- `px3.MergeFaces` and the merge after px3's Booleans merge faces of one sphere cut by circles (a box's spherical
+  dent split and united again): their check compared the volumes by OpenCASCADE's default rule, which is a few
+  1e-10 off on such faces, as if exact, and kept the faces apart.
+- `px.Drawing` of a shape with a face OpenCASCADE's check refuses (OpenCASCADE's UnifySameDomain made such a face
+  of a box with a spherical dent) drew nothing and ended the Python process; such faces are now left out of the
+  drawing with a warning naming where they are.
+- `px.FromBrep` reads OpenCASCADE's meshed BREP files (format V3, with triangulations): it took the flag before a
+  stored mesh polygon's parameters for one of them and stopped one number short ("expected a count").
+- `Simplified(merge_slivers_thinner=...)` gives a thin strip to its neighbor with sharp corners: where the strip met a
+  wider part of its face, the neighbor got an arc of half the width there and reached that far past its own corner.
+- A long px3 session no longer grows with every shape it made: px3's ids and netgen's shape properties keep a shape
+  alive, and their entries for shapes nothing else holds are now dropped from time to time (a union of two boxes kept
+  about 100 KB, now 0.4 KB).
+- Two faces on one free-form surface that touch after a Boolean are merged into one: the merge's check compared their
+  sizes, which OpenCASCADE integrates on such a face to a relative 1e-10, with planex's exact tolerance and refused.
+- `px.config.occ_fuse_pre_split_cleanup` closing a gap between two parts' faces on one surface also closes a slit: a free
+  edge whose ends it joined to another part's edge, and that lies within the gap of it along its length, becomes that
+  edge.
+- The halves of a body split by px3 (a loft between two equal circles cut through its axis) united with
+  `px.config.occ_fuse_pre_split` off, or where planex leaves that surface to OpenCASCADE, gave a third of the body and an
+  invalid solid: the merged face across the surface's seam held an edge's curve a turn away on the surface both halves
+  share, which OpenCASCADE's fuse took for the other half. Such a face now lies on its own copy of the surface.
+- px3's Booleans of faces made on one free-form surface (two patches projected onto a loft's side with `px3.Face(...,
+  surface=face)`) split them in planex and merge the result into one face: a new corner of a piece took the face's
+  tolerance, though a projected edge's 3D curve lies up to its own tolerance off the surface, so OpenCASCADE's check
+  refused the piece and the faces stayed apart (three faces for one).
+- A pictorial `px.Drawing` with `colors=True` of a small piece of a free-form surface draws each edge in its own color:
+  the view's size came from netgen's bounding box, which reads a free-form face's whole surface until the face is
+  meshed, so every line took the first colored edge's color.
+- px3's Booleans with `px.config.occ_fuse_pre_split_cleanup` closing gaps on a free-form surface move the edges with a
+  closed corner: an edge's curves end at the corner, where before only the corner's tolerance covered the gap and a cut
+  near it reached past it.
+- px3's Booleans keep a part's edge that planex cuts on a plane on its own curves: its new pieces were made anew from the
+  plane's outline, and a curved face beside them took OpenCASCADE's projection of them, within the edge's tolerance (a
+  cut loft's volumes up to 5e-9 of the body off OpenCASCADE alone's; now 1.3e-9 the most in 80 lofts).
+- px3's Booleans no longer fail where planex's step before OpenCASCADE meets an error of its own outside a surface's
+  split: the Boolean is then OpenCASCADE's alone, as for a surface planex leaves to it.
+- px3's ids and the pre-split's counts no longer race when Split, Trim or other calls that release Python's lock run
+  in several threads at once (the ids guarded as netgen guards its shape properties, the counts kept per thread).
+- px3's Booleans of parts whose corners lie apart by less than OpenCASCADE's tolerance (two boxes side by side, one
+  3e-8 taller) give the exact volume and the faces OpenCASCADE alone gives: the faces of such a plane are left to
+  OpenCASCADE; joining the corners had cut a sliver off a face (the volume 2.5e-7 short, 10 faces for 7).
+- `px.debug.CheckShape` reports `closed` True for a closed solid (a box, a cylinder, every px3 solid): it read
+  a solid's own closed flag, which OpenCASCADE leaves unset; each shell is asked now (every edge used twice, in opposite
+  directions).
+- `px3.Pad`, `px3.Pocket`, `px3.Revolve`, `px3.RevolvedCut`, `px3.Sweep`, `px3.SweptCut` and a `px3.Part`'s `Pad`
+  and `Pocket` take a flat px3.Shape, a face, or a selection of one face (`part.faces.Min(px.z)`) as the profile, read
+  exactly as its `ToPX()` reads it; they raised a TypeError although the signature names px3.Shape. A px3.Shape that
+  does not lie in one plane raises ValueError ("Pad(profile): the shape does not lie in one plane").
+- `px.Sheet` warns when one of its own views runs over the drawing area at the scale given (`scale=`) or at the
+  smallest scale, naming the view and the scale, as it did for a view placed in a zone: a landscape A4 at 1:2 put a
+  front view's name onto the frame without a word. Without `scale=` the sheet still takes the largest scale at
+  which every view fits.
+- `px3.Thickness` moves curved faces whose neighbours have holes (a pipe's outside, with or without flanges) and a
+  casting's whole outside (a flanged tee) instead of raising or returning a wrong solid: the moved faces are thickened
+  into a slab that is united with the part (or cut from it for a negative thickness). Where a moved face leaves a
+  neighbour that meets it at a tangent (a rounded neck against a flange), a band along its normal joins them, and a
+  warning names both faces and the two ways to avoid the step: give the other face too (`propagate=px.Tangent` gives
+  the whole tangent chain), or thicken without the fillet between them and adjust its radius afterwards.
+- px3 booleans no longer change the parts they are given and no longer break faces on one cylinder: OpenCASCADE's
+  merge of faces on one surface, run on every result, changed edges the result shares with the parts (a later boolean
+  of the same parts could come out empty) and broke results where two parts' faces lie on one cylinder (a boss as large
+  as a slab's round end, a cylinder on an outline's arcs: a seam inside a face, an open shell, a third of a common's
+  volume). OpenCASCADE's merge no longer follows a boolean (planex merges instead, see Changed), and the Boolean
+  operations work on a copy of the parts (`px.config.non_destructive`).
+- `px.FromBrep` reads a circle edge that runs past a full turn (an arc of 380 degrees) as the whole circle, as
+  `px.FromOCC` does; it read only the rest (the 20 degrees), and a face drawn with such arcs lost most of its area. A
+  circle edge of no length (its range 0 to 0) is left out; it read as a whole circle.
+- A px3 part's `mass`, `center` and `Measure` are exact on planes, cylinders, cones, spheres and tori trimmed by a
+  curve of intersection (a cylinder's wall around a cross hole): OCC's default rule read such a volume about 1e-5 off;
+  those faces now take the adaptive rule, as spline faces do.
+- `px3.Assembly.Constrain` takes a selection of one element as that element (`asm("gear").faces(name="bore")`), as
+  other calls do; a selection of several raises naming how many it holds.
+- A drawing of a part too large for 1:10000 on its sheet (a part of a few kilometres in metres) takes the next scale
+  of DIN ISO 5455's series, 1:20000, 1:50000, 1:100000, ..., and fits the sheet; it ran over the sheet and was
+  clipped.
+- The common part of px3 parts that do not overlap (`a * b` of parts that touch or stand apart) is an empty shape whose
+  `mass` is 0 and whose `center`, `bounding_box` and `Measure()` read at the origin; they raised OCC's
+  `Standard_TypeMismatch` or `Bnd_Box is void`.
+- A `px3.Pad` of a profile with an arc or a circle keeps its face and edge names through `WriteStep` and
+  `px3.FromStep` (they were left out of the file); `px3.Assembly.WriteStep` of such a part no longer crashes and
+  writes its names.
+- `px3.Blend` between curves that bend tightly (an airfoil's nose) kept to them only at its cross sections: it missed
+  the curves by up to 0.08 and their faces' tangent by 4 degrees between them. Its skin now passes exactly through its
+  cross sections, which are more (160 intervals, and more where a curve turns), so it keeps to the curves and their
+  faces within tol. A curve whose spline has no derivative at its end (a NACA profile with a flat trailing edge) raised
+  OpenCASCADE's `LProp_NotDefined`; it blends.
+- `px3.Blend` between two closed curves with corners (airfoils with a sharp trailing edge) matched them from wherever
+  the first one's wire began, so its corner could meet a smooth point of the other: mirror-image gaps gave different,
+  twisted surfaces of two faces. A closed first curve now starts at a corner and the second at its corner nearest there;
+  the skin's normal points the way the first curve's face's does, so `px3.ThickSurface` thickens it that way.
 
+- `px3.Assembly`: a constraint between two directions (`Concentric`, `Parallel`, `Contact`, ...) found no placement when
+  a part started exactly square to where it goes (a pin made upright, its bore lying along y), or exactly parallel
+  where it goes square; the solve now leaves such a start.
+- `px3.Develop` and `px3.Projection` with `vertices=True` left a point that has an id but no name unnamed, so nothing
+  told which developed vertex it was; each is named by its point's name, else its id (`vertices(name="hole_1")`).
+- On a px3 part, a point key (`"Box.1.Edge.1.end"`, `.mid`, `.center`) and `px.h`/`px.v` (a sketch's plane coordinates)
+  chose nothing or raised a bare KeyError; they raise a ValueError naming what a px3 part takes (its vertices or
+  near=; px.x, px.y, px.z).
+- `ToPX()` of a px3 element that does not lie in one plane raised with "FromOCC:" in front; it names `ToPX`.
+- A px3 selection's `outline` raised (it reached for 2D attributes); it gives the edges of the selected faces' outer
+  loops. A px3 selection of edges gave the edges back from `faces`; it gives the faces they bound.
+  A px3 id chose every element whose full id ended in it (after a part was united with its copy, `faces("top")` gave
+  both tops); it chooses its own element only, as a sketch element's id does, and a glob (`"**.top"`) chooses it in
+  every copy or pattern instance.
+  `propagate=` on px3 elements counted a branch among all of the part's elements, so `px.Coincident` kept a top face's
+  edge alone; it counts among the elements chosen from, as in 2D. `Measure(at=)` of several edges and `Hausdorff`, which measure along a 2D object's edges, raise a TypeError
+  saying so on px3 elements.
+- `sk.Plot(show_parent=...)` raised "'tuple' object has no attribute 'x'" for a px3 shape or part; both are drawn.
+- A selection of one face (`box.faces.Max(px.z)`) is taken as that face where a plane is meant: `px.QuickSketch`,
+  `px.Sketch`, `px.Plane`, a part's `Sketch` and `px3.Draft`'s neutral (it raised a TypeError reading it as a point); a
+  selection of several raises a ValueError naming the count. The px3 calls that take one face or shape (`face=` of
+  `Pad` and `Pocket`, ...) take a selection of one element too, and so does an axis (`CircularPattern`, `Revolve`,
+  `RevolvedCut`, `LinearPattern`'s direction).
+- `px3.Shell(..., corners=px.Round, outside=)` returned the grown part without a hollow, and `px3.Thickness(...,
+  corners=px.Round)` raised OCC's raw "StdFail_NotDone" where moved faces meet; both raise a ValueError naming what
+  works (px.Sharp, then `Filleted` for round outer edges).
+- `px3.Sweep(..., guides=)` raised "OCC cannot sweep the profile along the spine" for a polygonal profile (a square, a
+  diamond), even with a straight guide; the guide now only turns the profile it touches, as documented (it does not
+  scale it).
+- `px3.Sweep(..., move_to_path=True)` (and `SweptCut`) put a point of the profile on the spine, not its origin: the
+  profile's plane origin now goes onto the spine's start, the plane turned square to the spine there, so a profile drawn
+  about its origin sweeps along its centre line. A profile whose plane holds the spine's direction at its start raises a
+  ValueError (it gave a solid of volume 0).
+- `Filleted`/`Chamfered` (and a part's Fillet and Chamfer) of a seam, a pole or a smooth joint raised "each chain fits
+  alone, but OCC cannot make them together": such edges have no corner and are left out with a warning naming them, or
+  raise a ValueError saying so when nothing else is left.
+- `px3.Blend` with `(curve, face, px.Coincident)` made the tangent blend; it meets the curve only, as without a face.
+  `px3.Join` printed netgen's warning about properties where sewing gave a shell or wire; it prints nothing.
+- `px3.Join` without `tol=` sewed nothing where a fitted curve (a blend's rim) meets another along its length within
+  more than the edges' own tolerance; the default is now at least 1e-7 of the parts' size, a Join that joins nothing
+  warns, and `tol=` no longer prints netgen's warning about a compound's properties.
+- A sheet's scale went no smaller than 1:1000, so a large part (a plate of 200 m, as a part drawn in millimetre numbers
+  is read by default) overflowed its sheet and was clipped (also a px3 shape's notebook preview); scales go on to
+  1:2000, 1:5000 and 1:10000.
+- `px3.MultiSections` of sections with holes: `starts=` leaked OCC's raw error and is now a ValueError (a start is for
+  sections without holes), and `coupling=px3.Ratio` lofts whose holes cross the outer loft say so.
+- `px3.Thickness` of a planar face with a hole left a shape without a solid and a wrong volume: the face moves and the
+  part stays one solid; where OCC's offset still leaves no solid it raises. `px3.ThickSurface` raises where OCC gives
+  no solid (it returned a shape without one). `px3.Shell(..., others=)` warns, naming them, where a face's own wall
+  spreads over the faces tangent to it (OCC's thick solid gives a tangent chain one wall).
+- A px3 Boolean (`-`, `Subtract`, `Unify`, ...) that leaves one solid reported `kind` "compound" (OCC wraps its result in
+  a compound); it reports "solid" now, "compound" only for several pieces, and so does its `Measure()["type"]`.
+- `px.Drawing`: an angle's value whose arc leans so that the value would read from the left (within 30° left of the
+  vertical) is written horizontally beside its arc; a length's value goes beyond its arrow
+  unless it fits between the extension lines with a millimetre to each, so a value that only just fits no longer
+  touches them; a value's baseline sits 1.3 mm above its line (was 1.0 mm), so a decimal comma or a reference
+  dimension's parentheses no longer reach the line.
+- `px.FromDXF` read a SPLINE entity with its knots rounded to 10 decimals (ezdxf's knot tolerance) and the same
+  spline as a hatch's boundary without, so a face written by `WriteDXF` with a curved edge read back as two curves a
+  hair apart, which `px.Glue` cut into slivers; both are read alike now. An entity on DXF's default layer `0` reads
+  back without a name (it was named "0"), so an edge written without a name comes back without one.
+- Reading netgen's shapes (`px.FromOCC`, `px.Project`, a sketch on a face, and the px3 calls) kept a shape's name,
+  maxh, hpref and color but dropped its `layer` and a face's `quad_dominated`; both now come along. (`minh` still
+  cannot pass through netgen, which has no such property.)
 - `fit_arcs=` (in `Simplify`, the exports and `px.FromKiCad`) and `FitArcs` fitted arcs farther than `tol` from the
   edges they replace where long edges counted as short and turned a little at each joint, as along a large copper
   zone's outline: by default an edge counts as short below 1/20 of its loop, and an arc could lie millimetres off.
@@ -113,6 +708,61 @@
 - `sk.Trim` and `sk.Split` of an open spline: when the search for the exact cut point stepped past the spline's end,
   it went on from the spline's start. It goes on along the curve continued past its end now. No sketch is known where
   this gave a wrong cut.
+- An own id set on an element of a `px3.Part` (`pin.faces(kind="cylinder").id = "shaft"`) was lost when the part
+  rebuilt, so an assembly constraining `pin.shaft` raised at its next update. The part keeps its own ids now: it sets
+  each again on the same element after every rebuild, a feature that chose the element by its feature id still finds
+  it, and a change that removes the element raises `ValueError` and changes nothing.
+- `px3.Assembly.WriteStep` raised OCC's "A null Label has no attribute" for a part that is one solid with a name
+  (`pin.solids.name = "brass"`), and it wrote no solid or face names into the file at all. The parts' solid and face
+  names are in the file now (`MANIFOLD_SOLID_BREP('brass', ...)`). `px3.FromStep` reads the solids back without these
+  names: netgen's STEP reader takes no names from the parts of an assembly file.
+- `px3.Pocket` and `px3.Pad` with `dir=px3.Normal` raised "the outline encloses no part of the face" for an outline
+  round a sphere's pole (a dimple at the top of a dome). A pole counted as an edge of the face's boundary, so the
+  region round it was taken for outside. It is engraved or raised now, as anywhere else on the face.
+- `px3.Face` warned that the fill is not tangent to the face of a piece given with `px.Coincident`, which asks only
+  that the fill meet the face's edge. The tangency is checked for pieces given with `px.Tangent` only now.
+- `px3.Join` warned "nothing is joined" for surfaces that already share their edges (a disc made from a pipe's rim with
+  `px3.Face`), though the result is one shell. It warns only when the surfaces stay apart now.
+- `px3.Face` over a smooth 3D boundary, such as the rim of a hole drilled into a pipe, could fold far past the boundary:
+  the fill came out 37 % larger than the piece drilled out, with a tail at one side, and it changed with how the rim
+  was cut into pieces. A fill that only has to meet a smooth boundary now minimizes a lower order of bending (as
+  OpenCASCADE advises for such constraints): it stays within the rim, about 1 % flatter than the drilled piece, however
+  the rim is given; a boundary with corners or a `px.Tangent` piece is filled as before. A fill that came out with its
+  boundary the wrong way round (a negative area, a face netgen could not mesh) is the right way round now.
+- `px3.Blend` with a tension that changes along a curve, `tensions=([(0, 1), (0.5, 3)], 1)`, gave a surface ten times
+  too large: past the last fraction given the tension kept growing. Past the first and last given an open curve now
+  keeps their values, and on a closed curve the tension runs on round to the first. Such a blend also missed its
+  curves and faces slightly and warned; it takes twice as many cross sections now and meets them.
+- `px3.Join` gave two edges the same id where sewing cut an edge in two (a blend's rim meeting a pipe's rim whose
+  vertex lies elsewhere), so the id chose both. The pieces are numbered under the id now (`Blend.1.Edge.2.1`,
+  `Blend.1.Edge.2.2`), as the pieces of a split face or edge are.
+- `px.Drawing(..., colors=True)` gave a plain edge the color of a colored edge that only crossed its middle in the
+  picture (an axis line drawn through a bore's circle). A line takes an edge's color now only where it lies on that
+  edge's picture along its length.
+- `px3.Blend` of two closed curves that run opposite ways and meet at corners (two squares) matched each point with its
+  mirror image and gave a pinched sheet: the direction was judged at the start, where the squares' sides are square to
+  each other. A closed curve now circles the way the other one does. The blend's corners are met exactly now, where its
+  one smooth face missed them.
+- `px3.Blend` with `borders=True` between faces whose borders slant folded its surface out past its side edges (a face
+  netgen could not mesh): only the end cross sections turned along the borders. The direction now turns from the
+  border's into the square one over half of each curve.
+- `px3.Blend(coupling=px3.Vertices)` let a square and a triangle through: a closed curve's vertices were counted
+  between where its matching started and ended, so a square could count 3. A closed curve counts all its vertices now;
+  with as many on both, a curve starting at a corner meets the other's nearest vertex, and `px.Auto` blends curves with
+  different counts by length. Messages say "1 vertex" (also `px3.MultiSections`'s).
+- On a mirrored part (`Mirror`, `Mirrored`) a planar face's normal pointed into the part: `Measure()["normal"]` and the
+  `px.normal` selector had it inward, an assembly's constraints on such a face and a sketch placed on it took it so, and
+  `px3.MergeFaces` crashed on the faces. A mirror makes a plane's frame left-handed; the outward normal now takes that
+  into account.
+- `px3.Glue` of a sheet onto a solid measured more volume than the solid (a unit box with a 0.5 x 0.5 sheet on it:
+  1.0278): the glued part holds the sheet's faces beside the solid, and they were counted as volume. A part with faces
+  besides its solids measures its solids' volume, center and inertia.
+- A `px3.Part` lost the names, colors and mesh sizes set on its elements at its next rebuild (`part.Update(...)`, a
+  parameter set's `Update`, `Edit`): a rebuilt part was drawn without its colors and meshed without its boundary names
+  and sizes. A part keeps them now as it keeps own ids: set again on the same element after every rebuild; a change
+  after which the element is gone raises and changes nothing. A setting given to all of a part's faces (or edges,
+  solids, vertices) at once, as `part.faces.col = ...`, belongs to the part: it goes on whatever elements the part has
+  after each rebuild, new ones too, and never raises; one set on a single element after it still wins there.
 
 ## v0.4.2
 

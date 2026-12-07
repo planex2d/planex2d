@@ -31,12 +31,25 @@ def test_sketches_count_together_and_take_an_id():
     assert px.QuickSketch().id == "Sketch.3"
 
 
-def test_an_object_gets_its_number_when_first_asked_and_its_edges_follow_it():
+def test_an_object_gets_its_number_when_made_and_its_edges_follow_it():
     a, b = square(), square(2)
-    assert b.id == "Face.1" and a.id == "Face.2"
-    assert [e.id for e in a.edges] == ["Face.2.Line.1", "Face.2.Line.2", "Face.2.Line.3", "Face.2.Line.4"]
+    assert b.id == "Face.2" and a.id == "Face.1"
+    assert [e.id for e in a.edges] == ["Face.1.Line.1", "Face.1.Line.2", "Face.1.Line.3", "Face.1.Line.4"]
     a.id = "plate"
     assert a.edges[2].id == "plate.Line.3"
+
+
+def test_looking_at_an_object_changes_no_number_and_what_a_call_makes_inside_takes_none(tmp_path):
+    a = square()
+    repr(a), [e.id for e in a.edges]
+    b = square(2)
+    assert (a.id, b.id) == ("Face.1", "Face.2")
+    c = px.Compound([a, b])
+    assert c.id == "Compound.1" and [p.id for p in c] == ["Face.1", "Face.2"]
+    pytest.importorskip("ezdxf")
+    px.WriteDXF(c, tmp_path / "two.dxf")
+    assert [p.id for p in px.FromDXF(tmp_path / "two.dxf")] == ["DXF.1", "DXF.2", "DXF.3", "DXF.4"]
+    assert square(4).id == "Face.3"
 
 
 def test_copies_are_other_objects_of_their_kind_with_the_same_local_ids():

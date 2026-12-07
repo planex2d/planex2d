@@ -95,6 +95,14 @@ void BindEdges(py::module_ &m) {
                 throw py::value_error("center: only arcs and circles have a center");
             return k->center;
         }, "center: Vertex\n\nThe center of an arc or circle; a line or spline raises ValueError.")
+        .def_property_readonly("radius", [](const EdgeView &r) {
+            const Edge e = r.Get();
+            const std::optional<CircleCarrier> k = CarrierOf(e);
+            if (!k)
+                throw py::value_error(std::string("radius: a ") + (std::holds_alternative<Line>(e) ? "line" : "spline") +
+                                      " has no radius; arcs and circles have one");
+            return k->radius;
+        }, "radius: float\n\nThe radius of an arc or circle; a line or spline raises ValueError.")
         .def("PointAt", [](const EdgeView &r, double t) {
             if (!(t >= 0.0 && t <= 1.0))
                 throw py::value_error("PointAt(" + std::to_string(t) + "): t is a fraction of the length in [0, 1]");

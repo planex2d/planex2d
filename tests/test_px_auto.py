@@ -84,7 +84,6 @@ def test_computed_defaults_are_auto_and_none_raises(call, text):
 def test_the_computed_defaults_show_auto():
     assert "angle: float | Auto = px.Auto" in px.Sketch.CircularPattern.__doc__
     assert "both_sides: bool | Auto = px.Auto" in px.Sketch.Offset.__doc__
-    assert inspect.signature(px.Plot3d).parameters["plane_size"].default is px.Auto
     assert inspect.signature(px.FromDXF).parameters["unit"].default is px.Auto
     pattern = px.Sketch().Circle((0, 0), 1).Move((3, 0)).Circle(1).CircularPattern("Circle.2", "Circle.1.center", 4, angle=px.Auto)
     assert pattern["CircularPattern.1.angle"] == pytest.approx(90)

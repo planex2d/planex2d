@@ -3,6 +3,8 @@
 
 #include "planex/wire/corner.hpp"
 
+#include <algorithm>
+
 #include <limits>
 
 namespace planex2d {
@@ -115,6 +117,24 @@ namespace planex2d {
             if (Dot(p - first, dir) > 0.0)
                 return CornerCut{first, p, std::nullopt};
         return std::nullopt;
+    }
+
+    std::vector<Vertex> CornersAmong(const std::vector<std::array<Arm, 2>> &ends) {
+        std::vector<Vertex> out;
+        for (const std::array<Arm, 2> &curve : ends)
+            for (const Arm &arm : {curve[1], curve[0]}) {
+                const Vertex p = arm.Corner();
+                const double tol = arm.Tolerance();
+                std::vector<std::pair<size_t, const Arm *>> at;
+                for (size_t b = 0; b < ends.size(); ++b)
+                    for (const Arm &other : ends[b])
+                        if (other.Corner().IsClose(p, tol))
+                            at.push_back({b, &other});
+                if (at.size() == 2 && at[0].first != at[1].first && !at[0].second->IsTangentTo(*at[1].second) &&
+                    std::none_of(out.begin(), out.end(), [&](const Vertex &q) { return q.IsClose(p, tol); }))
+                    out.push_back(p);
+            }
+        return out;
     }
 
 }

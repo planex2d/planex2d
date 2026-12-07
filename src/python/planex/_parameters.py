@@ -110,7 +110,8 @@ class Parameters:
             raise ValueError(f"Update: no parameter {', '.join(map(repr, unknown))}; the set has {', '.join(self._values) or 'none'}")
         old = {name: self._values[name] for name in new}
         done = []
-        for sketch in self._sketches():
+        # parts after the sketches: a part rebuilds from its sketches as they are then
+        for sketch in sorted(self._sketches(), key=lambda user: getattr(user, "_rebuilds_with_parameters", False)):
             try:
                 sketch._UpdateParameters(new)
             except ValueError as e:

@@ -210,3 +210,20 @@ def test_default_sketch_type_decides_what_move_to_makes():
     finally:
         px.config.default_sketch_type = px.QuickSketch
 
+
+
+def test_config_tessellation_is_netgens_by_default_and_set_by_a_dict():
+    saved = px.config.tessellation
+    try:
+        assert px.config.tessellation == {"deflection": 0.01, "angle": 28.65}
+        px.config.tessellation = {"angle": 45.0}
+        assert px.config.tessellation == {"deflection": 0.01, "angle": 45.0}
+        for bad, message in (({"angle": 0.0}, "positive and finite"), ({"deflection": math.inf}, "positive and finite"),
+                             ({"sag": 1.0}, "unknown option 'sag'"), ({"deflection": 0.05, "angle": -1.0}, "positive")):
+            with pytest.raises(ValueError, match=message):
+                px.config.tessellation = bad
+        with pytest.raises(TypeError, match="a dict of deflection and angle"):
+            px.config.tessellation = 0.1
+        assert px.config.tessellation == {"deflection": 0.01, "angle": 45.0}
+    finally:
+        px.config.tessellation = saved

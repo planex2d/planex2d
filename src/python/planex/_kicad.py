@@ -1022,7 +1022,7 @@ def _placed(shape, angle, center, shift=(0.0, 0.0)):
 
 
 # one form per kind of layer, so that a type checker knows the result: every layer or a list of them a dict, one layer a
-# Shape, a stackup the board in 3d (an OCC shape); id= is the id wrapper's (_ids.with_id), declared for type checkers
+# Shape, a stackup the board in 3d (a px3.Shape); id= is the id wrapper's (_ids.with_id), declared for type checkers
 @overload
 def FromKiCad(path: str | os.PathLike, /, layer: None | list[str] = None, remove_faces_smaller: float | None = None, merge_small_faces_instead: bool | None = None,
               remove_edges_smaller: float | None = None, close_gaps_smaller: float | None = None, remove_free_edges: bool | None = None,
@@ -1087,7 +1087,7 @@ def FromKiCad(path: str | os.PathLike, /, layer: str | list[str] | list[float] |
         layer: None: a dict {KiCad layer name: Shape}: the copper layers from the top (F.Cu, In1.Cu, ..., B.Cu), each
             even when empty, then the board outline "Edge.Cuts", then every other layer of the board's layer table
             that holds something, in the table's order. A layer name ("F.Cu", "F.SilkS", ...): that layer's Shape
-            alone. A list of layer names: a dict of those layers, in the list's order. A stackup: the board in 3d as one glued OCC shape: a list of dielectric thicknesses in millimeters
+            alone. A list of layer names: a dict of those layers, in the list's order. A stackup: the board in 3d as one glued px3.Shape: a list of dielectric thicknesses in millimeters
             from the top, as the manufacturer gives it (e.g. [0.2, 1.3, 0.2] for four copper layers), a stackup of
             px.stackups (a dict {number of copper layers: such a list}, e.g. px.stackups.jlc7628), or
             px.stackups.kicad (the stackup in the board file).
@@ -1110,7 +1110,7 @@ def FromKiCad(path: str | os.PathLike, /, layer: str | list[str] | list[float] |
             gaps that narrow inside a net's copper; a gap between two nets stays, with a warning.
 
     Returns:
-        layer None or a list of names: a dict of Shapes; a layer name: a Shape; a stackup: a netgen.occ shape.
+        layer None or a list of names: a dict of Shapes; a layer name: a Shape; a stackup: a px3.Shape.
 
     Raises:
         ValueError: a legacy board (before KiCad 6) or a file older than KiCad 9 (version 20241229): open and save it
@@ -1187,7 +1187,7 @@ def FromKiCad(path: str | os.PathLike, /, layer: str | list[str] | list[float] |
             raise ValueError("FromKiCad(%r, stackup): the stackup has entries for %s copper layers, the board has %d" %
                              (path, listed, n))
         layer = layer[n]
-    return _stackup(board, [float(t) for t in layer], cleanup)
+    return px._px3._Part(_stackup(board, [float(t) for t in layer], cleanup), px._NextId("KiCad"))
 
 
 def _pcb_cleanup(given):

@@ -7,7 +7,7 @@ import planex as px
 
 
 def test_the_repr_is_the_call_that_rebuilds_the_plane():
-    assert repr(px.Plane(px.XY, 0.015)) == "Plane(origin=(0, 0, 0.015), normal=(0, 0, 1), axis=(1, 0, 0))"
+    assert repr(px.Plane(px.XY, 0.015)) == "Plane(origin=(0, 0, 0.015), normal=(0, 0, 1), axis=(1, 0, 0))  # h (1, 0, 0), v (0, 1, 0)"
     p = px.Plane(origin=(0.1, -2, 3), normal=(1, 2, 2), axis=(0, 1, -1))
     q = eval(repr(p), {"Plane": px.Plane})
     for a, b in ((p.origin, q.origin), (p.normal, q.normal), (p.h, q.h)):
@@ -32,3 +32,14 @@ def test_tohv_takes_a_netgen_point_and_lists_of_them():
     assert sk.ToHV(f.center) == pytest.approx(sk.ToHV(tuple(f.center)), abs=1e-12)
     assert px.Plane(f).ToHV(f.center) == pytest.approx(sk.ToHV(tuple(f.center)), abs=1e-12)
     assert sk.ToHV([f.center, (0, 0, 10)]) == [pytest.approx(sk.ToHV(f.center)), pytest.approx(sk.ToHV((0, 0, 10)))]
+
+
+def test_the_repr_shows_where_h_and_v_point():
+    assert repr(px.XZ).endswith("# h (1, 0, 0), v (0, 0, 1)") and repr(px.ZX).endswith("# h (0, 0, 1), v (1, 0, 0)")
+    for name, h, v, n in (("XY", (1, 0, 0), (0, 1, 0), (0, 0, 1)), ("YZ", (0, 1, 0), (0, 0, 1), (1, 0, 0)),
+                          ("ZX", (0, 0, 1), (1, 0, 0), (0, 1, 0)), ("XZ", (1, 0, 0), (0, 0, 1), (0, -1, 0)),
+                          ("Left", (0, -1, 0), (0, 0, 1), (-1, 0, 0)), ("Rear", (-1, 0, 0), (0, 0, 1), (0, 1, 0)),
+                          ("Bottom", (1, 0, 0), (0, -1, 0), (0, 0, -1))):
+        plane = getattr(px, name)
+        assert (plane.h, plane.v, plane.normal) == (pytest.approx(h), pytest.approx(v), pytest.approx(n))
+        assert "%s, %s, %s" % (h, v, n) in px.Plane.__doc__

@@ -41,9 +41,12 @@ namespace planex2d {
         for (size_t k = 0; k < npt; ++k) {
             const size_t nodes = Count();
             SkipNumbers(nodes);
-            // "p deflection parameters" or the deflection alone
-            if (Token() == "p")
-                SkipNumbers(1 + nodes);
+            // OCC writes "p", the deflection, then 1 and a parameter per node or 0; an older file the deflection alone
+            if (Token() == "p") {
+                Number();
+                if (Count() != 0)
+                    SkipNumbers(nodes);
+            }
         }
         Skip("Surfaces");
         const size_t ns = Count();
@@ -198,7 +201,7 @@ namespace planex2d {
                 break;
             }
             case 8: c.numbers = Numbers(2); c.basis.push_back(CurveRecord()); break;
-            default: Fail("a 3d curve of type " + std::to_string(c.type) + " (offset or unknown) is not read; FromOCC reads it");
+            default: Unread("FromBrep", "a 3d curve of type " + std::to_string(c.type) + " (offset or unknown) is not read");
         }
         return c;
     }
@@ -294,7 +297,7 @@ namespace planex2d {
             } else if (rep == 5 || rep == 6 || rep == 7) {
                 SkipNumbers(rep - 3);
             } else {
-                Fail("an edge representation " + std::to_string(rep) + " (polygons) is not read; FromOCC reads the file");
+                Unread("FromBrep", "an edge representation " + std::to_string(rep) + " (polygons) is not read");
             }
         }
     }
@@ -346,7 +349,7 @@ namespace planex2d {
             if (f->type == 11)
                 offset += f->numbers.front();
         if (f->type != 1)
-            Fail(std::string("a face lies on a curved surface") + readsCurvedShapes);
+            Unread("FromBrep", "a face lies on a curved surface");
         const Trsf l = face.location * t.surfaceLocation;
         const std::vector<double> &n = f->numbers;
         const Vector3 normal{n[3], n[4], n[5]};
@@ -370,6 +373,8 @@ namespace planex2d {
         return edgesOf[c.shape] = CurveEdges(curves.at(t.curve - 1), l, InPlane(*a), InPlane(*b), t.first, t.last);
     }
 
+    // an OCC edge on a circle may run past a full turn (last - first over 2 pi): its points are the whole circle; its range
+    // is the arc's sweep plus whole turns, or 0 for an edge of no length
     EdgeList BrepReader::CurveEdges(const CurveData &c, const Trsf &l, const Vertex &p, const Vertex &q, double first, double last) {
         EdgeList out;
         const std::vector<double> &n = c.numbers;
@@ -384,10 +389,11 @@ namespace planex2d {
             const Vertex o = InPlane(center);
             if (c.type == 2) {
                 const bool ccw = Dot(axis, axes.Normal()) > 0.0;
-                if (p == q)
+                const Arc arc(p, q, o, ccw);
+                if (last - first - (p == q ? 0.0 : arc.Sweep()) > std::numbers::pi)
                     out.push_back(Circle(o, p, ccw));
-                else
-                    out.push_back(Arc(p, q, o, ccw));
+                else if (p != q)
+                    out.push_back(arc);
                 return out;
             }
             const Vertex A = InPlane(center + x * n[12]) - o, B = InPlane(center + y * n[13]) - o;
@@ -406,7 +412,7 @@ namespace planex2d {
             const bool whole = first <= d.knots.front() && last >= d.knots.back();
             if (!whole) {
                 if (pieces.size() != 1)
-                    Fail("an edge on a part of a spline of several pieces is not read yet; FromOCC reads the file");
+                    Unread("FromBrep", "an edge on a part of a spline of several pieces is not read yet");
                 pieces.front() = pieces.front().Part(p, q);
             }
             for (Spline &s : pieces)
@@ -414,7 +420,7 @@ namespace planex2d {
             Ends(out, p, q);
             return out;
         }
-        Fail("a curve of type " + std::to_string(c.type) + " is not read; FromOCC reads the file");
+        Unread("FromBrep", "a curve of type " + std::to_string(c.type) + " is not read");
     }
 
     Shape BrepReader::PartShape(const std::vector<Child> &items) {
@@ -428,7 +434,7 @@ namespace planex2d {
         ShapeList parts;
         for (const Child &f : faces) {
             if (!IsSamePlane(PlaneOf(f), axes))
-                Fail(std::string("the faces of a part lie on several planes") + readsCurvedShapes);
+                Unread("FromBrep", "the faces of a part lie on several planes");
             std::vector<Child> none, faceEdges;
             for (const Child &w : shapes.at(f.shape).children)
                 Collect(Located(f, w), none, faceEdges);

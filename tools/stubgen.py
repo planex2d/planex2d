@@ -22,6 +22,8 @@ NAME = re.compile(r"[A-Za-z_][\w.]*")
 # netgen's types the signature lines and annotations name without a module
 NETGEN = {"TopoDS_Shape": "from netgen.occ import TopoDS_Shape", "Axes": "from netgen.occ import Axes",
           "IdentificationType": "from netgen.meshing import IdentificationType"}
+# planex's submodules the signature lines name (px3.Shape), imported whether or not they are loaded
+MODULES = {"px3": "from planex import px3"}
 KNOWN = {"Any", "Callable", "Iterator", "Self", "Sequence", "overload", "np", "occ", "enum", "Color", "Id", "Ids", "PlaneLike", "Point",
          "Point3", "None"} | set(dir(__builtins__))
 imports = set()
@@ -86,6 +88,8 @@ def StubDef(name, params, ret, method, static, indent):
         head = n.split(".")[0]
         if n in NETGEN:
             imports.add(NETGEN[n])
+        elif head in MODULES:
+            imports.add(MODULES[head])
         elif head not in KNOWN and not hasattr(module, head) and hasattr(planex, head):
             imports.add(f"from {getattr(planex, head).__module__} import {head}")
     if method and not static:
@@ -186,7 +190,9 @@ def PropertyType(key, value):
     typ = first[len(key) + 2:].strip()
     for n in NAME.findall(typ):
         head = n.split(".")[0]
-        if head not in KNOWN and not hasattr(module, head) and hasattr(planex, head):
+        if head in MODULES:
+            imports.add(MODULES[head])
+        elif head not in KNOWN and not hasattr(module, head) and hasattr(planex, head):
             imports.add(f"from {getattr(planex, head).__module__} import {head}")
     return typ
 
@@ -229,7 +235,7 @@ def Members(cls):
 
 
 SKIP = {"__dict__", "__module__", "__doc__", "__weakref__", "__members__", "__entries", "__hash__", "__getstate__",
-        "__setstate__", "__new__", "__init_subclass__", "__subclasshook__"}
+        "__setstate__", "__new__", "__init_subclass__", "__subclasshook__", "__getattr__"}
 
 
 def Stub():

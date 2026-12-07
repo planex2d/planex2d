@@ -35,6 +35,23 @@ static void ConfigFit(py::class_<Config> &cls, const char *name, Fit &fit) {
                                 "the options it names."));
 }
 
+static void SetTessellation(const py::object &v) {
+    if (!py::isinstance<py::dict>(v))
+        throw py::type_error("config.tessellation: a dict of deflection and angle, not " + py::repr(v).cast<std::string>());
+    Tessellation t = config::state->tessellation;
+    for (auto [name, value] : py::cast<py::dict>(v)) {
+        const std::string key = py::cast<std::string>(name);
+        double *field = key == "deflection" ? &t.deflection : key == "angle" ? &t.angle : nullptr;
+        if (!field)
+            throw py::value_error("config.tessellation: unknown option '" + key + "'; the options are deflection and angle");
+        const double x = py::cast<double>(value);
+        if (!(x > 0.0) || !std::isfinite(x))
+            throw py::value_error("config.tessellation['" + key + "'] = " + NumberText(x) + ": it is positive and finite");
+        *field = x;
+    }
+    config::state->tessellation = t;
+}
+
 inline constexpr std::pair<const char *, double Cleanup::*> pcbSizes[] = {
     {"remove_edges_smaller", &Cleanup::remove_edges_smaller}, {"close_gaps_smaller", &Cleanup::close_gaps_smaller},
     {"merge_collinear_closer", &Cleanup::merge_collinear_closer}, {"remove_faces_smaller", &Cleanup::remove_faces_smaller},
@@ -49,6 +66,45 @@ static py::dict PcbOptions() {
                     py::arg("merge_collinear_closer") = c.merge_collinear_closer, py::arg("remove_faces_smaller") = c.remove_faces_smaller,
                     py::arg("merge_small_faces_instead") = c.merge_small_faces_instead, py::arg("fit_arcs") = FitDict(config::state->pcb_arc_fit),
                     py::arg("remove_holes_smaller") = c.remove_holes_smaller, py::arg("merge_slivers_thinner") = c.merge_slivers_thinner);
+}
+
+static bool SetCleanupOption(Cleanup &c, const std::string &name, const py::object &x, const std::string &key) {
+    for (const auto &[size, member] : pcbSizes)
+        if (name == size) {
+            c.*member = x.cast<double>();
+            return true;
+        }
+    for (const auto &[on, member] : pcbSwitches)
+        if (name == on) {
+            if (!py::isinstance<py::bool_>(x))
+                throw py::type_error(key + ": '" + name + "' is True or False, not " + py::repr(x).cast<std::string>());
+            c.*member = x.cast<bool>();
+            return true;
+        }
+    return false;
+}
+
+static py::dict PreSplitOptions() {
+    const Cleanup &c = config::state->occ_fuse_pre_split_cleanup;
+    py::dict out;
+    for (const auto &[size, member] : pcbSizes)
+        out[size] = c.*member;
+    for (const auto &[on, member] : pcbSwitches)
+        out[on] = c.*member;
+    return out;
+}
+
+static void SetPreSplitOptions(const py::object &v) {
+    const std::string key = "config.occ_fuse_pre_split_cleanup";
+    if (!py::isinstance<py::dict>(v))
+        throw py::type_error(key + ": a dict of Simplify's cleanup options, not " + py::repr(v).cast<std::string>());
+    Cleanup c = config::state->occ_fuse_pre_split_cleanup;
+    for (const auto &[k, item] : v.cast<py::dict>()) {
+        const std::string name = py::str(k);
+        if (!SetCleanupOption(c, name, py::reinterpret_borrow<py::object>(item), key))
+            throw py::type_error(key + ": no option '" + name + "' (" + py::str(", ").attr("join")(PreSplitOptions()).cast<std::string>() + ")");
+    }
+    config::state->occ_fuse_pre_split_cleanup = c;
 }
 
 static void SetPcbOptions(const py::object &v) {
@@ -69,20 +125,7 @@ static void SetPcbOptions(const py::object &v) {
             fit = FitSet(x, fit, key + "[\"fit_splines\"]");
             continue;
         }
-        bool known = false;
-        for (const auto &[size, member] : pcbSizes)
-            if (name == size) {
-                c.*member = x.cast<double>();
-                known = true;
-            }
-        for (const auto &[on, member] : pcbSwitches)
-            if (name == on) {
-                if (!py::isinstance<py::bool_>(x))
-                    throw py::type_error(key + ": '" + name + "' is True or False, not " + py::repr(x).cast<std::string>());
-                c.*member = x.cast<bool>();
-                known = true;
-            }
-        if (!known)
+        if (!SetCleanupOption(c, name, x, key))
             throw py::type_error(key + ": no option '" + name + "' (" + py::str(", ").attr("join")(PcbOptions()).cast<std::string>() + ")");
     }
     config::state->pcb_cleanup = c;
@@ -200,8 +243,29 @@ class ConfigMeta(base):
                             "default: first-angle projection, a decimal comma) or 'ASME' (third-angle projection and its symbol, a "
                             "decimal point; the dimension text along the line, A4 to A0 sheets, the title block and millimeters "
                             "stay as DIN's in this version).");
+    cfg.def_property_static("export_curves", [](py::object) { return exportCurves; }, [](py::object, bool v) { exportCurves = v; },
+                            "export_curves: bool\n\nWhether a px3.Part's exports (ToOCCShape, WriteStep, WriteBrep, WriteIges, an "
+                            "assembly's) hold its curves and points next to its body; False (the default) exports the body alone.");
+    ConfigValue(cfg, "non_destructive", config::state->non_destructive,
+                "non_destructive: bool\n\nWhether px3's operations leave the parts they are given as they were: OpenCASCADE's "
+                "Boolean operations (unions, differences, common parts, Glue, Split, Trim, sections, Pad and Pocket up to a face, "
+                "Shell) work on a copy of the parts, in OpenCASCADE's normal mode (its own safe mode loses faces where the parts "
+                "share edges). True (the default); False lets OpenCASCADE work on the parts themselves, which may raise the "
+                "tolerances of their edges and add curves to them, for batch work that never uses a part again.");
     ConfigValue(cfg, "max_preview_edges", config::state->max_preview_edges,
                 "max_preview_edges: int\n\nThe most edges a notebook picture of an object draws; above it the object shows its text repr.");
+    ConfigValue(cfg, "max_preview_edges_3d", config::state->max_preview_edges_3d,
+                "max_preview_edges_3d: int\n\nThe most edges a notebook picture of a px3.Shape draws (an isometric drawing, about 7 ms "
+                "an edge); above it the part shows its text repr.");
+    cfg.def_property_static("tessellation", [](py::object) {
+                                const Tessellation &t = config::state->tessellation;
+                                return py::dict(py::arg("deflection") = t.deflection, py::arg("angle") = t.angle);
+                            },
+                            [](py::object, const py::object &v) { SetTessellation(v); },
+                            "tessellation: dict\n\nThe tessellation of planex's 3D views (plot3d), netgen's two values: deflection, "
+                            "the chord error, relative as netgen takes it, and angle, the most an edge segment turns, in degrees (at "
+                            "most 360/angle segments per full circle). Read as a dict, set as a dict, which changes only the values it "
+                            "names; netgen's defaults 0.01 and 28.65. Coarser values draw large models faster.");
     ConfigFit(cfg, "fit_splines", config::state->spline_fit);
     ConfigFit(cfg, "fit_arcs", config::state->arc_fit);
     cfg.def_property_static("pcb_simplify_options", [](py::object) { return PcbOptions(); },
@@ -212,6 +276,32 @@ class ConfigMeta(base):
                             "as px.config.fit_arcs reads them). Sizes no board is made with: 10 um (1e-5 m) for edges, gaps, collinear "
                             "points and slivers, 5e-8 m^2 for faces (merged), 2e-9 m^2 for holes, arcs fitted within 10 um (max_edge_angle "
                             "60), no splines. Set as a dict, which changes only the options it names (a fit as px.config.fit_arcs).");
+    ConfigValue(cfg, "occ_fuse_pre_split", config::state->occ_fuse_pre_split,
+                "occ_fuse_pre_split: bool\n\nWhether px3's Boolean operations (unions, differences, common parts, Glue, Split, Trim, "
+                "Pocket) first split the faces of the parts that lie on one plane, cylinder, cone, sphere, torus or free-form "
+                "surface (one definition, also with u or v reversed, shifted or scaled) against each other in planex, "
+                "so that OpenCASCADE has almost nothing left to intersect there (a board with both copper layers glued onto it: "
+                "5.2 s with OpenCASCADE alone, 1.3 s). True (the default); False leaves all of it to OpenCASCADE, to compare times "
+                "or results. px.config.occ_fuse_pre_split_cleanup sets the cleanup of the split.");
+    ConfigValue(cfg, "occ_fuse_merge_faces", config::state->occ_fuse_merge_faces,
+                "occ_fuse_merge_faces: bool\n\nWhether px3's unions, differences and common parts, and the pieces of Split and Trim, "
+                "merge the faces of their result that lie on one surface and touch into one face, in planex (two boxes side by "
+                "side unite into 6 faces, not 10). True (the default); False keeps the faces as OpenCASCADE makes them. Glue keeps "
+                "its faces either way; px3.MergeFaces merges on request.");
+    ConfigValue(cfg, "occ_recognize_analytic_faces", config::state->occ_recognize_analytic_faces,
+                "occ_recognize_analytic_faces: bool\n\nWhether a free-form face (a B-spline or other surface) that lies as a whole on "
+                "the plane, cylinder, cone, sphere or torus of a face it meets counts as lying on that surface, within planex's "
+                "tolerance: px3.MergeFaces and the merge after px3's Booleans merge it with that face (a loft's flat side beside a "
+                "box's side), and the pre-split splits it on that surface. True (the default); False takes only faces of one "
+                "description as one surface.");
+    cfg.def_property_static("occ_fuse_pre_split_cleanup", [](py::object) { return PreSplitOptions(); },
+                            [](py::object, const py::object &v) { SetPreSplitOptions(v); },
+                            "occ_fuse_pre_split_cleanup: dict\n\nThe cleanup px3's Booleans, Glue and Split give the edges of their parts "
+                            "that no other face holds (a sheet's edges, edges between two faces of one plane), where they split the faces on "
+                            "one plane in planex first: Simplify's cleanup options as a dict (remove_edges_smaller, close_gaps_smaller, "
+                            "merge_collinear_closer, remove_faces_smaller, remove_holes_smaller, merge_slivers_thinner, remove_free_edges, "
+                            "merge_small_faces_instead). Edges a face off the plane holds too stay as they are. OCC's 1e-7 for edges, gaps "
+                            "and collinear points by default, the rest off. Set as a dict, which changes only the options it names.");
     ConfigValue(cfg, "remove_edges_smaller", config::state->cleanup.remove_edges_smaller,
                 "remove_edges_smaller: float\n\nThe export default of remove_edges_smaller=: lines and arcs no longer than this are removed.");
     ConfigValue(cfg, "close_gaps_smaller", config::state->cleanup.close_gaps_smaller,

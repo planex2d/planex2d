@@ -10,16 +10,16 @@ import planex as px
 
 ALL = ["Angle", "Arc", "ArcEdge", "Auto", "Bottom", "Chamfer", "Circle", "CircleEdge", "ClosedOpenWires", "Coincident", "Compound",
        "Concentric", "Constraint", "Curvature", "CurvatureRadius", "Curve", "DeformableShape", "Diameter", "Distance", "Drawing", "Edge", "EdgeView", "EdgesView",
-       "Ellipse", "Equal", "Face", "FaceView", "FacesView", "Find", "Fix", "FixH", "FixV", "Flat", "FromBrep", "FromBuild123d", "FromCATPart", "FromCadQuery", "FromDXF", "FromKiCad",
+       "Ellipse", "Equal", "Face", "FaceView", "FacesView", "Find", "Fix", "FixH", "FixV", "Flat", "FromBrep", "FromBuild123d", "FromCATPart", "FromCadQuery", "FromDXF", "FromIges", "FromKiCad",
        "FromLevelSet", "FromNACA", "FromNumpy", "FromOCC", "FromPolyline", "FromSVG", "FromShapely", "FromStep", "Front", "GetTransformation",
        "Glue", "H", "Horizontal", "Intersect", "Intersect3d", "Isometric", "Left", "Line", "LineEdge", "Minimal", "Move", "OCCGeometry",
-       "Offset", "OffsetForm", "Pad", "Parallel", "Parameters", "Perpendicular", "Plane", "PlanexWarning", "Plot", "Plot3d", "PlotField", "PlotMesh", "Pocket",
-       "Project", "QuickSketch", "Radius", "Rear", "ResetIdCounters", "Right", "RigidGroup", "Rotation", "Round", "Selection", "Shape", "Sharp", "Sheet",
+       "Offset", "OffsetForm", "Parallel", "Parameters", "Perpendicular", "Plane", "PlanexWarning", "Plot", "PlotField", "PlotMesh", "Project", "QuickSketch", "Radius", "Rear", "ResetIdCounters", "Right", "RigidGroup", "Rotation", "Round", "Selection", "Shape", "Sharp", "Sheet",
        "Sketch", "Spline", "SplineEdge", "Square", "Subtract", "Symmetric", "SymmetricCarriers", "SymmetricDifference", "Tangent", "ToBuild123d", "ToCadQuery", "ToSVG",
        "ToShapely", "Top", "Translation", "Unify", "V", "Vertex", "VertexView", "Vertical", "VerticesView", "Wire", "Wires", "WorkPlane",
-       "WriteBrep", "WriteDXF", "WriteGeo", "WriteKiCad", "WriteSVG", "WriteStep", "XY", "XZ", "YZ", "ZX", "cm", "inch", "m", "mil", "mm", "origin",
+       "WriteBrep", "WriteDXF", "WriteGeo", "WriteIges", "WriteKiCad", "WriteSVG", "WriteStep", "XY", "XZ", "YZ", "ZX", "cm", "inch", "m", "mil", "mm", "origin",
        "um"]
-NOT_IN_ALL = ["BSpline", "X", "Y", "Z", "config", "first", "h", "last", "v", "x", "y", "z"]
+NOT_IN_ALL = ["BSpline", "X", "Y", "Z", "angle", "area", "axis", "config", "direction", "first", "h", "half_angle", "last",
+              "length", "normal", "radius", "v", "volume", "x", "y", "z"]
 SUBPACKAGES = ["debug", "measurements", "stackups", "types"]
 
 
@@ -32,7 +32,8 @@ def test_all_is_the_agreed_list():
 
 
 def test_the_top_level_is_all_and_the_names_left_out_of_it_and_the_subpackages():
-    assert public(px) == sorted(ALL + NOT_IN_ALL + SUBPACKAGES)
+    assert [n for n in public(px) if n != "px3"] == sorted(ALL + NOT_IN_ALL + SUBPACKAGES)
+    assert getattr(px, "px3", None) is None or px.px3.__name__ == "planex.px3"
 
 
 def test_the_subpackages_show_only_their_names():

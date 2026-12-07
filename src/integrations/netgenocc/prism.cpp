@@ -5,6 +5,15 @@
 
 #include <algorithm>
 #include <limits>
+#include <numbers>
+
+#include <BRepAlgoAPI_Fuse.hxx>
+#include <BRepAlgoAPI_Splitter.hxx>
+#include <BRepOffsetAPI_DraftAngle.hxx>
+
+#include "planex/core/config.hpp"
+#include "planex/integrations/netgenocc/featureorder.hpp"
+#include "planex/integrations/netgenocc/presplit.hpp"
 
 namespace planex2d {
 
@@ -22,6 +31,11 @@ namespace planex2d {
         if (offset != 0.0 && !until.IsGiven())
             throw std::invalid_argument(call + "(offset=): offset= moves the end given by until=; with a length, give the "
                                                "length it adds up to");
+        if (draft != 0.0 && std::abs(dir.Dot(normal)) < 1.0 - 1e-12)
+            throw std::invalid_argument(call + "(draft=): a draft needs dir along the profile's normal; leave dir= out or give the "
+                                               "normal");
+        if (!(std::abs(draft) < std::numbers::pi / 2.0))
+            throw std::invalid_argument(call + "(draft=): the draft is in (-90, 90) degrees");
         if (target.IsNull() && until.reach != Until::No)
             throw std::invalid_argument(call + "(until=px." + (until.reach == Until::First ? "first" : "last") +
                                         "): a Pad has no target to reach; until= is a px.Plane, a flat face or a planex object "
@@ -44,25 +58,141 @@ namespace planex2d {
         return d;
     }
 
+    void MergeSweptProperties(BRepBuilderAPI_MakeShape &sweep, const TopoDS_Shape &base, const TopoDS_Shape &profile) {
+        TopTools_IndexedMapOfShape edges, vertices, profileEdges, profileVertices;
+        TopExp::MapShapes(base, TopAbs_EDGE, edges);
+        TopExp::MapShapes(base, TopAbs_VERTEX, vertices);
+        TopExp::MapShapes(profile, TopAbs_EDGE, profileEdges);
+        TopExp::MapShapes(profile, TopAbs_VERTEX, profileVertices);
+        for (int k = 1; k <= edges.Extent(); ++k)
+            MergeGenerated(sweep, edges(k), profileEdges(k));
+        for (int k = 1; k <= vertices.Extent(); ++k)
+            MergeGenerated(sweep, vertices(k), profileVertices(k));
+    }
+
+    // the caps copied, not the profile at a location: OCC's STEP writer drops some caps' locations (one moved by
+    // (-0, -0, -0), a circle's far cap) from its record, and netgen's then finds no entity to write their names on
     TopoDS_Solid Swept(const Profile &profile, const gp_Vec &back, const gp_Vec &along) {
         gp_Trsf shift;
         shift.SetTranslation(back.Reversed());
         const TopoDS_Shape base = profile.face.Moved(TopLoc_Location(shift));
-        BRepPrimAPI_MakePrism prism(base, along.Added(back));
-        TopTools_IndexedMapOfShape edges, vertices, profileEdges, profileVertices;
-        TopExp::MapShapes(base, TopAbs_EDGE, edges);
-        TopExp::MapShapes(base, TopAbs_VERTEX, vertices);
-        TopExp::MapShapes(profile.face, TopAbs_EDGE, profileEdges);
-        TopExp::MapShapes(profile.face, TopAbs_VERTEX, profileVertices);
-        for (int k = 1; k <= edges.Extent(); ++k)
-            MergeGenerated(prism, edges(k), profileEdges(k));
-        for (int k = 1; k <= vertices.Extent(); ++k)
-            MergeGenerated(prism, vertices(k), profileVertices(k));
+        BRepPrimAPI_MakePrism prism(base, along.Added(back), true);
+        MergeSweptProperties(prism, base, profile.face);
+        TagSwept(prism, base);
         netgen::OCCGeometry::GetProperties(prism.FirstShape()) = CapProperties(profile.props);
         netgen::OCCGeometry::GetProperties(prism.LastShape()) = CapProperties(profile.props);
         TopoDS_Solid solid = TopoDS::Solid(prism.Shape());
         BRepLib::OrientClosedSolid(solid);
         return solid;
+    }
+
+    namespace {
+
+        // each side is drafted alone about the profile's plane, so both narrow away from it; the caps are the faces parallel
+        // to the plane
+        TopoDS_Solid DraftedSide(const Profile &profile, const gp_Vec &along, double angle, const std::string &call) {
+            const TopoDS_Solid prism = Swept(profile, gp_Vec(0.0, 0.0, 0.0), along);
+            const gp_Pln neutral = BRepAdaptor_Surface(profile.face).Plane();
+            BRepOffsetAPI_DraftAngle draft(prism);
+            for (TopExp_Explorer f(prism, TopAbs_FACE); f.More(); f.Next()) {
+                const BRepAdaptor_Surface s(TopoDS::Face(f.Current()));
+                if (s.GetType() == GeomAbs_Plane && std::abs(s.Plane().Axis().Direction().Dot(neutral.Axis().Direction())) > 0.5)
+                    continue;
+                draft.Add(TopoDS::Face(f.Current()), gp_Dir(along), angle, neutral);
+                if (!draft.AddDone())
+                    throw std::invalid_argument(call + "(draft=): OCC cannot draft a side face of the prism; try a smaller angle");
+            }
+            draft.Build();
+            if (!draft.IsDone())
+                throw std::runtime_error(call + "(draft=): OCC could not draft the prism's side faces");
+            PropagateProperties(draft, prism);
+            PropagateToModifiedFaces(draft, prism);
+            return OneSolid(draft.Shape(), call);
+        }
+
+        double Lowest(const TopoDS_Shape &s, const gp_Dir &dir) {
+            double low = std::numeric_limits<double>::infinity();
+            for (TopExp_Explorer v(s, TopAbs_VERTEX); v.More(); v.Next())
+                low = std::min(low, gp_Vec(BRep_Tool::Pnt(TopoDS::Vertex(v.Current())).XYZ()).Dot(gp_Vec(dir)));
+            return low;
+        }
+
+        double Highest(const TopoDS_Shape &s, const gp_Dir &dir) { return -Lowest(s, dir.Reversed()); }
+
+    }
+
+    TopoDS_Solid Extruded(const Profile &profile, const PrismCall &c, double back, double along) {
+        if (c.draft == 0.0)
+            return Swept(profile, c.Along(back), c.Along(along));
+        if (back <= 0.0)
+            return DraftedSide(profile, c.Along(along), c.draft, c.call);
+        if (along <= 0.0) {
+            const TopoDS_Solid behind = DraftedSide(profile, c.Along(-back), c.draft, c.call);
+            SwapCapTags(behind);
+            return behind;
+        }
+        const TopoDS_Solid ahead = DraftedSide(profile, c.Along(along), c.draft, c.call), behind = DraftedSide(profile, c.Along(-back), c.draft, c.call);
+        SwapCapTags(behind);
+        BRepAlgoAPI_Fuse both(ahead, behind);
+        if (!both.IsDone() || both.HasErrors())
+            throw std::runtime_error(c.call + "(draft=): OCC could not join the two drafted sides");
+        PropagateProperties(both, ahead);
+        PropagateProperties(both, behind);
+        return OneSolid(both.Shape(), c.call);
+    }
+
+    // the prism split by the face: the piece at the profile's start is kept, so the prism ends where it first crosses the face,
+    // or with last every piece but the one at the far end, so it ends where it crosses the face the last time
+    TopoDS_Solid EndedAtFace(const TopoDS_Face &end, const Profile &profile, const PrismCall &c, bool last) {
+        if (c.offset != 0.0)
+            throw std::invalid_argument(c.call + "(until=, offset=): offset= with a curved face is not available yet");
+        Bnd_Box all = OCCBox(profile.face);
+        all.Add(OCCBox(end));
+        const double size = all.CornerMin().Distance(all.CornerMax());
+        const TopoDS_Solid prism = Extruded(profile, c, c.length2, 2.0 * size / std::abs(c.dir.Dot(c.normal)));
+        TopTools_ListOfShape arguments, tools;
+        arguments.Append(prism);
+        tools.Append(CopiedForOCC(end));
+        BRepAlgoAPI_Splitter split;
+        split.SetArguments(arguments);
+        split.SetTools(tools);
+        split.Build();
+        if (!split.IsDone() || split.HasErrors())
+            throw std::runtime_error(c.call + "(until=): OCC could not cut the prism at the face");
+        PropagateProperties(split, prism);
+        const double start = Lowest(prism, c.dir), far = Highest(prism, c.dir), tol = 1e-9 * std::max(1.0, size);
+        std::vector<TopoDS_Solid> pieces, kept;
+        for (TopExp_Explorer s(split.Shape(), TopAbs_SOLID); s.More(); s.Next()) {
+            pieces.push_back(TopoDS::Solid(s.Current()));
+            if (last ? Highest(s.Current(), c.dir) < far - tol : Lowest(s.Current(), c.dir) <= start + tol)
+                kept.push_back(pieces.back());
+        }
+        if (pieces.size() < 2 || kept.empty() || (!last && kept.size() != 1))
+            throw std::invalid_argument(c.call + "(until=): the face does not cut across the whole prism; give a face the profile's path "
+                                                 "crosses everywhere");
+        TopTools_IndexedMapOfShape caps;
+        for (const TopoDS_Shape &piece : split.Modified(end))
+            caps.Add(piece);
+        caps.Add(end);
+        for (const TopoDS_Solid &piece : kept)
+            for (TopExp_Explorer f(piece, TopAbs_FACE); f.More(); f.Next())
+                if (caps.Contains(f.Current()))
+                    netgen::OCCGeometry::GetProperties(f.Current()) = CapProperties(profile.props);
+        if (kept.size() == 1)
+            return kept.front();
+        TopTools_ListOfShape first, rest;
+        first.Append(kept.front());
+        for (size_t k = 1; k < kept.size(); ++k)
+            rest.Append(kept[k]);
+        BRepAlgoAPI_Fuse joined;
+        joined.SetArguments(first);
+        joined.SetTools(rest);
+        joined.Build();
+        if (!joined.IsDone() || joined.HasErrors())
+            throw std::runtime_error(c.call + "(until=): OCC could not join the prism's pieces up to the face");
+        for (const TopoDS_Solid &piece : kept)
+            PropagateProperties(joined, piece);
+        return OneSolid(joined.Shape(), c.call);
     }
 
     FarSide BeyondPlane(const TopoDS_Shape &prism, const gp_Pln &plane, const gp_Dir &beyond) {
@@ -129,7 +259,7 @@ namespace planex2d {
     }
 
     int ReachedFace(const TopoDS_Solid &prism, const Profile &profile, const PrismCall &c, TopTools_IndexedMapOfShape &faces) {
-        TopExp::MapShapes(c.target, TopAbs_FACE, faces);
+        TopExp::MapShapes(CopiedForOCC(c.target), TopAbs_FACE, faces);
         GProp_GProps from;
         BRepGProp::SurfaceProperties(profile.face, from);
         const double sign = c.dir.Dot(c.normal) > 0.0 ? 1.0 : -1.0;
@@ -137,7 +267,13 @@ namespace planex2d {
         int found = 0;
         double best = 0.0;
         for (int k = 1; k <= faces.Extent(); ++k) {
-            BRepAlgoAPI_Common piece(faces(k), prism);
+            TopTools_ListOfShape face, tool;
+            face.Append(faces(k));
+            tool.Append(prism);
+            BRepAlgoAPI_Common piece;
+            piece.SetArguments(face);
+            piece.SetTools(tool);
+            piece.Build();
             GProp_GProps props;
             BRepGProp::SurfaceProperties(piece.Shape(), props);
             if (props.Mass() <= 1e-9 * from.Mass() || RunsAlong(TopoDS::Face(faces(k)), props.CentreOfMass(), c.dir))
@@ -169,7 +305,7 @@ namespace planex2d {
             throw std::invalid_argument(c.call + "(until=, offset=" + std::to_string(c.offset) + "): the end offset from the "
                                                  "plane does not lie ahead of the whole profile along dir; give a smaller offset");
         }
-        const TopoDS_Solid prism = Swept(profile, c.Along(c.length2), c.Along(2.0 * travel));
+        const TopoDS_Solid prism = Extruded(profile, c, c.length2, 2.0 * travel);
         return CutAtPlane(prism, end, profile, c);
     }
 
@@ -180,9 +316,7 @@ namespace planex2d {
         const TopoDS_Face hit = TopoDS::Face(faces(k));
         const BRepAdaptor_Surface surface(hit);
         if (surface.GetType() != GeomAbs_Plane)
-            throw std::invalid_argument(c.call + "(until=px." + (c.until.reach == Until::First ? "first" : "last") + "): the " +
-                                        Describe(k) + " it reaches is not flat; until= ends on flat faces only, give a px.Plane or "
-                                        "a flat face instead");
+            return EndedAtFace(hit, profile, c, c.until.reach == Until::Last);
         const gp_Pln plane = surface.Plane();
         TravelTo(plane, profile, c);
         return EndedAt(plane, profile, c);
@@ -193,44 +327,57 @@ namespace planex2d {
         TopoDS_Solid solid;
         if (c.until.plane)
             solid = EndedAtPlane(profile, c);
+        else if (c.until.face)
+            solid = EndedAtFace(*c.until.face, profile, c);
         else if (c.until.reach != Until::No)
             solid = EndedAtReachedFace(profile, c);
         else
-            solid = Swept(profile, c.Along(c.length2), c.Along(c.length.value_or(0.0)));
+            solid = Extruded(profile, c, c.length2, c.length.value_or(0.0));
         netgen::OCCGeometry::GetProperties(solid) = SolidProperties(profile.props);
         return solid;
     }
 
-    TopoDS_Shape PocketSolid(const TopoDS_Shape &profile, const PrismCall &c) {
-        c.Check();
-        if (!TopExp_Explorer(c.target, TopAbs_SOLID).More())
-            throw std::invalid_argument(c.call + "(target): the target has no solid; a Pocket subtracts from a solid");
-        const std::vector<TopoDS_Solid> cutters = PrismsOf(profile, c);
+    TopoDS_Shape CutFrom(const TopoDS_Shape &given, const std::vector<TopoDS_Solid> &cutters, const CutMessages &messages,
+                         const std::string &scope) {
+        const TopoDS_Shape target = CopiedForOCC(given);
+        NumberFaces(cutters, scope);
         TopTools_ListOfShape from, tools;
-        from.Append(c.target);
+        from.Append(target);
         for (const TopoDS_Solid &s : cutters)
             tools.Append(s);
+        const TopTools_DataMapOfShapeListOfShape images = config::state->occ_fuse_pre_split ? PreSplitTogether(from, tools) : TopTools_DataMapOfShapeListOfShape();
         BRepAlgoAPI_Cut cut;
         cut.SetArguments(from);
         cut.SetTools(tools);
         cut.Build();
         if (!cut.IsDone() || cut.HasErrors())
-            throw std::runtime_error(c.call + ": OCC could not cut the prism from the target");
-        PropagateProperties(cut, c.target);
-        for (TopExp_Explorer s(c.target, TopAbs_SOLID); s.More(); s.Next())
-            for (const TopoDS_Shape &m : cut.Modified(s.Current()))
+            throw std::runtime_error(messages.failed);
+        ThroughPreSplit<BRepAlgoAPI_Cut> history(images, cut);
+        PropagateProperties(history, target);
+        for (TopExp_Explorer s(target, TopAbs_SOLID); s.More(); s.Next())
+            for (const TopoDS_Shape &m : history.Modified(s.Current()))
                 MergeProperties(s.Current(), m);
         for (const TopoDS_Solid &s : cutters)
-            PropagateProperties(cut, s);
+            PropagateProperties(history, s);
         std::vector<TopoDS_Solid> solids;
         for (TopExp_Explorer s(cut.Shape(), TopAbs_SOLID); s.More(); s.Next())
             solids.push_back(TopoDS::Solid(s.Current()));
         if (solids.empty())
-            throw std::invalid_argument(c.call + "(profile): the prism removes the whole target; use a smaller profile or length");
-        if (std::abs(VolumeOf(cut.Shape()) - VolumeOf(c.target)) <= 1e-9 * VolumeOf(c.target))
-            throw std::invalid_argument(c.call + "(profile): the prism removes nothing from the target; check the profile's place, "
-                                                 "dir and reverse");
+            throw std::invalid_argument(messages.removesAll);
+        if (std::abs(VolumeOf(cut.Shape()) - VolumeOf(target)) <= 1e-9 * VolumeOf(target))
+            throw std::invalid_argument(messages.removesNothing);
         return OneOrCompound(solids);
+    }
+
+    TopoDS_Shape PocketSolid(const TopoDS_Shape &profile, const PrismCall &c, const std::string &scope) {
+        c.Check();
+        if (!TopExp_Explorer(c.target, TopAbs_SOLID).More())
+            throw std::invalid_argument(c.call + "(target): the target has no solid; a Pocket subtracts from a solid");
+        return CutFrom(c.target, PrismsOf(profile, c),
+                       {c.call + ": OCC could not cut the prism from the target",
+                        c.call + "(profile): the prism removes the whole target; use a smaller profile or length",
+                        c.call + "(profile): the prism removes nothing from the target; check the profile's place, dir and reverse"},
+                       scope);
     }
 
 }
