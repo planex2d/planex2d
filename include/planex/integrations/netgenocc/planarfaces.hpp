@@ -9,7 +9,8 @@
 
 namespace planex2d {
 
-    // a trial: with PLANEX_PLANAR_FACES=1 in the environment px3's Booleans, Glue and Split build their planar faces in planex
+    // a trial: with PLANEX_PLANAR_FACES=1 in the environment px3's Booleans, Glue, Split, Trim and Pocket build their planar faces
+    // in planex, on OCC's intersections of every face pair
     bool IsPlanarFacesTrial();
 
     struct PlanarFacesCounts {

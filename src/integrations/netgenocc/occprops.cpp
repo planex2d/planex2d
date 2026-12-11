@@ -273,9 +273,10 @@ namespace planex2d {
             PassId(id + "." + std::to_string(k + 1), ordered[k].second);
     }
 
-    // one copy of all the shapes, so what they share stays shared; the geometry is not copied, so 2D curves OCC adds on a
-    // copied face hold on the given face too. OCC's safe mode (SetNonDestructive) loses split faces where its arguments
-    // share edges, so with the setting on OCC works in its normal mode on this copy
+    // one copy of all the shapes, so what they share stays shared. OCC's safe mode (SetNonDestructive) loses split faces where
+    // its arguments share edges, so with the setting on OCC works in its normal mode on this copy. The geometry is copied
+    // too: OCC keeps one 2D curve per edge and surface, so parts built apart on one surface object (two quarters of a
+    // cylinder) lost the other side of its seam where their edges were merged
     std::vector<TopoDS_Shape> CopiedForOCC(const std::vector<TopoDS_Shape> &shapes) {
         if (!config::state->non_destructive)
             return shapes;
@@ -284,7 +285,7 @@ namespace planex2d {
         builder.MakeCompound(all);
         for (const TopoDS_Shape &s : shapes)
             builder.Add(all, s);
-        BRepBuilderAPI_Copy copy(all, false);
+        BRepBuilderAPI_Copy copy(all, true);
         for (TopAbs_ShapeEnum kind : {TopAbs_SOLID, TopAbs_FACE, TopAbs_EDGE, TopAbs_VERTEX}) {
             TopTools_IndexedMapOfShape subs;
             TopExp::MapShapes(all, kind, subs);

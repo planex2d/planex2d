@@ -574,6 +574,28 @@ def test_parts_that_do_not_overlap_have_an_empty_common_part():
     assert px3.Glue([a, empty]).mass == pytest.approx(1000, rel=1e-12)
 
 
+def test_the_union_of_empty_parts_is_empty():
+    empty = px3.Box((0, 0, 0), 10, 10, 10) * px3.Box((20, 0, 0), 1, 1, 1)
+    for united in (px3.Unify([empty, empty]), empty + empty, px3.Unify([empty])):
+        assert united.mass == 0 and len(united.faces) == 0
+
+
+def test_a_second_boss_padded_up_to_a_cavity_wall_split_by_the_first_unites():
+    """the engine piston's pin bosses: OCC's splitter gives the second boss's end an arc 1e-12 inside the cavity's circle,
+    which the plane pre-split must leave to OCC; its pieces made OCC's fuse come back empty"""
+    xz = px.Plane(origin=(0, 0, 0), normal=(0, -1, 0), axis=(1, 0, 0))
+    part = px3.Part(id="cup")
+    part.Revolve(part.QuickSketch(xz).Rectangle((0, -30), (39.8, 32)), px.V, id="body")
+    part.RevolvedCut(part.QuickSketch(xz).Rectangle((0, -31), (33.5, 24)), px.V, id="cavity")
+    for x, reverse in ((12, False), (-12, True)):
+        wall = [f for f in part.faces(kind="cylinder") if abs(f.Measure()["radius"] - 33.5) < 1e-9][0]
+        plane = px.Plane(origin=(x, 0, 0), normal=(1, 0, 0), axis=(0, 1, 0))
+        sketch = part.QuickSketch(plane).Move((-14, 24)).Line((-14, 0)).Arc(center=(0, 0), sweep=180).Line((14, 24))
+        part.Pad(sketch.Close(), until=wall, reverse=reverse)
+    assert len(part.shape.solids) == 1
+    assert part.shape.mass == pytest.approx(158478.783218, rel=1e-9)
+
+
 def hull_web(r1=45.0, r2=35.0, d=250.0, h=24.0):
     """the hull of two circles padded h: a link's web, its small end a cylinder of r2 around (d, 0)"""
     s, c = (r1 - r2) / d, math.sqrt(1 - ((r1 - r2) / d) ** 2)

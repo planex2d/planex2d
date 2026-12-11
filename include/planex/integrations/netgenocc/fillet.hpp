@@ -25,6 +25,7 @@ namespace planex2d {
         std::string id;
     };
 
+    bool &RoundingCheckFull();
     TopoDS_Shape Filleted(const TopoDS_Shape &solid, const std::vector<PickedEdge> &edges, double r, const std::string &scope);
     TopoDS_Shape Filleted(const TopoDS_Shape &solid, const std::vector<PickedEdge> &edges, const std::vector<RadiusAt> &radii,
                           const std::string &scope);

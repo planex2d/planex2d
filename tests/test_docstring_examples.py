@@ -241,6 +241,10 @@ CONTEXT = [
     (r"px3\.Shape\.(Split|Trim)$", "part = px3.Box((0, 0, 0), 10, 10, 10)\n"
                                 "skin = px3.Faces(px3.Cylinder((5, 5, -1), 3, 12).faces(kind='cylinder'))\n"),
     (r"px3\.Shape\.Mirror(ed)?$", "part = px3.Box((1, 0, 0), 1, 1, 1)\nhalf = part\n"),
+    (r"px3\.(Imprint|Shape\.Imprinted)$", "can = px3.Cylinder((0, 0, 0), 10, 20)\n"
+                                         "label = px.QuickSketch(px.Plane(px.YZ, (10, 0, 0)))\nlabel.Move((-3, 7)).Rectangle(6, 6)\n"),
+    (r"px3\.Glue$", "box = px3.Box((0, 0, 0), 10, 20, 5)\nhousing = px3.Cylinder((0, 0, 0), 10, 20)\n"
+                    "label = px.QuickSketch(px.Plane(px.YZ, (10, 0, 0)))\nlabel.Move((-3, 7)).Rectangle(6, 6)\n"),
     (r"px3\.(Faces|Wires|Shape|SolidView|FaceView|EdgeView|VertexView|Unify|Intersect|Subtract|Glue|Compound)",
      "box = px3.Box((0, 0, 0), 10, 20, 5)\npart = box\ntop = box.faces.Max(px.z)\nother = px3.Box((20, 0, 0), 1, 1, 1)\n"),
     (r"px\.FromDXF$", "import ezdxf\ndoc = ezdxf.new()\n"

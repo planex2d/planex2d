@@ -98,6 +98,30 @@ def test_a_sphere_develops_along_its_circle_and_profile():
         px3.Develop(px.Line((0, 0), (0, 4), plane=TANGENT), face)
 
 
+# on a cylinder a line along the axis or around it is a line or an arc of a circle in 3D, exactly
+def test_lines_along_and_around_a_cylinder_develop_into_lines_and_circles():
+    face = side(pipe())
+    around = px3.Develop(px.Line((0, 0), (math.pi * R / 2, 0), plane=TANGENT), face)
+    along = px3.Develop(px.Line((0, 0), (0, 3), plane=TANGENT), face)
+    assert [e.kind for e in around.edges] == ["arc"] and around.edges[0].radius == pytest.approx(R, rel=1e-12)
+    assert around.edges[0].mass == pytest.approx(math.pi * R / 2, rel=1e-12)
+    assert [e.kind for e in along.edges] == ["line"] and along.edges[0].mass == pytest.approx(3.0, rel=1e-12)
+
+
+# where the map is not affine the developed curve is fitted within 1e-9 of the size: a slanted line on a sphere in
+# mode H (h along the equator, v along the axis) keeps z * 6 = 4 * 10 * angle at every point
+def test_a_fitted_developed_curve_keeps_to_its_exact_form():
+    ball = px3.Sphere((0, 0, 0), 10)
+    out = px3.Develop(px.Line((0, 0), (6, 4), plane=px.Plane(px.YZ, (10, 0, 0))), side(ball), px3.DevelopH)
+    worst = 0.0
+    for e in occ_edges(out):
+        t0, t1 = e.parameter_interval
+        for k in range(41):
+            p = e.Value(t0 + (t1 - t0) * k / 40)
+            worst = max(worst, abs(p.z * 6 - 40 * math.atan2(p.y, p.x)))
+    assert worst <= 7 * 2e-7
+
+
 def test_develop_raises_for_faces_wrong_supports_and_an_origin_on_the_axis():
     face = side(pipe())
     with pytest.raises(TypeError, match=r"^Develop: faces are not developed"):

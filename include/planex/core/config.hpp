@@ -150,12 +150,24 @@ namespace planex2d::config {
         // or free-form surface against each other in planex first, so that OCC has (almost) nothing to intersect there; off:
         // OCC alone
         bool occ_fuse_pre_split = true;
+        // on: px3's Booleans, Glue, Split, Trim and Pocket leave out of OCC's intersections the pairs of faces that can meet only
+        // along an edge of one of them; off: OCC intersects every pair
+        bool occ_fuse_skip_edge_contacts = true;
         // on: the faces of a px3 Boolean's result (Unify, Subtract, Intersect, Split's and Trim's pieces) that lie on one surface
         // and touch are merged into one; off: OCC's faces as they are
         bool occ_fuse_merge_faces = true;
+        // on: px3.FromStep, px3.FromBrep, FromIges and FromOCC merge the faces of what they read through OCC that lie on one
+        // surface and touch, unless merge_faces= says otherwise; off: the faces as read
+        bool merge_faces_on_import = false;
         // on: a free-form face lying as a whole on the plane, cylinder, cone, sphere or torus of a face it meets counts as on that
         // surface (MergeFaces, the merge after px3's Booleans, the pre-split); off: only faces of one description
         bool occ_recognize_analytic_faces = true;
+        // on: px3's Booleans and Glue raise where two parts' faces lie almost on one another over most of their area (OCC's
+        // intersection fails there without an error); off: OCC alone decides
+        bool occ_refuse_nearly_coincident_faces = true;
+        // on (a prototype): two solids the check above refuses go through px3's own intersection where it takes every pair of
+        // their faces; off: they are refused
+        bool occ_planex_intersects_analytic_faces = false;
         // the cleanup px3's Booleans, Glue and Split give the edges no other face holds where they split the faces on one
         // plane in planex first: OCC's 1e-7 for edges, gaps and collinear points
         Cleanup occ_fuse_pre_split_cleanup{.remove_free_edges = false};

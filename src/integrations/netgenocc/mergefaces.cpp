@@ -84,13 +84,17 @@ namespace planex2d {
         // planes' tilt: a straight edge within tol where its ends are; a curved edge's points within its extent of its ends,
         // tilted by at most that times the tilt (wherever the face lies: a part far from the origin; a small triangle's own
         // plane, fixed by its corners less well, counts only where it reaches)
-        bool IsOnPlane(const TopoDS_Face &face, const gp_Pln &plane, double tol) {
-            const std::optional<gp_Pln> own = FlatPlaneOf(face);
-            if (!own || own->Axis().Direction().Dot(plane.Axis().Direction()) <= 0.0)
-                return false;
+        bool IsCornerOff(const TopoDS_Face &face, const gp_Pln &plane, double tol) {
             for (TopExp_Explorer v(face, TopAbs_VERTEX); v.More(); v.Next())
                 if (plane.Distance(BRep_Tool::Pnt(TopoDS::Vertex(v.Current()))) > tol)
-                    return false;
+                    return true;
+            return false;
+        }
+
+        bool IsOnPlane(const TopoDS_Face &face, const gp_Pln &plane, double tol) {
+            const std::optional<gp_Pln> own = FlatPlaneOf(face);
+            if (!own || own->Axis().Direction().Dot(plane.Axis().Direction()) <= 0.0 || IsCornerOff(face, plane, tol))
+                return false;
             const double tilt = own->Axis().Direction().XYZ().Crossed(plane.Axis().Direction().XYZ()).Modulus();
             for (TopExp_Explorer e(face, TopAbs_EDGE); e.More(); e.Next())
                 if (BRepAdaptor_Curve(TopoDS::Edge(e.Current())).GetType() != GeomAbs_Line && tilt * ExtentOf(e.Current()) > tol)
@@ -225,13 +229,6 @@ namespace planex2d {
             return loops;
         }
 
-        std::string NamesOf(const std::vector<TopoDS_Face> &group) {
-            std::string names;
-            for (size_t k = 0; k < std::min<size_t>(group.size(), 3); ++k)
-                names += (names.empty() ? "" : ", ") + NameOf(group[k], "face");
-            return group.size() > 3 ? names + " and " + std::to_string(group.size() - 3) + " more" : names;
-        }
-
         // the largest: a small face's plane is fixed less well by its corners (a triangle far from the origin)
         std::optional<TopoDS_Face> FlatOf(const std::vector<TopoDS_Face> &group) {
             std::optional<TopoDS_Face> flat;
@@ -325,6 +322,7 @@ namespace planex2d {
         // a border edge on the merged face's surface: oriented as the merged face runs it in its own frame
         struct Piece {
             TopoDS_Edge edge;
+            TopoDS_Face holder;
             Handle(Geom2d_Curve) curve;
             double first = 0.0, last = 0.0;
             bool own = false;
@@ -405,7 +403,7 @@ namespace planex2d {
                     for (const TopoDS_Face &f : group) {
                         const BRepAdaptor_Surface s(f);
                         const std::optional<UVMap> m = SurfaceMap(s, surface, std::max(size, LargestCoordinate(f)), tol);
-                        if (m && IsOutwardAway(f, s) == IsOutwardAway(base, surface)) {
+                        if (m && (IsOutwardAway(f, s) == IsOutwardAway(base, surface)) != (!IsAnalytic(s) && m->IsTurnedOver())) {
                             maps.Bind(f, *m);
                             continue;
                         }
@@ -421,6 +419,7 @@ namespace planex2d {
                 Piece PieceOf(const TopoDS_Edge &e, const TopoDS_Face &holder) const {
                     Piece p;
                     p.edge = base.Orientation() == TopAbs_REVERSED ? TopoDS::Edge(e.Reversed()) : e;
+                    p.holder = holder;
                     TopLoc_Location here, there;
                     p.own = BRep_Tool::Surface(holder, here) == BRep_Tool::Surface(base, there) && here == there;
                     const Handle(Geom2d_Curve) c = BRep_Tool::CurveOnSurface(e, holder, p.first, p.last);
@@ -468,12 +467,14 @@ namespace planex2d {
                 }
 
                 // the next piece from p's end: the one whose (u, v) start meets it, never p's edge back (a seam's other side); only a
-                // copied edge may be shifted by periods, a seam of the surface only along itself
+                // copied edge may be shifted by periods, a seam of the surface only along itself. At a corner the border passes
+                // twice (faces meeting only there) pieces meet the end alike: p's own face's goes on, as that face's border does
                 std::optional<size_t> Next(const Piece &p, const std::vector<bool> &used) {
                     const TopoDS_Vertex at = TopExp::LastVertex(p.edge, true);
                     const gp_Pnt2d end = p.End();
                     std::optional<size_t> best;
                     double gap = 0.0;
+                    bool bestSame = false;
                     gp_Vec2d bestShift;
                     for (size_t j = 0; j < pieces.size(); ++j) {
                         if (used[j] || !TopExp::FirstVertex(pieces[j].edge, true).IsSame(at) || pieces[j].edge.IsSame(p.edge))
@@ -485,9 +486,11 @@ namespace planex2d {
                         if (round && !IsWithinOneTurn(start.Translated(shift), pieces[j].End().Translated(shift)))
                             continue;
                         const double g = std::abs(start.X() + shift.X() - end.X()) + std::abs(start.Y() + shift.Y() - end.Y());
-                        if (!best || g < gap) {
+                        const bool same = pieces[j].holder.IsSame(p.holder);
+                        if (!best || (std::abs(g - gap) <= meet && same != bestSame ? same : g < gap)) {
                             best = j;
                             gap = g;
+                            bestSame = same;
                             bestShift = shift;
                         }
                     }
@@ -506,7 +509,16 @@ namespace planex2d {
                         for (size_t first = 0; first < pieces.size(); ++first) {
                             if (used[first] || (own && !pieces[first].own))
                                 continue;
-                            std::optional<std::vector<size_t>> loop = LoopFrom(first, used);
+                            const std::vector<bool> before = used;
+                            std::optional<std::vector<size_t>> loop = LoopFrom(first, used, false);
+                            if (!loop && round) {
+                                for (size_t k = 0; k < pieces.size(); ++k)
+                                    if (!before[k]) {
+                                        used[k] = false;
+                                        pieces[k].shift = gp_Vec2d();
+                                    }
+                                loop = LoopFrom(first, used, true);
+                            }
                             if (!loop)
                                 return std::nullopt;
                             loops.push_back(std::move(*loop));
@@ -524,11 +536,25 @@ namespace planex2d {
                     return gp_Vec2d(p.pinned && alongV ? 0.0 : Shift(s.X(), e.X(), u1, turnU), p.pinned && !alongV ? 0.0 : Shift(s.Y(), e.Y(), v1, turnV));
                 }
 
-                std::optional<std::vector<size_t>> LoopFrom(size_t first, std::vector<bool> &used) {
+                // a piece along a seam line lies on both edges of the window: put in at the near one, its loop may run at the far
+                // one (the band above a torus's seam circle, whose one curve there the band below holds)
+                gp_Vec2d ToFarEdge(const Piece &p) const {
+                    const gp_Pnt2d s = p.Start(), e = p.End();
+                    if (!p.pinned && turnV > 0.0 && std::abs(s.Y() - e.Y()) <= meet && std::abs(s.Y() - v1) <= meet)
+                        return gp_Vec2d(0.0, turnV);
+                    if (!p.pinned && turnU > 0.0 && std::abs(s.X() - e.X()) <= meet && std::abs(s.X() - u1) <= meet)
+                        return gp_Vec2d(turnU, 0.0);
+                    return gp_Vec2d();
+                }
+
+                std::optional<std::vector<size_t>> LoopFrom(size_t first, std::vector<bool> &used, bool far) {
                     std::vector<size_t> loop{first};
                     used[first] = true;
-                    if (round)
+                    if (round) {
                         pieces[first].shift = IntoWindow(pieces[first]);
+                        if (far)
+                            pieces[first].shift += ToFarEdge(pieces[first]);
+                    }
                     const gp_Pnt2d start = pieces[first].Start();
                     for (;;) {
                         const Piece &p = pieces[loop.back()];
@@ -894,6 +920,13 @@ namespace planex2d {
                    (a.Last().IsSame(b.First()) || a.Last().IsSame(b.Last()));
         }
 
+        // two pieces of one face's seam (the face on both their sides): a cylinder merged from pieces stacked along it kept a
+        // seam of three edges, and OCC's chamfer of its rims left wires open
+        bool IsOneSeam(const TopoDS_Edge &a, const TopTools_ListOfShape &facesOfA, const TopoDS_Edge &b, const TopTools_ListOfShape &facesOfB) {
+            return facesOfA.Extent() == 1 && facesOfB.Extent() == 1 && facesOfA.First().IsSame(facesOfB.First()) &&
+                   BRep_Tool::IsClosed(a, TopoDS::Face(facesOfA.First())) && BRep_Tool::IsClosed(b, TopoDS::Face(facesOfB.First()));
+        }
+
         TopoDS_Vertex OtherEnd(const TopoDS_Edge &e, const TopoDS_Vertex &v) {
             TopoDS_Vertex first, last;
             TopExp::Vertices(e, first, last);
@@ -930,8 +963,8 @@ namespace planex2d {
             return out;
         }
 
-        // at a vertex the merge left with two lines on one carrier between the same two faces, the lines become one edge;
-        // only at the ends of the edges the merge removed, so the rest of the part keeps its edges
+        // at a vertex the merge left with two lines on one carrier between the same two faces, or two pieces of one seam, the
+        // lines become one edge; only at the ends of the edges the merge removed, so the rest of the part keeps its edges
         TopoDS_Shape JoinedLines(const TopoDS_Shape &shape, const TopTools_IndexedMapOfShape &at, double tol) {
             TopTools_IndexedDataMapOfShapeListOfShape edgesAt, facesOf;
             TopExp::MapShapesAndUniqueAncestors(shape, TopAbs_VERTEX, TopAbs_EDGE, edgesAt);
@@ -943,8 +976,9 @@ namespace planex2d {
                     continue;
                 const TopoDS_Vertex v = TopoDS::Vertex(at(i));
                 const TopoDS_Edge a = TopoDS::Edge(edgesAt.FindFromKey(v).First()), b = TopoDS::Edge(edgesAt.FindFromKey(v).Last());
+                const TopTools_ListOfShape &facesOfA = facesOf.FindFromKey(a), &facesOfB = facesOf.FindFromKey(b);
                 if (joined.Contains(a) || joined.Contains(b) || !IsOneLine(a, b, OtherEnd(b, v), tol) ||
-                    !IsSameFaces(facesOf.FindFromKey(a), facesOf.FindFromKey(b)))
+                    !(IsSameFaces(facesOfA, facesOfB) || IsOneSeam(a, facesOfA, b, facesOfB)))
                     continue;
                 reshape.Replace(a.Oriented(TopAbs_FORWARD), JoinedEdge(a, b, v));
                 reshape.Remove(b);
@@ -997,8 +1031,27 @@ namespace planex2d {
         }
 
         // slack: what the removed edges' tolerance lets the size differ by (each face may hold such an edge up to its
-        // tolerance off the others: a loose file's B-spline edges of 2.7e-4)
-        void CheckMerged(const TopoDS_Shape &before, const TopoDS_Shape &after, const std::string &faces, double slack) {
+        // tolerance off the others: a loose file's B-spline edges of 2.7e-4), never more than 1e-6 of the size: a merge that
+        // loses more is wrong however loose the file
+        // the size of a part whose own edges are loose moves with any change of the faces round them (a crossed tube's
+        // edges of tolerance 29.75 on a part 50 across: OCC's volume moved 0.08 % with a merge that left every face's share
+        // on a fine mesh as it was), so a change within their blur says nothing about the merge
+        std::optional<TopoDS_Edge> LoosestEdgeBlurring(const TopoDS_Shape &part, double change) {
+            TopTools_IndexedMapOfShape edges;
+            TopExp::MapShapes(part, TopAbs_EDGE, edges);
+            const double size = LargestCoordinate(part);
+            double blur = 0.0;
+            std::optional<TopoDS_Edge> loosest;
+            for (int i = 1; i <= edges.Extent(); ++i) {
+                const TopoDS_Edge e = TopoDS::Edge(edges(i));
+                blur += BRep_Tool::Tolerance(e) * MassOf(e).mass * size;
+                if (!loosest || BRep_Tool::Tolerance(e) > BRep_Tool::Tolerance(*loosest))
+                    loosest = e;
+            }
+            return blur >= change ? loosest : std::nullopt;
+        }
+
+        void CheckMerged(const TopoDS_Shape &before, const TopoDS_Shape &after, const std::string &faces, double loose) {
             const std::string what = "MergeFaces: merging " + faces;
             if (!BRepCheck_Analyzer(after).IsValid()) {
                 if (!BRepCheck_Analyzer(before).IsValid())
@@ -1009,25 +1062,52 @@ namespace planex2d {
             if (BorderEdges(after) > BorderEdges(before))
                 throw std::runtime_error(what + " opens the shell; the faces stay as they were");
             const double v0 = MassOf(before).mass, v1 = MassOf(after).mass;
+            const double slack = std::min(loose, 1e-6 * std::abs(v0));
             // a free-form face's size is integrated to a relative error (OCC's adaptive rule), the merged one's as well
             const double error = 2.0 * std::max(MassRelativeError(before), MassRelativeError(after)) * std::abs(v0);
-            if (std::abs(v1 - v0) > Tol(std::abs(v0)) + error + slack && !IsSameMassByAdaptiveRule(before, after, slack))
-                throw std::runtime_error(what + " changes the size from " + NumberText(v0) + " to " + NumberText(v1) + "; the faces stay as they were");
+            if (std::abs(v1 - v0) <= Tol(std::abs(v0)) + error + slack || IsSameMassByAdaptiveRule(before, after, slack))
+                return;
+            if (const std::optional<TopoDS_Edge> e = LoosestEdgeBlurring(before, std::abs(v1 - v0)))
+                throw std::invalid_argument(what + " changes OCC's size of the part from " + NumberText(v0) + " to " + NumberText(v1) +
+                                            ", within what its loose edges blur (the loosest " + NameOf(*e, "edge") + " of tolerance " +
+                                            NumberText(BRep_Tool::Tolerance(*e)) +
+                                            "): the part's edges are too loose to check the merge; the faces stay as they were");
+            throw std::runtime_error(what + " changes the size from " + NumberText(v0) + " to " + NumberText(v1) + "; the faces stay as they were");
         }
 
+    }
+
+    std::string NamesOf(const std::vector<TopoDS_Face> &group) {
+        std::string names;
+        for (size_t k = 0; k < std::min<size_t>(group.size(), 3); ++k)
+            names += (names.empty() ? "" : ", ") + NameOf(group[k], "face");
+        return group.size() > 3 ? names + " and " + std::to_string(group.size() - 3) + " more" : names;
     }
 
     // size: the whole part's largest coordinate; OCC computed the faces' corners with the part and the tools it was made with
     bool IsOnOneSurface(const TopoDS_Face &a, const TopoDS_Face &b, double size) {
         const double tol = Tol(size);
-        const BRepAdaptor_Surface sa(a), sb(b);
+        // without the faces' (u, v) bounds, which nothing here reads: each would walk all its face's edges (a plate's top with
+        // many holes, once per pad edge beside it)
+        const BRepAdaptor_Surface sa(a, false), sb(b, false);
         if (IsAnalytic(sa) != IsAnalytic(sb))
             return IsAnalytic(sa) ? IsOnSurfaceFacingAlike(b, a, tol) : IsOnSurfaceFacingAlike(a, b, tol);
-        // against the larger face's plane, the better fixed
-        if (sa.GetType() == GeomAbs_Plane && sb.GetType() == GeomAbs_Plane && ExtentOf(b) > ExtentOf(a))
-            return IsOnPlane(a, *FlatPlaneOf(b), tol);
+        // against the larger face's plane, the better fixed; faces facing apart, or each with a corner off the other's plane, pass
+        // neither and are answered without measuring them (a plate's top with many holes beside every pad's side)
+        if (sa.GetType() == GeomAbs_Plane && sb.GetType() == GeomAbs_Plane) {
+            const gp_Pln pa = *FlatPlaneOf(a), pb = *FlatPlaneOf(b);
+            if (pa.Axis().Direction().Dot(pb.Axis().Direction()) <= 0.0 || (IsCornerOff(a, pb, tol) && IsCornerOff(b, pa, tol)))
+                return false;
+            return ExtentOf(b) > ExtentOf(a) ? IsOnPlane(a, pb, tol) : IsOnPlane(b, pa, tol);
+        }
         if (sa.GetType() == GeomAbs_Plane)
             return IsOnPlane(b, *FlatPlaneOf(a), tol);
+        // a free-form surface's (u, v) set its normal: a copy mapped with one direction reversed (its body turned over) faces
+        // the other way, so the faces' senses compare through the map
+        if (!IsAnalytic(sa)) {
+            const std::optional<UVMap> m = SurfaceMap(sa, sb, size, tol);
+            return m && (IsOutwardAway(a, sa) == IsOutwardAway(b, sb)) != m->IsTurnedOver();
+        }
         return IsSameSurface(sa, sb, size, tol) && IsOutwardAway(a, sa) == IsOutwardAway(b, sb);
     }
 
@@ -1105,6 +1185,18 @@ namespace planex2d {
         try {
             return MergedFaces(shape, groups);
         } catch (const std::exception &) {
+            return shape;
+        }
+    }
+
+    TopoDS_Shape FacesMergedOnImport(const TopoDS_Shape &shape, const std::string &call) {
+        const std::vector<std::vector<TopoDS_Face>> groups = FacesOnOneSurface(shape);
+        if (groups.empty())
+            return shape;
+        try {
+            return MergedFaces(shape, groups);
+        } catch (const std::exception &e) {
+            Warning() << call << ": the faces stay as read; " << e.what();
             return shape;
         }
     }

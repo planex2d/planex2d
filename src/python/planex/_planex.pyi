@@ -52,8 +52,12 @@ class config:
     fit_arcs: dict
     pcb_simplify_options: dict
     occ_fuse_pre_split: bool
+    occ_fuse_skip_edge_contacts: bool
     occ_fuse_merge_faces: bool
+    merge_faces_on_import: bool
     occ_recognize_analytic_faces: bool
+    occ_refuse_nearly_coincident_faces: bool
+    occ_planex_intersects_analytic_faces: bool
     occ_fuse_pre_split_cleanup: dict
     remove_edges_smaller: float
     close_gaps_smaller: float

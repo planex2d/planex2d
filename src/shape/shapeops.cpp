@@ -331,6 +331,14 @@ namespace planex2d {
             if (united.size() == 1) {
                 Face merged = united.front();
                 merged.SetProps(kept[best].Props());
+                // the union of the two alone joins their edges on one line or circle across a corner where a third face may
+                // have one: the two faces' corners come back inside the merged face's edges
+                std::vector<Vertex> corners;
+                for (const Edge &e : kept[best].Edges())
+                    corners.push_back(StartOf(e));
+                for (const Edge &e : f.Edges())
+                    corners.push_back(StartOf(e));
+                merged.Edges().CutAtCorners(std::move(corners), merged.Edges().Tol());
                 kept[best] = merged;
             }
         }

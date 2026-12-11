@@ -7,6 +7,7 @@ primitives, is a valid solid, keeps the names of the parts and leaves the parts 
 faults of drawings read from elsewhere (zero-length edges, arcs past a full turn, a short edge next to a wide vertex
 tolerance; written by OpenCASCADE's own builder): planex takes them in 2D, exactly."""
 import math
+import re
 import warnings
 from pathlib import Path
 
@@ -381,6 +382,25 @@ def test_faces_whose_shared_edge_lies_loose_merge_within_its_tolerance():
     assert merged.mass == pytest.approx(1000, rel=1e-12)
 
 
+# OCC's volume moved by 0.08 % with this merge, and the merge was refused as too loose to check; planex's integrals read
+# the faces' own (u, v) regions and see the size kept
+def test_a_part_with_edges_of_tolerance_30_merges_with_its_volume_kept():
+    tube = px3.FromBrep(Path(__file__).parent / "data" / "loose_shapes" / "crossed_tube_edges_tolerance_30.brep")
+    assert len(tube.faces) == 7 and px._planex.CheckShape(tube)["valid"]
+    merged = px3.MergeFaces(tube)
+    check = px._planex.CheckShape(merged)
+    assert len(merged.faces) == 5 and check["valid"] and check["closed"]
+    assert merged.mass == pytest.approx(tube.mass, rel=1e-12)
+
+
+def test_a_cylinder_united_from_stacked_pieces_keeps_one_seam_edge_and_chamfers():
+    rods = [px3.Cylinder((0, 0, 10 * k), 5, 10) for k in range(3)]
+    united = px3.Unify(rods)
+    assert len(united.faces) == 3 and len(united.edges) == 3
+    top = [e for e in united.edges if e.kind == "circle" and e.center[2] > 29]
+    assert px.debug.CheckShape(united.Chamfered(top, 1))["valid"]
+
+
 def test_a_pipe_in_four_quarters_merges_into_one_torus_face():
     pipe = px3.FromBrep(Path(__file__).parent / "data" / "closed_surfaces" / "pipe_in_quarters.brep")
     assert len(pipe.faces) == 4
@@ -397,6 +417,56 @@ def test_a_torus_groove_cut_by_occ_in_halves_at_the_seam_line_merges_into_one_fa
     r = 2.55
     a = (r * r * math.pi / 2 - math.sqrt(r * r - 1) - r * r * math.asin(1 / r)) / 2
     assert merged.mass == pytest.approx(180 * math.pi - 4 * math.pi * (7 * a + (r * r - 1) ** 1.5 / 3), rel=1e-9)
+
+
+# the comparison tool's drape case 23: a cylinder's cells, two converted to B-splines, one of them flipped (its flat B-spline
+# caps the other's with one direction reversed)
+def test_flat_bspline_caps_of_a_flipped_cell_merge_with_their_copy():
+    part = px3.FromBrep(Path(__file__).parent / "data" / "turned_frames" / "drape_flipped_bspline_caps.brep")
+    merged = px3.MergeFaces(part)
+    assert len(merged.faces) == 3 and px._planex.CheckShape(merged)["valid"]
+    assert merged.mass == pytest.approx(75428.2952683, rel=1e-8)
+
+
+def test_a_cone_side_from_a_bspline_cell_and_a_mirrored_cell_merges_whole_at_its_apex():
+    part = px3.FromBrep(Path(__file__).parent / "data" / "turned_frames" / "drape_cone_bspline_apex.brep")
+    merged = px3.MergeFaces(part)
+    check = px._planex.CheckShape(merged)
+    assert len(part.faces) == 7 and len(merged.faces) == 2 and check["valid"] and check["closed"]
+    assert merged.mass == pytest.approx(116703.656184, rel=1e-10)
+
+
+def test_a_slot_wall_pinched_where_it_touches_the_tube_merges_into_one_face():
+    part = px3.FromBrep(Path(__file__).parent / "data" / "turned_frames" / "crossed_tube_pinched_slot.brep")
+    merged = px3.MergeFaces(part)
+    check = px._planex.CheckShape(merged)
+    assert len(part.faces) == 9 and len(merged.faces) == 8 and check["valid"] and check["closed"]
+    assert merged.mass == pytest.approx(part.mass, rel=1e-12)
+
+
+@pytest.mark.parametrize("pre_split", [False, True])
+def test_a_bspline_cylinders_wedge_and_its_mirrored_copy_unite_subtract_and_intersect(monkeypatch, pre_split):
+    monkeypatch.setattr(px.config, "occ_fuse_pre_split", pre_split)
+    data = Path(__file__).parent / "data" / "turned_frames"
+    a, b = (px3.FromBrep(data / f"bspline_cylinder_wedge{name}.brep") for name in ("", "_mirrored"))
+    full = math.pi * 10.0**2 * 20.0
+    for op, degrees in ((px3.Unify, 200.0), (px3.Subtract, 80.0), (px3.Intersect, 40.0)):
+        r = op([a, b])
+        assert px._planex.CheckShape(r)["valid"]
+        assert r.mass == pytest.approx(full * degrees / 360.0, rel=1e-6)
+
+
+def test_a_cylinders_quarters_cut_apart_unite_into_the_cylinder():
+    c = px3.Cylinder((0, 0, 0), 10.0, 20.0)
+    r = 100.0
+    upper, lower = px3.Box((-r, 0, -r), (r, r, r)), px3.Box((-r, -r, -r), (r, 0, r))
+    right, left = lower.Rotated((0, 0, 0), (0, 0, 1), 90.0), upper.Rotated((0, 0, 0), (0, 0, 1), 90.0)
+    quarters = [c * half * side for half in (upper, lower) for side in (right, left)]
+    seam_side = px3.Unify(quarters[:2])
+    assert px._planex.CheckShape(seam_side)["valid"] and seam_side.mass == pytest.approx(1000 * math.pi, rel=1e-12)
+    whole = px3.Unify(quarters)
+    assert len(whole.faces) == 3 and px._planex.CheckShape(whole)["valid"]
+    assert whole.mass == pytest.approx(2000 * math.pi, rel=1e-12)
 
 
 def test_tori_touching_along_a_circle_keep_the_contact_as_an_edge():
@@ -561,6 +631,42 @@ def test_the_pre_split_is_on_by_default_and_can_be_turned_off(monkeypatch):
     assert _px3._PreSplitCounts()["planes"] == 0
     for r in (on, off):
         assert r.mass == pytest.approx(expected["+"], rel=REL) and is_valid_solid(r)
+
+
+def pads_on_a_plate():
+    """a 20 x 20 x 2 plate with 16 pads of 2 x 2 x 1 on it, 864 in all: the pads' sides cross the plate's top only along
+    their bottom edges"""
+    plate = px3.Box((0, 0, 0), (20.0, 20.0, 2.0))
+    pads = [px3.Box((5 * i + 1.5, 5 * j + 1.5, 2.0), (5 * i + 3.5, 5 * j + 3.5, 3.0)) for i in range(4) for j in range(4)]
+    return [plate, *pads]
+
+
+EDGE_CONTACTS = {
+    "Unify": (lambda: px3.Unify(pads_on_a_plate()), [864.0]),
+    "Glue": (lambda: px3.Glue(pads_on_a_plate()), [864.0]),
+    "Split": (lambda: px3.Unify(pads_on_a_plate()).Split(px.Plane((10.0, 0.0, 0.0), (1.0, 0.0, 0.0))), [432.0, 432.0]),
+    "Pocket": (lambda: px3.Pocket(px3.Unify(pads_on_a_plate()), px.Move((4.0, 4.0), plane=xy_at(2.0)).Rectangle(2.0, 2.0).Face(), 1.0),
+               [860.0]),
+    "Pocket tangent to two sides": (lambda: px3.Pocket(px3.Box((0, 0, 0), (40.0, 30.0, 8.0)), disc((20.0, 15.0), 15.0, xy_at(8.0)), 2.0),
+                                    [9600.0 - 450.0 * math.pi]),
+}
+
+
+# the pocket's bottom disc touches the block's sides only where its circle is tangent to them: OCC finds that point from the
+# faces, not from the circle's edge
+@pytest.mark.parametrize("name", EDGE_CONTACTS)
+def test_skipping_the_face_pairs_that_meet_only_along_edges_is_on_by_default_and_changes_no_result(name, monkeypatch):
+    assert px.config.occ_fuse_skip_edge_contacts is True
+    run, volumes = EDGE_CONTACTS[name]
+    faces = []
+    for skip in (True, False):
+        monkeypatch.setattr(px.config, "occ_fuse_skip_edge_contacts", skip)
+        out = run()
+        shapes = out if isinstance(out, list) else [out]
+        assert sorted(s.mass for s in shapes) == pytest.approx(volumes, rel=REL)
+        assert all(px.debug.CheckShape(s)["valid"] for s in shapes)
+        faces.append(sorted(len(s.faces) for s in shapes))
+    assert faces[0] == faces[1]
 
 
 @pytest.mark.parametrize("op", ["+", "*", "-", "r-"])
@@ -732,6 +838,16 @@ def test_a_sheet_glued_onto_a_solid_adds_no_volume():
         assert glued.mass == pytest.approx(1, rel=REL) and glued.Measure()["volume"] == pytest.approx(1, rel=REL)
 
 
+def test_sheets_glued_onto_a_solid_give_one_part_in_either_order():
+    copper = px.Unify([px.Move((0.5 + 1.5 * i, 0.5 + 1.5 * j)).Rectangle(1, 1).Face() for i in range(2) for j in range(2)])
+    top, bottom = copper.Translated((0, 0, 1)).ToOCCShape(), copper.ToOCCShape()
+    board = lambda: px3.Box((0, 0, 0), 4, 4, 1)
+    sheets_first, solid_first = px3.Glue([top, bottom, board()]), px3.Glue([board(), top, bottom])
+    for glued in (sheets_first, solid_first):
+        assert glued.mass == pytest.approx(16, rel=REL) and px.debug.CheckShape(glued)["valid"]
+    assert (len(sheets_first.faces), len(sheets_first.edges)) == (len(solid_first.faces), len(solid_first.edges))
+
+
 def test_faces_that_cannot_merge_are_refused_by_name():
     box = px3.Box((0, 0, 0), 1, 1, 1, id="box")
     with pytest.raises(ValueError, match=r"^MergeFaces: box\.Face\.2 does not lie on the plane of box\.Face\.1"):
@@ -810,3 +926,114 @@ def test_occs_own_glue_of_flat_faces_with_faults_keeps_their_area(name):
     from netgen import occ
     glued = occ.Glue(list(occ.OCCGeometry(str(DATA / f"{name}.brep")).shape.faces))
     assert sum(f.mass for f in glued.faces) == pytest.approx(FLAT_FAULTS[name], rel=REL)
+
+
+def report_cylinder(base, axis, x, r, h):
+    from netgen import occ
+    return px3.FromOCC(occ.Cylinder(occ.Axes(base, axis, x), r, h))
+
+
+def occ_1852():
+    # two radius-3 cylinders tangent at the seam corner of the first one's end circle (the report's axes)
+    drill = report_cylinder((96, 0, 0), (-0.63240063852734207, 0.27383750916708915, -0.72462573164591293),
+                            (-0.75342465753424670, -2.7626190331806641e-17, 0.65753424657534232), 3, 75.901251636583694)
+    return drill, report_cylinder((96, 21, 0), (0, -1, 0), (0, 0, 1), 3, 42)
+
+
+def test_a_boolean_that_occ_leaves_with_the_meeting_line_inside_a_face_raises():
+    # OCC 1852: OCC's cut comes back as the first cylinder and its fuse as the two, each with the meeting line's edges inside
+    # a face
+    drill, cross = occ_1852()
+    for call, run in (("Subtract", lambda: drill - cross), ("Unify", lambda: drill + cross)):
+        with pytest.raises(ValueError, match=rf"^{call}: OCC found where the parts meet but did not cut their faces there"):
+            run()
+    # OCC 1767: crossing cylinders of radii 1 and 1.00001 (gp_Ax2's own x directions): the fuse is OCC's invalid one; the
+    # common and the cut are right on OpenCASCADE 8, where 7.8 leaves the common's meeting line inside a face too
+    a = report_cylinder((2, 2, 1), (0, 0, 1), (0, 1, 0), 1.0, 2.0)
+    b = report_cylinder((2, 1, 2), (0, 1, 0), (0, 0, 1), 1.00001, 2.0)
+    with pytest.raises(ValueError, match=r"^Unify: OCC found where the parts meet but did not cut their faces there"):
+        a + b
+    try:
+        common, cut = a * b, a - b
+    except ValueError as e:
+        assert re.match(r"^(Intersect|Subtract): OCC found where the parts meet but did not cut their faces there", str(e)), str(e)
+    else:
+        assert common.mass == pytest.approx(5.3334, rel=1e-4) and cut.mass + common.mass == pytest.approx(a.mass, rel=1e-6)
+
+
+def test_a_common_that_occ_returns_empty_although_the_solids_overlap_raises():
+    # OCC 1852: OCC's common of the two cylinders comes back empty, IsDone and without an error (it is 74.8615085)
+    drill, cross = occ_1852()
+    try:
+        common = drill * cross
+    except ValueError as e:
+        assert re.match(r"^Intersect: OCC's common of the solids came back empty, but they overlap \(.+ lies inside every other part\)$",
+                        str(e)), str(e)
+    else:
+        assert common.mass == pytest.approx(74.8615085, rel=1e-7)
+    apart = px3.Box((0, 0, 0), (1, 1, 1)) * px3.Box((5, 5, 5), (6, 6, 6))
+    assert apart.mass == 0 and len(apart.solids) == 0
+
+
+@pytest.mark.parametrize("name, volumes", [
+    ("a rod against a box's side", (500 + 20 * math.pi, 500, 0)),
+    ("a ball on a box's top", (500 + 32 / 3 * math.pi, 500, 0)),
+    ("two rods side by side", (40 * math.pi, 20 * math.pi, 0)),
+])
+def test_solids_that_only_touch_unite_cut_and_meet_without_raising(name, volumes):
+    box = px3.Box((0, 0, 0), (10, 10, 5))
+    a, b = {"a rod against a box's side": (box, px3.Cylinder((12, 5, 0), 2, 5)),
+            "a ball on a box's top": (box, px3.Sphere((5, 5, 7), 2)),
+            "two rods side by side": (px3.Cylinder((0, 0, 0), 2, 5), px3.Cylinder((4, 0, 0), 2, 5))}[name]
+    for out, volume in zip((a + b, a - b, a * b), volumes):
+        assert out.mass == pytest.approx(volume, rel=REL, abs=1e-9)
+
+
+def test_booleans_of_nearly_coincident_spheres_raise_naming_the_faces():
+    # OCC 1766: radius 100, 1e-3 apart: OCC's cut is empty and its common the whole first sphere, without an error
+    a, b = px3.Sphere((0, 0, 0), 100), px3.Sphere((1e-3, 0, 0), 100)
+    for call, run in (("Subtract", lambda: a - b), ("Intersect", lambda: a * b), ("Unify", lambda: a + b)):
+        with pytest.raises(ValueError, match=rf"^{call}: \S+ and \S+ lie within 0\.00\d+ of one another over most of the first one's area"):
+            run()
+
+
+def test_the_check_of_nearly_coincident_faces_can_be_turned_off(monkeypatch):
+    assert px.config.occ_refuse_nearly_coincident_faces is True
+    monkeypatch.setattr(px.config, "occ_refuse_nearly_coincident_faces", False)
+    a, b = px3.Sphere((0, 0, 0), 100), px3.Sphere((1e-3, 0, 0), 100)
+    a - b
+
+
+def test_nearly_coincident_spheres_go_through_planexs_own_intersection_when_switched_on(monkeypatch):
+    # OCC 1766 (radius 100, 1e-3 apart): refused by default; with the prototype on, exact
+    assert px.config.occ_planex_intersects_analytic_faces is False
+    monkeypatch.setattr(px.config, "occ_planex_intersects_analytic_faces", True)
+    r, d = 100.0, 1e-3
+    a, b = px3.Sphere((0, 0, 0), r), px3.Sphere((d, 0, 0), r)
+    lens = math.pi * (4 * r + d) * (2 * r - d) ** 2 / 12
+    whole = 4 / 3 * math.pi * r**3
+    for out, volume in ((a + b, 2 * whole - lens), (a * b, lens), (a - b, whole - lens)):
+        assert px.debug.CheckShape(out)["valid"] and len(out.solids) == 1
+        assert out.mass == pytest.approx(volume, rel=1e-7)
+
+
+def spheres_one_apart():
+    return px3.Sphere((0, 0, 0), 100.0), px3.Sphere((1.0, 0, 0), 100.0)
+
+
+def test_spheres_farther_apart_than_the_near_band_cut_meet_and_unite():
+    a, b = spheres_one_apart()
+    for out in (a - b, a * b, a + b):
+        assert px.debug.CheckShape(out)["valid"] and len(out.solids) == 1
+
+
+@pytest.mark.xfail(strict=True, reason="px3's measure of sphere pieces cut by another sphere is 0.1 off (2.4e-8 of the sphere; "
+                                       "OCC's measure of the same solids is exact)")
+def test_spheres_farther_apart_than_the_near_band_cut_meet_and_unite_exactly():
+    r, d = 100.0, 1.0
+    a, b = spheres_one_apart()
+    lens = math.pi * (4 * r + d) * (2 * r - d) ** 2 / 12
+    whole = 4 / 3 * math.pi * r**3
+    assert (a - b).mass == pytest.approx(whole - lens, rel=1e-9)
+    assert (a * b).mass == pytest.approx(lens, rel=1e-9)
+    assert (a + b).mass == pytest.approx(2 * whole - lens, rel=1e-9)

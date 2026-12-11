@@ -144,3 +144,35 @@ def test_a_parts_vertex_name_comes_back_from_step(tmp_path):
     box.vertices(near=(0, 0, 0)).name = "origin_corner"
     box.WriteStep(tmp_path / "box")
     assert len(px3.FromStep(tmp_path / "box.step").vertices(name="origin_corner")) == 1
+
+
+def box_in_two(monkeypatch):
+    monkeypatch.setattr(px.config, "occ_fuse_merge_faces", False)
+    return px3.Unify([px3.Box((0, 0, 0), 10, 10, 10), px3.Box((10, 0, 0), 10, 10, 10)])
+
+
+def test_the_readers_merge_the_faces_on_one_surface_on_request_or_by_the_setting(tmp_path, monkeypatch):
+    part = box_in_two(monkeypatch)
+    assert len(part.faces) == 10 and px.config.merge_faces_on_import is False
+    part.WriteStep(tmp_path / "two.step")
+    part.WriteBrep(tmp_path / "two.brep")
+    part.WriteIges(tmp_path / "two.igs")
+    for read, name in ((px3.FromStep, "two.step"), (px3.FromBrep, "two.brep"), (px3.FromIges, "two.igs")):
+        assert len(read(tmp_path / name).faces) == 10
+        merged = read(tmp_path / name, merge_faces=True)
+        assert len(merged.faces) == 6 and merged.mass == pytest.approx(2000, rel=1e-9)
+    assert len(px3.FromOCC(part.ToOCCShape()).faces) == 10
+    assert len(px3.FromOCC(part.ToOCCShape(), merge_faces=True).faces) == 6
+    assert len(px3.FromOCC(part, merge_faces=True).faces) == 6 and len(part.faces) == 10
+    monkeypatch.setattr(px.config, "merge_faces_on_import", True)
+    assert len(px3.FromStep(tmp_path / "two.step").faces) == 6
+    assert len(px.FromStep(tmp_path / "two.step").faces) == 6
+    assert len(px3.FromStep(tmp_path / "two.step", merge_faces=False).faces) == 10
+    assert len(px3.FromOCC(part).faces) == 6
+
+
+def test_merging_on_read_needs_the_occ_integration(monkeypatch):
+    import planex._occ
+    monkeypatch.setattr(planex._occ, "loaded", False)
+    with pytest.raises(ImportError, match=r"^FromOCC with merge_faces=True reads and writes through OCC"):
+        px.FromOCC(object(), merge_faces=True)

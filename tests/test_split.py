@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 
 import math
+import warnings
 
 import pytest
 from netgen import occ
@@ -115,3 +116,18 @@ def test_a_wire_is_cut_where_it_crosses_a_spline_cutter():
 def test_a_circle_cut_at_a_spline_cutter_s_ends_only():
     blob = px.QuickSketch((0, -3)).Spline([(4, -2), (5, 0), (4, 2), (0, 3)]).Close().Face()
     assert len(px.Circle((0, 0), 3).Split(blob)) == 2
+
+
+def test_a_cutter_that_separates_nothing_warns_and_leaves_the_shape():
+    f = square(0, 0, 2)
+    with pytest.warns(px.PlanexWarning, match="Split: the cutter separates nothing"):
+        assert areas(f.Split(px.Line((5, -1), (5, 3)))) == [4]
+    with pytest.warns(px.PlanexWarning, match="Split: the cutter separates nothing"):
+        assert areas(f.Split(px.Line((1, -1), (1, 1)))) == [4]
+    with pytest.warns(px.PlanexWarning, match="Trim: the cutter separates nothing"):
+        assert f.Trim(px.Line((5, -1), (5, 3)), keep_largest=True).mass == pytest.approx(4)
+    with pytest.warns(px.PlanexWarning, match="Split: the cutter separates nothing"):
+        assert len(px.Line((0, 0), (4, 0)).Split(px.Line((0, 1), (4, 1)))) == 1
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert areas(f.Split(px.Line((1, -1), (1, 3)))) == [2, 2]

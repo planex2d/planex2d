@@ -13,6 +13,7 @@
 
 #include "planex/core/config.hpp"
 #include "planex/integrations/netgenocc/featureorder.hpp"
+#include "planex/integrations/netgenocc/pairfilter.hpp"
 #include "planex/integrations/netgenocc/presplit.hpp"
 
 namespace planex2d {
@@ -339,32 +340,36 @@ namespace planex2d {
 
     TopoDS_Shape CutFrom(const TopoDS_Shape &given, const std::vector<TopoDS_Solid> &cutters, const CutMessages &messages,
                          const std::string &scope) {
-        const TopoDS_Shape target = CopiedForOCC(given);
         NumberFaces(cutters, scope);
-        TopTools_ListOfShape from, tools;
-        from.Append(target);
-        for (const TopoDS_Solid &s : cutters)
-            tools.Append(s);
-        const TopTools_DataMapOfShapeListOfShape images = config::state->occ_fuse_pre_split ? PreSplitTogether(from, tools) : TopTools_DataMapOfShapeListOfShape();
-        BRepAlgoAPI_Cut cut;
-        cut.SetArguments(from);
-        cut.SetTools(tools);
-        cut.Build();
-        if (!cut.IsDone() || cut.HasErrors())
-            throw std::runtime_error(messages.failed);
-        ThroughPreSplit<BRepAlgoAPI_Cut> history(images, cut);
-        PropagateProperties(history, target);
-        for (TopExp_Explorer s(target, TopAbs_SOLID); s.More(); s.Next())
-            for (const TopoDS_Shape &m : history.Modified(s.Current()))
-                MergeProperties(s.Current(), m);
-        for (const TopoDS_Solid &s : cutters)
-            PropagateProperties(history, s);
+        const TopoDS_Shape result = WithPreSplitOrWhole([&](bool split) {
+            const TopoDS_Shape target = CopiedForOCC(given);
+            TopTools_ListOfShape from, tools;
+            from.Append(target);
+            for (const TopoDS_Solid &s : cutters)
+                tools.Append(s);
+            const PreSplitParts preSplit = split ? PreSplitTogether(from, tools) : PreSplitParts();
+            const OCCOperation<BRepAlgoAPI_Cut> made = OCCOperation<BRepAlgoAPI_Cut>::Of(from, tools, preSplit.planeOf, false);
+            BRepAlgoAPI_Cut &cut = *made.op;
+            cut.SetArguments(from);
+            cut.SetTools(tools);
+            cut.Build();
+            if (!cut.IsDone() || cut.HasErrors())
+                throw std::runtime_error(messages.failed);
+            ThroughPreSplit<BRepAlgoAPI_Cut> history(preSplit.images, cut);
+            PropagateProperties(history, target);
+            for (TopExp_Explorer s(target, TopAbs_SOLID); s.More(); s.Next())
+                for (const TopoDS_Shape &m : history.Modified(s.Current()))
+                    MergeProperties(s.Current(), m);
+            for (const TopoDS_Solid &s : cutters)
+                PropagateProperties(history, s);
+            return cut.Shape();
+        });
         std::vector<TopoDS_Solid> solids;
-        for (TopExp_Explorer s(cut.Shape(), TopAbs_SOLID); s.More(); s.Next())
+        for (TopExp_Explorer s(result, TopAbs_SOLID); s.More(); s.Next())
             solids.push_back(TopoDS::Solid(s.Current()));
         if (solids.empty())
             throw std::invalid_argument(messages.removesAll);
-        if (std::abs(VolumeOf(cut.Shape()) - VolumeOf(target)) <= 1e-9 * VolumeOf(target))
+        if (std::abs(VolumeOf(result) - VolumeOf(given)) <= 1e-9 * VolumeOf(given))
             throw std::invalid_argument(messages.removesNothing);
         return OneOrCompound(solids);
     }

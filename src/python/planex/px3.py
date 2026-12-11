@@ -27,7 +27,7 @@ from ._plot3d import Plot3d, WriteHtml
 from ._planex._px3 import Constraint, Orientation
 from ._select import size_hint as _size_hint
 from ._part import (Blend, Box, CircularPattern, CloseSurface, Compound, Cone, Cylinder, Develop, DevelopH, DevelopHV,
-                    DevelopV, DevelopVH, Draft, EdgeView, Ellipsoid, Face, FaceView, Faces, Glue, Hole, Intersect, Join,
+                    DevelopV, DevelopVH, Draft, EdgeView, Ellipsoid, Face, FaceView, Faces, Glue, Hole, Imprint, Intersect, Join,
                     LinearPattern, MergeFaces, MultiSections, Normal, Pad, Pocket, Shape, Projection, Ratio,
                     RemoveFaces, Revolve, RevolvedCut, Shell, SolidView, Sphere, StackedPrisms, Subtract, Sweep,
                     SweptCut, ThickSurface, Thickness, Torus, Unify, VertexView, Vertices, Wedge, Wires)
@@ -41,7 +41,7 @@ for _sized in (Shape, SolidView, FaceView, EdgeView, VertexView):
 
 __all__ = ["Angle", "Assembly", "Auto", "Blend", "Box", "CircularPattern", "CloseSurface", "Coincident", "Compound", "Concentric", "Cone", "Constraint", "Contact", "Cylinder", "Develop",
            "DevelopH", "DevelopHV", "DevelopV", "DevelopVH", "Distance", "Draft", "EdgeView", "Ellipsoid", "Face", "FaceView",
-           "Faces", "Fix", "FixX", "FixY", "FixZ", "FromBrep", "FromIges", "FromOCC", "FromStep", "Glue", "Hole", "Instance", "Intersect", "Join",
+           "Faces", "Fix", "FixX", "FixY", "FixZ", "FromBrep", "FromIges", "FromOCC", "FromStep", "Glue", "Hole", "Imprint", "Instance", "Intersect", "Join",
            "LinearPattern", "measurements", "MergeFaces", "MultiSections", "Normal", "Opposite", "Orientation", "Pad", "Parallel", "Part", "Perpendicular", "Plot3d", "Pocket", "Projection", "Ratio", "RemoveFaces",
            "Revolve", "RevolvedCut", "Same", "Shell", "Shape", "SolidView", "Sphere", "StackedPrisms", "Subtract", "Sweep", "SweptCut",
            "ThickSurface", "Thickness", "Torus", "Unify", "VertexView", "Vertices", "Wedge", "Wires", "WriteBrep", "WriteHtml",

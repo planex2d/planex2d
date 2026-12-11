@@ -254,10 +254,12 @@ def check_crossed_tube(spec):
         return placed(tube, placement)
 
     part = built(make)
-    check_merged(part, part.mass, None, spec, refused=PINCHED)
+    check_merged(part, part.mass, None, spec, refused=PINCHED + LOOSE)
 
 
 PINCHED = ("meet only at points", "does not close on the surface")
+# a slot's cylinder tangent to the tube leaves OCC's section edges loose enough to blur the part's size
+LOOSE = ("too loose to check the merge",)
 
 
 @st.composite

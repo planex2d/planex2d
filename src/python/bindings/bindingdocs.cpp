@@ -402,7 +402,7 @@ const char *TrimDoc(const std::string &x) {
                "Point3 | None = None, keep_largest: bool = False, keep_smallest: bool = False, keep_left: bool = False, "
                "keep_right: bool = False) -> Shape\n\n"
                "Cuts every face and wire by the cutter and keeps the pieces the one option given chooses.\n\n"
-               "What the cutter does not separate stays as it is.\n\n"
+               "What the cutter does not separate stays as it is; where it separates nothing, a warning says so.\n\n"
                "Args:\n" + cutterArg +
                "    keep_closest_to: keeps the piece closest to this point (a face piece by its center, a wire piece by "
                "itself), (h, v) or (x, y, z).\n"
@@ -426,7 +426,7 @@ const char *SplitDoc(const std::string &x) {
     return Doc("Split(cutter: " + cutterType + ", /) -> list[Shape]\n\n"
                "Cuts every face and wire by the cutter into one Shape per piece.\n\n"
                "What the cutter does not separate stays as it is; the pieces keep the face's properties, the new edges "
-               "the cutter's.\n\n"
+               "the cutter's. Where the cutter separates nothing, a warning says so.\n\n"
                "Args:\n" + cutterArg + "\n"
                "Raises:\n"
                "    TypeError: the cutter has the wrong form.\n\n"

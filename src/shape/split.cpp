@@ -199,10 +199,12 @@ namespace planex2d {
 
     ShapeList SplitShape(const Shape &s, const Wire &cutter) {
         ShapeList out;
+        bool cut = false;
         for (const Face &f : s.Faces()) {
             FaceSplit split = SplitFace(f, cutter);
             if (split.pieces.empty())
                 out.emplace_back(f);
+            cut = cut || !split.pieces.empty();
             for (size_t k = 0; k < split.pieces.size(); ++k)
                 out.emplace_back(Face(UnionOfPieces(split, {k}), f.Props()));
         }
@@ -210,9 +212,12 @@ namespace planex2d {
             WireSplit split = SplitWire(w, cutter);
             if (split.runs.empty())
                 out.push_back(Shape(s.Axes(), {}, {w}));
+            cut = cut || !split.runs.empty();
             for (size_t k = 0; k < split.runs.size(); ++k)
                 out.push_back(Shape(s.Axes(), {}, {split.Run(k)}));
         }
+        if (!cut)
+            Warning() << "Split: the cutter separates nothing; the shape comes back as it is";
         for (Shape &piece : out) {
             piece.Edges().AssignIds(true);
             piece.Edges().ClearVertexIds();
@@ -224,8 +229,10 @@ namespace planex2d {
     Shape TrimmedShape(const Shape &s, const Wire &cutter, const TrimRule &r) {
         FaceList faces;
         WireList wires;
+        bool cut = false;
         for (const Face &f : s.Faces()) {
             std::optional<Wire> t = TrimmedFace(f, cutter, r);
+            cut = cut || t.has_value();
             faces.push_back(t ? Face(std::move(*t), f.Props()) : f);
         }
         const bool side = r.kind == TrimRule::KeepLeft || r.kind == TrimRule::KeepRight;
@@ -233,8 +240,11 @@ namespace planex2d {
             throw std::invalid_argument("Trim(...): keep_left and keep_right apply to faces");
         for (const Wire &w : s.WireParts()) {
             std::optional<Wire> t = side ? std::nullopt : TrimmedWire(w, cutter, r);
+            cut = cut || t.has_value();
             wires.push_back(t ? std::move(*t) : w);
         }
+        if (!cut)
+            Warning() << "Trim: the cutter separates nothing; the shape comes back as it is";
         Shape trimmed(s.Axes(), faces, wires);
         trimmed.Ids() = s.Ids();
         trimmed.Edges().AssignIds(true);

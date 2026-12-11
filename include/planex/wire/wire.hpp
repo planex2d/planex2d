@@ -333,6 +333,7 @@ namespace planex2d {
             }
             std::vector<size_t> SplitCircles(const std::vector<std::vector<Vertex>> &at, double tol);
             void SplitAt(const std::vector<std::vector<Vertex>> &at, double tol);
+            void CutAtCorners(std::vector<Vertex> corners, double tol);
             std::vector<size_t> HalveClosedSplines(const std::vector<bool> &which);
             // owners below faceOwners are faces, the others wires
             void SetOwners(std::vector<uint32_t> o, uint32_t faces = 1) {

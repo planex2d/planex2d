@@ -41,6 +41,8 @@
 #include "planex/integrations/netgenocc/compound.hpp"
 #include "planex/integrations/netgenocc/joined.hpp"
 #include "planex/integrations/netgenocc/occprops.hpp"
+#include "planex/integrations/netgenocc/pairfilter.hpp"
+#include "planex/integrations/netgenocc/presplit.hpp"
 
 namespace planex2d {
 
@@ -57,11 +59,54 @@ namespace planex2d {
         gp_Pnt StartOf(const TopoDS_Edge &e) { return BRep_Tool::Pnt(TopExp::FirstVertex(e, true)); }
         gp_Pnt EndOf(const TopoDS_Edge &e) { return BRep_Tool::Pnt(TopExp::LastVertex(e, true)); }
 
-        void AddWithPieces(BRepAlgoAPI_Splitter &split, const TopoDS_Shape &s, TopTools_IndexedMapOfShape &into) {
-            if (split.Modified(s).IsEmpty())
+        void AddWithPieces(const ThroughPreSplit<BRepAlgoAPI_Splitter> &split, const TopoDS_Shape &s, TopTools_IndexedMapOfShape &into) {
+            const TopTools_ListOfShape pieces = split.Modified(s);
+            if (pieces.IsEmpty())
                 into.Add(s);
-            for (const TopoDS_Shape &piece : split.Modified(s))
+            for (const TopoDS_Shape &piece : pieces)
                 into.Add(piece);
+        }
+
+        struct OutlineCut {
+            TopoDS_Shape result;
+            TopTools_IndexedMapOfShape cuts, boundary, poles;
+        };
+
+        // the pre-split builds a lone face's border anew, with no history to it
+        void AddBorders(OutlineCut &cut) {
+            TopTools_IndexedDataMapOfShapeListOfShape owners;
+            TopExp::MapShapesAndUniqueAncestors(cut.result, TopAbs_EDGE, TopAbs_FACE, owners);
+            for (TopExp_Explorer f(cut.result, TopAbs_FACE); f.More(); f.Next())
+                for (TopExp_Explorer e(f.Current(), TopAbs_EDGE); e.More(); e.Next()) {
+                    const TopoDS_Edge &edge = TopoDS::Edge(e.Current());
+                    if (edge.Orientation() != TopAbs_INTERNAL && owners.FindFromKey(edge).Extent() == 1 && !BRep_Tool::IsClosed(edge, TopoDS::Face(f.Current())))
+                        (BRep_Tool::Degenerated(edge) ? cut.poles : cut.boundary).Add(edge);
+                }
+        }
+
+        OutlineCut CutAlong(const TopoDS_Face &givenFace, const TopoDS_Shape &givenOutline, const std::string &call) {
+            return WithPreSplitOrWhole([&](bool presplit) {
+                const std::vector<TopoDS_Shape> both = CopiedForOCC({givenFace, givenOutline});
+                const TopoDS_Face face = TopoDS::Face(both[0]);
+                TopTools_ListOfShape arguments, tools;
+                arguments.Append(face);
+                for (TopExp_Explorer e(both[1], TopAbs_EDGE); e.More(); e.Next())
+                    tools.Append(e.Current());
+                const PreSplitParts preSplit = presplit ? PreSplitTogether(arguments, tools) : PreSplitParts();
+                const OCCOperation<BRepAlgoAPI_Splitter> made = OCCOperation<BRepAlgoAPI_Splitter>::Of(arguments, tools, preSplit.planeOf, true);
+                BRepAlgoAPI_Splitter &split = *made.op;
+                split.SetArguments(arguments);
+                split.SetTools(tools);
+                split.Build();
+                if (!split.IsDone() || split.HasErrors())
+                    throw std::runtime_error(call + ": OCC could not split the face along the outline");
+                const ThroughPreSplit<BRepAlgoAPI_Splitter> history(preSplit.images, split);
+                OutlineCut out{split.Shape(), {}, {}, {}};
+                for (TopExp_Explorer e(both[1], TopAbs_EDGE); e.More(); e.Next())
+                    AddWithPieces(history, e.Current(), out.cuts);
+                AddBorders(out);
+                return out;
+            });
         }
 
         std::vector<LoopEdge> Chained(const std::vector<BoundaryPiece> &pieces, double tol, const std::string &call) {
@@ -183,29 +228,14 @@ namespace planex2d {
     // sphere) has only its poles to start from
     std::vector<TopoDS_Face> InsideOutlines(const TopoDS_Face &face, const TopoDS_Shape &outline, const std::string &call,
                                             const std::string &argument) {
-        TopTools_ListOfShape arguments, tools;
-        arguments.Append(face);
-        for (TopExp_Explorer e(outline, TopAbs_EDGE); e.More(); e.Next())
-            tools.Append(e.Current());
-        if (tools.IsEmpty())
+        if (!TopExp_Explorer(outline, TopAbs_EDGE).More())
             throw std::invalid_argument(call + "(" + argument + "): the outline has no edges");
-        BRepAlgoAPI_Splitter split;
-        split.SetArguments(arguments);
-        split.SetTools(tools);
-        split.Build();
-        if (!split.IsDone() || split.HasErrors())
-            throw std::runtime_error(call + ": OCC could not split the face along the outline");
-        TopTools_IndexedMapOfShape cuts, boundary, poles;
-        for (const TopoDS_Shape &e : tools)
-            AddWithPieces(split, e, cuts);
-        for (TopExp_Explorer e(face, TopAbs_EDGE); e.More(); e.Next())
-            if (const TopoDS_Edge &edge = TopoDS::Edge(e.Current()); !BRep_Tool::IsClosed(edge, face))
-                AddWithPieces(split, edge, BRep_Tool::Degenerated(edge) ? poles : boundary);
-        const TopTools_IndexedMapOfShape &outer = boundary.IsEmpty() ? poles : boundary;
+        const OutlineCut split = CutAlong(face, outline, call);
+        const TopTools_IndexedMapOfShape &cuts = split.cuts, &outer = split.boundary.IsEmpty() ? split.poles : split.boundary;
         TopTools_IndexedDataMapOfShapeListOfShape owners;
-        TopExp::MapShapesAndAncestors(split.Shape(), TopAbs_EDGE, TopAbs_FACE, owners);
+        TopExp::MapShapesAndAncestors(split.result, TopAbs_EDGE, TopAbs_FACE, owners);
         TopTools_IndexedMapOfShape pieces;
-        TopExp::MapShapes(split.Shape(), TopAbs_FACE, pieces);
+        TopExp::MapShapes(split.result, TopAbs_FACE, pieces);
         std::map<int, int> depth;
         std::vector<int> next;
         for (int k = 1; k <= pieces.Extent(); ++k)

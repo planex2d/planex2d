@@ -7,6 +7,7 @@
 #include <cmath>
 #include <limits>
 
+#include <BRepAdaptor_Curve.hxx>
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
 #include <Precision.hxx>
@@ -161,6 +162,39 @@ namespace planex2d {
                     return true;
                 }
 
+                // a part's fixed corner beside another part's fixed edge, farther than planex's tolerance but within OCC's reach,
+                // as two such corners: a boss's arc from OCC's splitter 1e-12 inside the cavity's circle kept the whole circle and
+                // made the boss's outline a hole touching it
+                bool IsAnyCornerBesideEdge(const std::vector<Wire> &regions) const {
+                    Wire edges(regions.front().Axes());
+                    std::vector<size_t> partOfEdge;
+                    for (size_t k = 0; k < regions.size(); ++k)
+                        for (const Edge &e : regions[k])
+                            if (FixedEdges::FixedIndexOf(e)) {
+                                edges.Add(e);
+                                partOfEdge.push_back(partOf[k]);
+                            }
+                    if (edges.Size() == 0)
+                        return false;
+                    Grid edgeGrid = edges.EdgeGrid();
+                    std::vector<uint32_t> nearby;
+                    for (size_t k = 0; k < regions.size(); ++k)
+                        for (const Edge &e : regions[k]) {
+                            if (!FixedEdges::FixedIndexOf(e))
+                                continue;
+                            for (const Vertex &p : {StartOf(e), EndOf(e)}) {
+                                const double r = ReachOf(e, p);
+                                nearby.clear();
+                                edgeGrid.InBox(BBox::Of(p, p).Grown(r), nearby);
+                                for (uint32_t j : nearby)
+                                    if (partOfEdge[j] != partOf[k])
+                                        if (const double d = Distance(p, edges[j]); d > exact && d <= r)
+                                            return true;
+                            }
+                        }
+                    return false;
+                }
+
                 void MoveLooseCorners(std::vector<Wire> &regions) {
                     for (size_t k = 0; k < regions.size(); ++k) {
                         const size_t part = partOf[k];
@@ -231,7 +265,7 @@ namespace planex2d {
         GapCloser closer(fixed, partOf, parts.size(), gap, inLengths);
         if (!closer.CoverWithGrid(regions))
             return true;
-        if (!closer.MoveFixedCorners(regions))
+        if (!closer.MoveFixedCorners(regions) || (inLengths && closer.IsAnyCornerBesideEdge(regions)))
             return false;
         closer.MoveLooseCorners(regions);
         closer.SnapOntoNear(regions);
@@ -254,6 +288,7 @@ namespace planex2d {
                     fixedOfRaw.push_back(*k);
                 }
         const double tol = raw.Tol();
+        cornerTol = tol;
         Grid grid = raw.EdgeGrid();
         piecesOf.assign(fixed.size(), {});
         std::vector<uint32_t> nearby;
@@ -281,8 +316,24 @@ namespace planex2d {
 
     // the part's corner at p: the first part's own there, a later one taken in its place, the own's tolerance grown to cover
     // them both
+    // a corner the glue moved by a rounding (a cut line passing next to it: up to 2e-13 seen) is found within the glued
+    // edges' own tolerance; distinct points of the geometry lie far more than that apart
+    std::map<std::pair<double, double>, TopoDS_Vertex>::const_iterator FixedEdges::CornerNear(const Vertex &p) const {
+        const auto exact = cornerAt.find(KeyOf2D(p));
+        if (exact != cornerAt.end())
+            return exact;
+        auto best = cornerAt.end();
+        double nearest = cornerTol;
+        for (auto it = cornerAt.begin(); it != cornerAt.end(); ++it)
+            if (const double d = Norm(Vertex{it->first.first, it->first.second} - p); d <= nearest) {
+                nearest = d;
+                best = it;
+            }
+        return best;
+    }
+
     bool FixedEdges::TakeCorner(size_t part, const TopoDS_Vertex &corner, const Vertex &p) {
-        const auto it = cornerAt.find(KeyOf2D(p));
+        const auto it = CornerNear(p);
         if (it == cornerAt.end()) {
             double nearest = std::numeric_limits<double>::infinity();
             for (const auto &[key, v] : cornerAt)
@@ -308,12 +359,13 @@ namespace planex2d {
         return true;
     }
 
-    // f's own corners are the ones the pieces take at its ends
+    // f's own corners are the ones the pieces take at its ends, found as `TakeCorner` found them, a rounding off allowed (by
+    // exact key a map lookup threw on 4 fuzz seeds)
     bool FixedEdges::HasOwnEnds(const Fixed &f) const {
         TopoDS_Vertex a, b;
         TopExp::Vertices(f.edge, a, b);
-        const TopoDS_Shape *ca = own.Seek(cornerAt.at(KeyOf2D(f.start)).Oriented(TopAbs_FORWARD));
-        const TopoDS_Shape *cb = own.Seek(cornerAt.at(KeyOf2D(f.end)).Oriented(TopAbs_FORWARD));
+        const TopoDS_Shape *ca = own.Seek(CornerNear(f.start)->second.Oriented(TopAbs_FORWARD));
+        const TopoDS_Shape *cb = own.Seek(CornerNear(f.end)->second.Oriented(TopAbs_FORWARD));
         return ca && cb && ((ca->IsSame(a) && cb->IsSame(b)) || (ca->IsSame(b) && cb->IsSame(a)));
     }
 
@@ -347,6 +399,8 @@ namespace planex2d {
 
     // the fixed edge f cut: the chain of its pieces from its start to its end (a whole circle's round to its one corner);
     // none where they do not run so
+    // the part's edge's ends come from its reading, its pieces' from the glue: they meet within the glued edges' own
+    // tolerance (2.4e-13 apart seen, fuzz seeds 5, 3, 4, 41, 139, 25, 31, 39), as its corners do (`CornerNear`)
     std::optional<TopoDS_Compound> FixedEdges::ChainOf(const Fixed &f, std::vector<size_t> pieces) const {
         BRep_Builder builder;
         TopoDS_Compound chain;
@@ -354,37 +408,59 @@ namespace planex2d {
         Vertex at = f.start;
         // a closed f starts and ends at one corner: of the two pieces there, the one that runs from it as f runs
         const auto IsAway = [&](size_t i) {
-            const bool forward = endsOf[i].first == at;
+            const bool forward = endsOf[i].first.IsClose(at, cornerTol);
             const auto &[x, against] = edgeOf[i];
-            return (forward || endsOf[i].second == at) && (f.start != f.end || chain.NbChildren() > 0 || (forward != against) == IsSameSense(x, f.edge));
+            return (forward || endsOf[i].second.IsClose(at, cornerTol)) && (f.start != f.end || chain.NbChildren() > 0 || (forward != against) == IsSameSense(x, f.edge));
         };
         while (!pieces.empty()) {
             auto next = std::find_if(pieces.begin(), pieces.end(), IsAway);
             if (next == pieces.end())
                 return std::nullopt;
-            const bool forward = endsOf[*next].first == at;
+            const bool forward = endsOf[*next].first.IsClose(at, cornerTol);
             const auto &[x, against] = edgeOf[*next];
             builder.Add(chain, x.Oriented(forward != against ? TopAbs_FORWARD : TopAbs_REVERSED));
             at = forward ? endsOf[*next].second : endsOf[*next].first;
             pieces.erase(next);
         }
-        if (at != f.end)
+        if (!at.IsClose(f.end, cornerTol))
             return std::nullopt;
         return chain;
+    }
+
+    // two parts' free-form edges in one place (the boundary of one rounding through two Booleans) each sit on their own
+    // part's curved face within its tolerance only: the first's taken by the other leaves that face invalid
+    bool FixedEdges::IsSharingAFreeFormEdge() const {
+        for (size_t k = 0; k < fixed.size(); ++k)
+            for (size_t m = k + 1; m < fixed.size(); ++m) {
+                if (fixed[k].part == fixed[m].part || piecesOf[k].size() != 1 || piecesOf[m].size() != 1 ||
+                    !edgeOf[piecesOf[k][0]].first.IsSame(edgeOf[piecesOf[m][0]].first))
+                    continue;
+                const GeomAbs_CurveType kind = BRepAdaptor_Curve(fixed[k].edge).GetType();
+                if (kind != GeomAbs_Line && kind != GeomAbs_Circle)
+                    return true;
+            }
+        return false;
     }
 
     // a fixed edge that comes back whole is the first such part's own, taken by the pieces and the
     // other parts alike; one cut is replaced by the chain of its pieces, a whole circle too (the curves its curved faces then
     // need are added and walked into place, AlignAddedCurves); none where a corner or an edge does not come back
     bool FixedEdges::TakeFixed() {
+        if (IsSharingAFreeFormEdge()) {
+            PreSplitCounted().why = "two parts' free-form edges in one place" + where;
+            return false;
+        }
         for (const Fixed &f : fixed)
             if (!TakeCorner(f.part, TopExp::FirstVertex(f.edge), f.start) || !TakeCorner(f.part, TopExp::LastVertex(f.edge), f.end))
                 return false;
         for (size_t k = 0; k < fixed.size(); ++k) {
             const Fixed &f = fixed[k];
             const std::vector<size_t> &pieces = piecesOf[k];
-            if (pieces.size() == 1 && ((endsOf[pieces[0]].first == f.start && endsOf[pieces[0]].second == f.end) ||
-                                       (endsOf[pieces[0]].first == f.end && endsOf[pieces[0]].second == f.start))) {
+            const auto IsWhole = [&](const std::pair<Vertex, Vertex> &e) {
+                return (e.first.IsClose(f.start, cornerTol) && e.second.IsClose(f.end, cornerTol)) ||
+                       (e.first.IsClose(f.end, cornerTol) && e.second.IsClose(f.start, cornerTol));
+            };
+            if (pieces.size() == 1 && IsWhole(endsOf[pieces[0]])) {
                 TakeWhole(f, edgeOf[pieces[0]].first);
                 continue;
             }

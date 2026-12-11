@@ -113,9 +113,9 @@ def restore_px_config():
 
 
 @pytest.fixture(autouse=True)
-def pre_split_parts_checked(request):
-    """in the px3 tests and their fuzz, OCC's full check of every part a pre-split step changes: a part left invalid that
-    the step's own check let through raises there"""
+def occ_full_checks(request):
+    """in the px3 tests and their fuzz, OCC's full check of every part a pre-split step changes, of every slab-built
+    result and of every rounding (self-interference, 5 s budget): a result the own checks let through raises there"""
     try:
         from planex._planex import _px3
     except ImportError:
@@ -123,8 +123,12 @@ def pre_split_parts_checked(request):
         return
     on = request.node.path.name.startswith(("test_px3", "test_fuzz_px3"))
     _px3._PreSplitCheckParts(on)
+    _px3._SlabCheckFull(on)
+    _px3._RoundingCheckFull(on)
     yield
     _px3._PreSplitCheckParts(False)
+    _px3._SlabCheckFull(False)
+    _px3._RoundingCheckFull(False)
 
 
 @pytest.fixture

@@ -46,6 +46,7 @@
 
 #ifdef PLANEX_THREADS
 #include <taskflow/algorithm/for_each.hpp>
+#include <taskflow/core/task_group.hpp>
 #include <taskflow/taskflow.hpp>
 #endif
 
@@ -73,34 +74,6 @@ namespace planex2d {
 
     namespace {
 
-        // the warnings of one task held while it runs
-        struct HeldWarnings {
-            explicit HeldWarnings(std::vector<std::string> &texts) { heldWarnings = &texts; }
-            ~HeldWarnings() { heldWarnings = nullptr; }
-        };
-
-        // f(k) for each k < n on planex's threads where it runs on them and is not on one of them already, else in order; the
-        // tasks' warnings passed on afterwards, in the order of k
-        template <class F>
-        void ForEachIndex(size_t n, F f) {
-#ifdef PLANEX_THREADS
-            if (n >= 2 && Executor().num_workers() >= 2 && Executor().this_worker_id() < 0) {
-                std::vector<std::vector<std::string>> held(n);
-                tf::Taskflow flow;
-                flow.for_each_index(size_t{0}, n, size_t{1}, [&](size_t k) {
-                    const HeldWarnings hold(held[k]);
-                    f(k);
-                });
-                Executor().run(flow).get();
-                for (const std::vector<std::string> &texts : held)
-                    for (const std::string &text : texts)
-                        Warning() << text;
-                return;
-            }
-#endif
-            for (size_t k = 0; k < n; ++k)
-                f(k);
-        }
 
         // either side; a tilt of the normal by an angle a moves a point at distance S by about a * S
         bool IsOnPlane(const TopoDS_Face &face, const gp_Pln &own, const gp_Pln &plane, double size, double tol) {
@@ -114,11 +87,21 @@ namespace planex2d {
 
         // either side; maps: where each face's (u, v) lie in the first's, none for a free-form face lying on the first's analytic
         // surface
+        bool IsInPlane(const TopoDS_Edge &e, const gp_Pln &plane, double q) {
+            TopoDS_Vertex a, b;
+            TopExp::Vertices(e, a, b);
+            double f, l;
+            const Handle(Geom_Curve) c = BRep_Tool::Curve(e, f, l);
+            return !c.IsNull() && plane.Distance(BRep_Tool::Pnt(a)) <= q && plane.Distance(BRep_Tool::Pnt(b)) <= q &&
+                   plane.Distance(c->Value(0.5 * (f + l))) <= q;
+        }
+
         struct OnSurface {
             TopoDS_Face first;
             std::optional<gp_Pln> plane;
             FacesOfParts faces;
             std::vector<std::optional<UVMap>> maps;
+            CurvesOfParts curves;
 
             bool HasSeveralParts() const {
                 for (const auto &f : faces)
@@ -126,12 +109,27 @@ namespace planex2d {
                         return true;
                 return false;
             }
-            // a face whose edges the step replaced is a new face
-            void Follow(const std::vector<Handle(BRepTools_History)> &histories) {
-                for (auto &[part, face] : faces)
-                    if (const TopTools_ListOfShape &m = histories[part]->Modified(face); !m.IsEmpty())
-                        face = TopoDS::Face(m.First().Oriented(face.Orientation()));
-                first = faces.front().second;
+            // faces of several parts that meet there (their boxes within q): elsewhere nothing splits, and the parts were rebuilt
+            // for nothing (the pads' sides on a row's planes)
+            bool HasPartsMeeting(double q) const {
+                std::vector<Bnd_Box> boxes(faces.size());
+                for (size_t i = 0; i < faces.size(); ++i) {
+                    BRepBndLib::Add(faces[i].second, boxes[i]);
+                    boxes[i].Enlarge(q);
+                }
+                for (size_t i = 0; i < faces.size(); ++i)
+                    for (size_t j = i + 1; j < faces.size(); ++j)
+                        if (faces[i].first != faces[j].first && !boxes[i].IsOut(boxes[j]))
+                            return true;
+                for (const auto &[part, edge] : curves) {
+                    Bnd_Box box;
+                    BRepBndLib::Add(edge, box);
+                    box.Enlarge(q);
+                    for (size_t i = 0; i < faces.size(); ++i)
+                        if (faces[i].first != part && !boxes[i].IsOut(box))
+                            return true;
+                }
+                return false;
             }
         };
 
@@ -198,7 +196,22 @@ namespace planex2d {
                 }
             }
             JoinAnalyticSurfaces(surfaces, firstOf, tol);
-            std::erase_if(surfaces, [](const OnSurface &o) { return !o.HasSeveralParts(); });
+            for (size_t i = 0; i < parts.size(); ++i) {
+                if (TopExp_Explorer(parts[i], TopAbs_FACE).More())
+                    continue;
+                TopTools_IndexedMapOfShape edges;
+                TopExp::MapShapes(parts[i], TopAbs_EDGE, edges);
+                for (int k = 1; k <= edges.Extent(); ++k) {
+                    const TopoDS_Edge &e = TopoDS::Edge(edges(k));
+                    for (size_t n = 0; n < surfaces.size(); ++n)
+                        if (surfaces[n].plane ? IsInPlane(e, *surfaces[n].plane, tol)
+                                              : IsAnalytic(*firstOf[n]) && !CurveOnAnalytic(e, *firstOf[n], std::max(tol, BRep_Tool::Tolerance(e))).IsNull()) {
+                            surfaces[n].curves.emplace_back(i, e);
+                            break;
+                        }
+                }
+            }
+            std::erase_if(surfaces, [&](const OnSurface &o) { return !o.HasPartsMeeting(tol); });
             return surfaces;
         }
 
@@ -219,48 +232,6 @@ namespace planex2d {
             return std::adjacent_find(corners.begin(), corners.end()) != corners.end();
         }
 
-        // the glued edges cut at the fixed corners inside them, so that each part's corner comes back: coincident circles
-        // become one in the glue, keeping one part's start (a circle's start is no corner of its own, so a circle is cut at
-        // every fixed corner on it, its start among them, once another lies on it)
-        void CutAtCorners(Wire &w, std::vector<Vertex> corners, double tol) {
-            std::ranges::sort(corners, [](const Vertex &a, const Vertex &b) { return a.x < b.x || (a.x == b.x && a.y < b.y); });
-            corners.erase(std::unique(corners.begin(), corners.end()), corners.end());
-            Grid grid = Grid::Of(corners, tol);
-            std::vector<uint32_t> nearby;
-            std::vector<std::vector<Vertex>> at(w.Size());
-            for (size_t i = 0; i < w.Size(); ++i) {
-                nearby.clear();
-                grid.InBox(BoxOf(w[i]).Grown(tol), nearby);
-                std::visit([&](const auto &e) {
-                    using E = std::decay_t<decltype(e)>;
-                    if constexpr (IsCircle<E>) {
-                        bool isApart = false;
-                        for (uint32_t k : nearby)
-                            if (e.OnCarrier(corners[k], tol)) {
-                                at[i].push_back(corners[k]);
-                                isApart = isApart || !corners[k].IsClose(e.Start(), tol);
-                            }
-                        if (!isApart)
-                            at[i].clear();
-                    } else if constexpr (!std::is_same_v<E, Spline>) {
-                        for (uint32_t k : nearby)
-                            if (e.Locate(corners[k], tol) == Location::Inside)
-                                at[i].push_back(corners[k]);
-                    }
-                }, w[i]);
-            }
-            w.SplitAt(at, tol);
-        }
-
-        bool IsInPlane(const TopoDS_Edge &e, const gp_Pln &plane, double q) {
-            TopoDS_Vertex a, b;
-            TopExp::Vertices(e, a, b);
-            double f, l;
-            const Handle(Geom_Curve) c = BRep_Tool::Curve(e, f, l);
-            return !c.IsNull() && plane.Distance(BRep_Tool::Pnt(a)) <= q && plane.Distance(BRep_Tool::Pnt(b)) <= q &&
-                   plane.Distance(c->Value(0.5 * (f + l))) <= q;
-        }
-
         // a piece rebuilt with the parts' own edges is a new face: netgen's properties go with it (its id comes from the face it
         // replaces, through the history)
         void CarryProperties(const TopoDS_Shape &from, const TopoDS_Shape &to) {
@@ -275,11 +246,14 @@ namespace planex2d {
         class PlaneSplit {
             private:
                 const std::vector<TopoDS_Shape> &parts;
+                const std::vector<AncestorMaps> &ancestors;
                 gp_Pln plane;
                 double q;
+                bool isThinKept;
                 AxisSystem axes;
                 FixedEdges book;
                 std::vector<Wire> regions;
+                std::vector<Wire> curves;
 
                 // a face off the plane holds e, or an edge off the plane holds one of its corners
                 bool IsFixed(const TopoDS_Edge &e, const TopTools_IndexedDataMapOfShapeListOfShape &facesOf, const TopTools_MapOfShape &onPlane,
@@ -309,12 +283,6 @@ namespace planex2d {
                     std::vector<TopTools_MapOfShape> onPlane(parts.size());
                     for (const auto &[part, face] : on.faces)
                         onPlane[part].Add(face);
-                    std::vector<TopTools_IndexedDataMapOfShapeListOfShape> facesOf(parts.size()), edgesOf(parts.size());
-                    for (size_t i = 0; i < parts.size(); ++i)
-                        if (!onPlane[i].IsEmpty()) {
-                            TopExp::MapShapesAndUniqueAncestors(parts[i], TopAbs_EDGE, TopAbs_FACE, facesOf[i]);
-                            TopExp::MapShapesAndUniqueAncestors(parts[i], TopAbs_VERTEX, TopAbs_EDGE, edgesOf[i]);
-                        }
                     std::vector<FaceRead> read(on.faces.size(), FaceRead{Wire(axes), {}, {}, {}});
                     ForEachIndex(on.faces.size(), [&](size_t k) {
                         const auto &[i, face] = on.faces[k];
@@ -325,7 +293,7 @@ namespace planex2d {
                             return;
                         }
                         for (const TopoDS_Edge &e : read[k].sources)
-                            read[k].isFixed.push_back(IsFixed(e, facesOf[i], onPlane[i], edgesOf[i]));
+                            read[k].isFixed.push_back(IsFixed(e, ancestors[i].facesOf, onPlane[i], ancestors[i].edgesOf));
                     });
                     for (size_t k = 0; k < read.size(); ++k) {
                         if (!read[k].refused.empty()) {
@@ -336,6 +304,24 @@ namespace planex2d {
                     }
                     regions.assign(read.size(), Wire(axes));
                     ForEachIndex(read.size(), [&](size_t k) { regions[k] = InitialClean(read[k].outline); });
+                    // the curves projected side by side (their splines' fits most of the imprint: the docs' rod eye, 0.60
+                    // of 0.68 s), tagged in order
+                    std::vector<EdgeList> projected(on.curves.size());
+                    ForEachIndex(on.curves.size(), [&](size_t k) {
+                        const TopoDS_Edge forward = TopoDS::Edge(on.curves[k].second.Oriented(TopAbs_FORWARD));
+                        projected[k] = ProjectEdge(forward, axes, PropertiesOf(forward)).edges;
+                    });
+                    for (size_t k = 0; k < on.curves.size(); ++k) {
+                        const auto &[part, edge] = on.curves[k];
+                        const TopoDS_Edge forward = TopoDS::Edge(edge.Oriented(TopAbs_FORWARD));
+                        Wire w(axes);
+                        for (Edge &e : projected[k])
+                            w.Add(std::move(e));
+                        if (w.Size() == 0)
+                            continue;
+                        book.Tag(part, w, std::vector<TopoDS_Edge>(w.Size(), forward), std::vector<bool>(w.Size(), true));
+                        curves.push_back(std::move(w));
+                    }
                     return true;
                 }
 
@@ -368,18 +354,39 @@ namespace planex2d {
                     ShapeList flats;
                     for (size_t k = on.faces.size(); k-- > 0;)
                         flats.emplace_back(regions[k], PropertiesOf(on.faces[k].second));
+                    for (const Wire &w : curves)
+                        flats.emplace_back(axes, FaceList{}, WireList{w});
                     Shape glued = Glue(flats);
                     std::vector<Vertex> corners;
                     for (const FixedEdges::Fixed &f : book.fixed) {
                         corners.push_back(f.start);
                         corners.push_back(f.end);
                     }
-                    CutAtCorners(glued.Edges(), std::move(corners), glued.Edges().Tol());
+                    const std::vector<Vertex> fixedCorners = corners;
+                    // each part's corner comes back: coincident circles become one in the glue, keeping one part's start
+                    glued.Edges().CutAtCorners(std::move(corners), glued.Edges().Tol());
+                    // OCC makes no edge shorter than its precision (it takes its two ends for one point): named here, not thrown
+                    // by OCC's edge builder in the export
+                    for (const Edge &e : glued.Edges()) {
+                        const double length = LengthOf(e);
+                        if (length > Precision::Confusion())
+                            continue;
+                        bool isAtCorner = false;
+                        for (const Vertex &c : fixedCorners)
+                            isAtCorner = isAtCorner || StartOf(e).IsClose(c, Precision::Confusion()) || EndOf(e).IsClose(c, Precision::Confusion());
+                        const Vector3 at = axes.ToXYZ(StartOf(e));
+                        PreSplitCounted().why = "an edge shorter than OCC's precision, " + NumberText(length, 3) + " long" +
+                                                (isAtCorner ? ", at a part's corner" : ", between cuts") + " at " +
+                                                PointText(gp_Pnt(at.x, at.y, at.z));
+                        return std::nullopt;
+                    }
                     // a piece thinner than OCC's precision (two parts' curves near tangent crossing twice: a loft's sections are
                     // circles only within its approximation) is one OCC cannot hold apart: the plane is left to OCC, as corners
-                    // apart within its reach are
+                    // apart within its reach are. A face split alone keeps it: the geometry's own piece stays, and the check of
+                    // the whole result decides (a cut along a cap's rim at a tiny angle, 1.1e-7 off it at most: fuzz seeds
+                    // 4015, 6045)
                     for (const Face &piece : glued.Faces()) {
-                        if (2.0 * std::abs(piece.Edges().Area()) <= Precision::Confusion() * piece.Edges().Length()) {
+                        if (!isThinKept && 2.0 * std::abs(piece.Edges().Area()) <= Precision::Confusion() * piece.Edges().Length()) {
                             PreSplitCounted().why = "a piece thinner than OCC's precision";
                             return std::nullopt;
                         }
@@ -400,7 +407,7 @@ namespace planex2d {
                     for (const TopoDS_Shape &part : ToOCCParts(glued, ArcFit{}, SplineFit{},
                                                                Cleanup{.remove_edges_smaller = 0.0, .close_gaps_smaller = 0.0, .remove_free_edges = false,
                                                                        .merge_collinear_closer = 0.0},
-                                                               false, &edgeOf))
+                                                               true, &edgeOf))
                         for (TopExp_Explorer f(part, TopAbs_FACE); f.More(); f.Next())
                             caps.push_back(TopoDS::Face(f.Current()));
                     if (edgeOf.size() != glued.Edges().Size()) {
@@ -477,26 +484,35 @@ namespace planex2d {
                 }
 
             public:
-                PlaneSplit(const std::vector<TopoDS_Shape> &parts, const gp_Pln &plane, double q)
-                    : parts(parts), plane(plane), q(q),
+                PlaneSplit(const std::vector<TopoDS_Shape> &parts, const std::vector<AncestorMaps> &ancestors, const gp_Pln &plane, double q,
+                           bool isThinKept)
+                    : parts(parts), ancestors(ancestors), plane(plane), q(q), isThinKept(isThinKept),
                       axes(AxesAlong(Vector3Of(OriginOf(plane)), Vector3Of(plane.Axis().Direction().XYZ()))),
                       book(parts, " in the plane of normal " + PointText(gp_Pnt(plane.Axis().Direction().XYZ()))) {}
 
-                std::optional<std::vector<PreSplitSwap>> Swaps(const OnSurface &on, size_t &pieces) {
+                // step: the stage it is in, for the reason where OCC throws
+                std::optional<std::vector<PreSplitSwap>> Swaps(const OnSurface &on, size_t &pieces, const char *&step) {
+                    step = "glue";
                     const std::optional<Shape> glued = GluedOutlines(on);
                     if (!glued)
                         return std::nullopt;
+                    step = "export";
                     const std::optional<std::vector<TopoDS_Face>> caps = Exported(*glued);
                     if (!caps)
                         return std::nullopt;
-                    book.Sources(glued->Edges(), regions);
+                    std::vector<Wire> read = regions;
+                    read.insert(read.end(), curves.begin(), curves.end());
+                    step = "copies of the parts' edges";
+                    book.Sources(glued->Edges(), read);
                     if (!book.TakeFixed())
                         return std::nullopt;
                     book.KeepCurvesOfCutEdges();
+                    step = "rebuild";
                     const std::vector<TopoDS_Shape> rebuilt = Rebuilt(*caps);
                     std::vector<PreSplitSwap> swaps = std::move(book.swaps);
                     for (size_t k = 0; k < book.toRebuild.size(); ++k)
                         swaps.push_back({book.toRebuild[k].part, book.toRebuild[k].from, rebuilt[caps->size() + k]});
+                    step = "pieces";
                     const std::optional<std::vector<TopoDS_Compound>> inside = PiecesInFaces(on, *glued, *caps, rebuilt);
                     if (!inside)
                         return std::nullopt;
@@ -595,26 +611,29 @@ namespace planex2d {
             return part;
         }
 
+        struct Reshaped {
+            std::vector<TopoDS_Shape> parts;
+            std::vector<Handle(BRepTools_History)> histories;
+            // what each part's solids became; each part's faces the step rebuilt and what each became
+            std::vector<Handle(BRepTools_History)> ofSolids;
+            std::vector<std::vector<TopoDS_Shape>> touched, rebuilt;
+        };
+
         // a step's histories as one: what each solid, face, edge and corner of a changed part became, a compound (a face's
-        // pieces, an edge's chain) by what it holds, nothing where it was removed; a shape parts share, as the first part's
-        TopTools_DataMapOfShapeListOfShape StepOf(const std::vector<TopoDS_Shape> &before, const std::vector<TopoDS_Shape> &after,
-                                                  const std::vector<Handle(BRepTools_History)> &histories) {
+        // pieces, an edge's chain) by what it holds, nothing where it was removed; a shape parts share, as the first part's.
+        // Of a part rebuilt by faces only those faces and their edges and corners can have changed, and its solids
+        TopTools_DataMapOfShapeListOfShape StepOf(const std::vector<TopoDS_Shape> &before, const std::vector<AncestorMaps> &ancestors, const Reshaped &after) {
             TopTools_DataMapOfShapeListOfShape step;
-            for (size_t i = 0; i < before.size(); ++i) {
-                if (after[i].IsSame(before[i]))
-                    continue;
-                TopTools_IndexedMapOfShape shapes;
-                for (TopAbs_ShapeEnum kind : {TopAbs_SOLID, TopAbs_FACE, TopAbs_EDGE, TopAbs_VERTEX})
-                    TopExp::MapShapes(before[i], kind, shapes);
+            const auto Take = [&](const TopTools_IndexedMapOfShape &shapes, const Handle(BRepTools_History) &history) {
                 for (int k = 1; k <= shapes.Extent(); ++k) {
                     if (step.IsBound(shapes(k)))
                         continue;
                     TopTools_ListOfShape now;
-                    if (histories[i]->IsRemoved(shapes(k))) {
+                    if (history->IsRemoved(shapes(k))) {
                         step.Bind(shapes(k), now);
                         continue;
                     }
-                    for (const TopoDS_Shape &x : histories[i]->Modified(shapes(k))) {
+                    for (const TopoDS_Shape &x : history->Modified(shapes(k))) {
                         if (x.ShapeType() != TopAbs_COMPOUND)
                             now.Append(x);
                         else
@@ -624,27 +643,60 @@ namespace planex2d {
                     if (!now.IsEmpty())
                         step.Bind(shapes(k), now);
                 }
+            };
+            for (size_t i = 0; i < before.size(); ++i) {
+                if (after.parts[i].IsSame(before[i]))
+                    continue;
+                TopTools_IndexedMapOfShape shapes;
+                if (!ancestors[i].byFaces) {
+                    for (TopAbs_ShapeEnum kind : {TopAbs_SOLID, TopAbs_FACE, TopAbs_EDGE, TopAbs_VERTEX})
+                        TopExp::MapShapes(before[i], kind, shapes);
+                    Take(shapes, after.histories[i]);
+                    continue;
+                }
+                TopExp::MapShapes(before[i], TopAbs_SOLID, shapes);
+                Take(shapes, after.ofSolids[i]);
+                shapes.Clear();
+                for (const TopoDS_Shape &f : after.touched[i])
+                    for (TopAbs_ShapeEnum kind : {TopAbs_FACE, TopAbs_EDGE, TopAbs_VERTEX})
+                        TopExp::MapShapes(f, kind, shapes);
+                Take(shapes, after.histories[i]);
             }
             return step;
         }
 
-        void Follow(TopTools_DataMapOfShapeListOfShape &images, const TopTools_DataMapOfShapeListOfShape &step) {
-            for (TopTools_DataMapOfShapeListOfShape::Iterator it(images); it.More(); it.Next()) {
-                bool changed = false;
-                for (const TopoDS_Shape &m : it.Value())
-                    changed = changed || step.IsBound(m);
-                if (!changed)
-                    continue;
+        // only the images the step changed, found through what each shape now is an image of (originsOf)
+        void Follow(TopTools_DataMapOfShapeListOfShape &images, TopTools_DataMapOfShapeListOfShape &originsOf, const TopTools_DataMapOfShapeListOfShape &step) {
+            TopTools_IndexedMapOfShape changed;
+            for (TopTools_DataMapOfShapeListOfShape::Iterator it(step); it.More(); it.Next())
+                if (const TopTools_ListOfShape *of = originsOf.Seek(it.Key()))
+                    for (const TopoDS_Shape &o : *of)
+                        changed.Add(o);
+            for (int k = 1; k <= changed.Extent(); ++k) {
+                TopTools_ListOfShape &now = images.ChangeFind(changed(k));
                 TopTools_ListOfShape next;
-                for (const TopoDS_Shape &m : it.Value()) {
-                    const TopTools_ListOfShape *now = step.Seek(m);
-                    if (!now)
+                for (const TopoDS_Shape &m : now) {
+                    TopTools_ListOfShape &of = originsOf.ChangeFind(m);
+                    for (TopTools_ListIteratorOfListOfShape o(of); o.More(); o.Next())
+                        if (o.Value().IsSame(changed(k))) {
+                            of.Remove(o);
+                            break;
+                        }
+                    if (of.IsEmpty())
+                        originsOf.UnBind(m);
+                    const TopTools_ListOfShape *by = step.Seek(m);
+                    if (!by)
                         next.Append(m);
                     else
-                        for (const TopoDS_Shape &x : *now)
+                        for (const TopoDS_Shape &x : *by)
                             next.Append(x);
                 }
-                it.ChangeValue() = next;
+                for (const TopoDS_Shape &m : next) {
+                    if (!originsOf.IsBound(m))
+                        originsOf.Bind(m, TopTools_ListOfShape());
+                    originsOf.ChangeFind(m).Append(changed(k));
+                }
+                now = next;
             }
         }
 
@@ -656,19 +708,59 @@ namespace planex2d {
             return std::nullopt;
         }
 
-        // OCC's check of each face a step made (a face whose edges it replaced is a new one too), with the curves added that
-        // curved faces need, and each part's closed shells still closed: the whole part's check took 14 ms a step on a plate
-        // with 100 holes
-        bool IsEachChangedPartSound(const std::vector<TopoDS_Shape> &after, const std::vector<TopoDS_Shape> &before) {
-            for (size_t i = 0; i < after.size(); ++i) {
-                if (after[i].IsSame(before[i]))
+        void MapPart(const TopoDS_Shape &to, TopAbs_ShapeEnum kind, TopTools_MapOfShape &into) {
+            for (TopExp_Explorer x(to, kind); x.More(); x.Next())
+                into.Add(x.Current());
+        }
+
+        // a planar face that only took other parts' edges in place of its own: those edges' curves on its plane, within their
+        // tolerance (its pcurves are the projections)
+        bool AreTakenEdgesOnPlane(const TopoDS_Face &f, const gp_Pln &plane, const TopTools_MapOfShape &taken) {
+            for (TopExp_Explorer e(f, TopAbs_EDGE); e.More(); e.Next()) {
+                if (!taken.Contains(e.Current()))
                     continue;
-                if (IsEachShellClosed(before[i]) && !IsEachShellClosed(after[i]))
+                const TopoDS_Edge &edge = TopoDS::Edge(e.Current());
+                const BRepAdaptor_Curve c(edge);
+                const double tol = BRep_Tool::Tolerance(edge);
+                for (int k = 0; k <= 8; ++k)
+                    if (plane.Distance(c.Value(c.FirstParameter() + 0.125 * k * (c.LastParameter() - c.FirstParameter()))) > tol)
+                        return false;
+            }
+            return true;
+        }
+
+        // OCC's check of each piece the step cut on its surface (with the curves added that curved faces need); of a planar
+        // face off it that only took other parts' edges or corners, those edges on its plane: checked whole, a board's top
+        // with hundreds of holes was checked at every hole's step, most of the pre-split's time. Each part closed as read
+        // still closed (a step that opens one is refused, so wasClosed holds throughout)
+        bool IsEachChangedPartSound(const Reshaped &after, const std::vector<TopoDS_Shape> &before, const std::vector<AncestorMaps> &ancestors,
+                                    const std::vector<PreSplitSwap> &swaps, const std::vector<bool> &wasClosed) {
+            TopTools_MapOfShape pieces, taken;
+            for (const PreSplitSwap &w : swaps)
+                if (w.from.ShapeType() == TopAbs_FACE)
+                    MapPart(w.to, TopAbs_FACE, pieces);
+                else
+                    MapPart(w.to, TopAbs_EDGE, taken);
+            const auto IsSound = [&](const TopoDS_Face &f) {
+                const std::optional<gp_Pln> plane = pieces.Contains(f) ? std::nullopt : FlatPlaneOf(f);
+                return plane ? AreTakenEdgesOnPlane(f, *plane, taken) : BRepCheck_Analyzer(WithCurvesOnFaces(f)).IsValid();
+            };
+            for (size_t i = 0; i < after.parts.size(); ++i) {
+                if (after.parts[i].IsSame(before[i]))
+                    continue;
+                if (wasClosed[i] && !IsEachShellClosed(after.parts[i]))
                     return false;
+                if (ancestors[i].byFaces) {
+                    for (const TopoDS_Shape &r : after.rebuilt[i])
+                        for (TopExp_Explorer x(r, TopAbs_FACE); x.More(); x.Next())
+                            if (!ancestors[i].faces.Contains(x.Current()) && !IsSound(TopoDS::Face(x.Current())))
+                                return false;
+                    continue;
+                }
                 TopTools_IndexedMapOfShape old;
                 TopExp::MapShapes(before[i], TopAbs_FACE, old);
-                for (TopExp_Explorer f(after[i], TopAbs_FACE); f.More(); f.Next())
-                    if (!old.Contains(f.Current()) && !BRepCheck_Analyzer(WithCurvesOnFaces(f.Current())).IsValid())
+                for (TopExp_Explorer x(after.parts[i], TopAbs_FACE); x.More(); x.Next())
+                    if (!old.Contains(x.Current()) && !IsSound(TopoDS::Face(x.Current())))
                         return false;
             }
             return true;
@@ -687,36 +779,129 @@ namespace planex2d {
             return images;
         }
 
-        std::optional<std::vector<PreSplitSwap>> SwapsOn(const OnSurface &on, const std::vector<TopoDS_Shape> &parts, double q, PreSplitCounts &counts) {
+        std::optional<std::vector<PreSplitSwap>> SwapsOn(const OnSurface &on, const std::vector<TopoDS_Shape> &parts, const std::vector<AncestorMaps> &ancestors,
+                                                         double q, bool isThinKept, PreSplitCounts &counts) {
             // OCC's builders refuse what planex hands them now and then (an edge below OCC's precision): that surface is
             // left to OCC, the Boolean goes on
+            const char *step = "split";
             try {
-                return on.plane ? PlaneSplit(parts, *on.plane, q).Swaps(on, counts.pieces) : CurvedSwaps(parts, on.faces, on.maps, q, counts.pieces);
+                return on.plane ? PlaneSplit(parts, ancestors, *on.plane, q, isThinKept).Swaps(on, counts.pieces, step)
+                                : CurvedSwaps(parts, ancestors, on.faces, on.maps, on.curves, q, counts.pieces);
             } catch (const Standard_Failure &x) {
-                counts.why = std::string("OCC refused a piece: ") + typeid(x).name() + " " + x.GetMessageString();
+                const TopExp_Explorer corner(on.first, TopAbs_VERTEX);
+                counts.why = std::string("OCC refused a piece ") + (on.plane ? std::string("on a plane, in its ") + step : std::string("on a curved surface")) +
+                             " (its face at " + PointText(BRep_Tool::Pnt(TopoDS::Vertex(corner.Current()))) + "): " + typeid(x).name() + " " +
+                             x.GetMessageString();
             } catch (const std::exception &x) {
                 counts.why = std::string("planex could not split the surface: ") + x.what();
             }
             return std::nullopt;
         }
 
-        struct Reshaped {
-            std::vector<TopoDS_Shape> parts;
-            std::vector<Handle(BRepTools_History)> histories;
-        };
-
-        Reshaped ReshapedBy(const std::vector<TopoDS_Shape> &parts, const std::vector<PreSplitSwap> &swaps) {
-            std::vector<Handle(BRepTools_ReShape)> reshapes;
-            for (size_t i = 0; i < parts.size(); ++i)
-                reshapes.push_back(new BRepTools_ReShape);
-            for (const PreSplitSwap &s : swaps)
+        // only the parts the step changes are rebuilt, and of a part rebuilt by faces only the faces holding what it swaps,
+        // then put in place of the old ones: OCC's reshape of a whole part walks every face, edge and corner of it. One reshape
+        // rebuilds all of a part's faces, so faces that shared an edge share its new one
+        Reshaped ReshapedBy(const std::vector<TopoDS_Shape> &parts, const std::vector<AncestorMaps> &ancestors, const std::vector<PreSplitSwap> &swaps) {
+            std::vector<Handle(BRepTools_ReShape)> reshapes(parts.size());
+            std::vector<TopTools_IndexedMapOfShape> touched(parts.size());
+            for (const PreSplitSwap &s : swaps) {
+                if (reshapes[s.part].IsNull())
+                    reshapes[s.part] = new BRepTools_ReShape;
                 reshapes[s.part]->Replace(s.from, s.to);
-            Reshaped out{parts, {}};
+                if (ancestors[s.part].byFaces)
+                    ancestors[s.part].FacesHolding(s.from, touched[s.part]);
+            }
+            Reshaped out{parts, {}, {}, std::vector<std::vector<TopoDS_Shape>>(parts.size()), std::vector<std::vector<TopoDS_Shape>>(parts.size())};
             for (size_t i = 0; i < parts.size(); ++i) {
-                out.parts[i] = reshapes[i]->Apply(parts[i]);
-                out.histories.push_back(reshapes[i]->History());
+                Handle(BRepTools_ReShape) intoPart = new BRepTools_ReShape;
+                if (!reshapes[i].IsNull() && !ancestors[i].byFaces) {
+                    out.parts[i] = reshapes[i]->Apply(parts[i]);
+                    for (TopExp_Explorer f(parts[i], TopAbs_FACE); f.More(); f.Next())
+                        out.touched[i].push_back(f.Current());
+                } else if (!reshapes[i].IsNull()) {
+                    for (int k = 1; k <= touched[i].Extent(); ++k) {
+                        out.touched[i].push_back(touched[i](k));
+                        out.rebuilt[i].push_back(reshapes[i]->Apply(touched[i](k)));
+                        if (out.rebuilt[i].back().IsNull())
+                            intoPart->Remove(touched[i](k));
+                        else
+                            intoPart->Replace(touched[i](k), out.rebuilt[i].back());
+                    }
+                    out.parts[i] = intoPart->Apply(parts[i], TopAbs_FACE);
+                }
+                out.histories.push_back(reshapes[i].IsNull() ? Handle(BRepTools_History)(new BRepTools_History) : reshapes[i]->History());
+                out.ofSolids.push_back(intoPart->History());
             }
             return out;
+        }
+
+        // where each face of the surfaces is: its surface and its place among that surface's faces; the faces of the surfaces
+        // still to split that a step rebuilt follow it
+        class SurfaceSlots {
+            private:
+                TopTools_DataMapOfShapeInteger slotsOf;
+                std::vector<std::vector<std::pair<size_t, size_t>>> slots;
+
+                void Bind(const TopoDS_Shape &face, std::pair<size_t, size_t> slot) {
+                    if (const int *k = slotsOf.Seek(face)) {
+                        slots[(size_t)*k].push_back(slot);
+                        return;
+                    }
+                    slotsOf.Bind(face, (int)slots.size());
+                    slots.push_back({slot});
+                }
+
+            public:
+                explicit SurfaceSlots(const std::vector<OnSurface> &surfaces) {
+                    for (size_t m = 0; m < surfaces.size(); ++m)
+                        for (size_t j = 0; j < surfaces[m].faces.size(); ++j)
+                            Bind(surfaces[m].faces[j].second, {m, j});
+                }
+
+                // a face whose edges the step replaced is a new face
+                void Follow(std::vector<OnSurface> &surfaces, size_t done, const Reshaped &after) {
+                    for (size_t i = 0; i < after.touched.size(); ++i)
+                        for (const TopoDS_Shape &f : after.touched[i]) {
+                            const int *k = slotsOf.Seek(f);
+                            if (!k)
+                                continue;
+                            const std::vector<std::pair<size_t, size_t>> at = slots[(size_t)*k];
+                            for (const auto &[m, j] : at) {
+                                auto &[part, face] = surfaces[m].faces[j];
+                                if (m <= done || part != i)
+                                    continue;
+                                const TopTools_ListOfShape &now = after.histories[i]->Modified(face);
+                                if (now.IsEmpty())
+                                    continue;
+                                face = TopoDS::Face(now.First().Oriented(face.Orientation()));
+                                if (j == 0)
+                                    surfaces[m].first = face;
+                                Bind(face, {m, j});
+                            }
+                        }
+                }
+        };
+
+        // the faces lying on the planes the pre-split split, taken once all surfaces are done (a later surface's step may have
+        // replaced a piece)
+        TopTools_DataMapOfShapeInteger PlaneOfEachFace(const std::vector<TopoDS_Shape> &parts, const std::vector<gp_Pln> &planes, double size,
+                                                       double q) {
+            TopTools_DataMapOfShapeInteger planeOf;
+            if (planes.empty())
+                return planeOf;
+            for (const TopoDS_Shape &part : parts)
+                for (TopExp_Explorer f(part, TopAbs_FACE); f.More(); f.Next()) {
+                    const TopoDS_Face &face = TopoDS::Face(f.Current());
+                    const std::optional<gp_Pln> own = FlatPlaneOf(face);
+                    if (!own)
+                        continue;
+                    for (size_t n = 0; n < planes.size(); ++n)
+                        if (IsOnPlane(face, *own, planes[n], size, q)) {
+                            planeOf.Bind(face, (int)n);
+                            break;
+                        }
+                }
+            return planeOf;
         }
 
         double LargestCoordinate(const std::vector<TopoDS_Shape> &parts) {
@@ -807,14 +992,164 @@ namespace planex2d {
         return copy;
     }
 
+    namespace {
+
+        void RemoveOnce(TopTools_ListOfShape &list, const TopoDS_Shape &s) {
+            for (TopTools_ListIteratorOfListOfShape it(list); it.More(); it.Next())
+                if (it.Value().IsSame(s)) {
+                    list.Remove(it);
+                    return;
+                }
+        }
+
+        void AddOnce(TopTools_ListOfShape &list, const TopoDS_Shape &s) {
+            for (const TopoDS_Shape &x : list)
+                if (x.IsSame(s))
+                    return;
+            list.Append(s);
+        }
+
+        void BindOne(TopTools_IndexedDataMapOfShapeListOfShape &map, const TopoDS_Shape &key, const TopoDS_Shape &value) {
+            TopTools_ListOfShape one;
+            one.Append(value);
+            map.Add(key, one);
+        }
+
+    }
+
+    void AncestorMaps::Map(const TopoDS_Shape &part) {
+        facesOf.Clear();
+        edgesOf.Clear();
+        faces.Clear();
+        TopExp::MapShapesAndUniqueAncestors(part, TopAbs_EDGE, TopAbs_FACE, facesOf);
+        TopExp::MapShapesAndUniqueAncestors(part, TopAbs_VERTEX, TopAbs_EDGE, edgesOf);
+        for (TopExp_Explorer f(part, TopAbs_FACE); f.More(); f.Next())
+            faces.Add(f.Current());
+        byFaces = !faces.IsEmpty();
+        for (int k = 1; k <= facesOf.Extent() && byFaces; ++k)
+            byFaces = !facesOf(k).IsEmpty();
+        for (int k = 1; k <= edgesOf.Extent() && byFaces; ++k)
+            byFaces = !edgesOf(k).IsEmpty();
+    }
+
+    void AncestorMaps::FacesHolding(const TopoDS_Shape &s, TopTools_IndexedMapOfShape &into) const {
+        if (s.ShapeType() == TopAbs_FACE) {
+            into.Add(s);
+            return;
+        }
+        if (s.ShapeType() == TopAbs_EDGE) {
+            for (const TopoDS_Shape &f : facesOf.FindFromKey(s))
+                into.Add(f);
+            return;
+        }
+        for (const TopoDS_Shape &e : edgesOf.FindFromKey(s))
+            for (const TopoDS_Shape &f : facesOf.FindFromKey(e))
+                into.Add(f);
+    }
+
+    void AncestorMaps::Drop(const TopoDS_Shape &face) {
+        faces.Remove(face);
+        TopTools_IndexedMapOfShape edges;
+        TopExp::MapShapes(face, TopAbs_EDGE, edges);
+        for (int k = 1; k <= edges.Extent(); ++k) {
+            TopTools_ListOfShape &holders = facesOf.ChangeFromKey(edges(k));
+            RemoveOnce(holders, face);
+            if (!holders.IsEmpty())
+                continue;
+            TopTools_IndexedMapOfShape corners;
+            TopExp::MapShapes(edges(k), TopAbs_VERTEX, corners);
+            for (int c = 1; c <= corners.Extent(); ++c) {
+                TopTools_ListOfShape &ofCorner = edgesOf.ChangeFromKey(corners(c));
+                RemoveOnce(ofCorner, edges(k));
+                if (ofCorner.IsEmpty())
+                    edgesOf.RemoveKey(corners(c));
+            }
+            facesOf.RemoveKey(edges(k));
+        }
+    }
+
+    void AncestorMaps::Add(const TopoDS_Shape &face) {
+        faces.Add(face);
+        TopTools_IndexedMapOfShape edges;
+        TopExp::MapShapes(face, TopAbs_EDGE, edges);
+        for (int k = 1; k <= edges.Extent(); ++k) {
+            if (TopTools_ListOfShape *holders = facesOf.ChangeSeek(edges(k))) {
+                AddOnce(*holders, face);
+                continue;
+            }
+            BindOne(facesOf, edges(k), face);
+            TopTools_IndexedMapOfShape corners;
+            TopExp::MapShapes(edges(k), TopAbs_VERTEX, corners);
+            for (int c = 1; c <= corners.Extent(); ++c)
+                if (TopTools_ListOfShape *ofCorner = edgesOf.ChangeSeek(corners(c)))
+                    ofCorner->Append(edges(k));
+                else
+                    BindOne(edgesOf, corners(c), edges(k));
+        }
+    }
+
+    void AncestorMaps::Replace(const std::vector<TopoDS_Shape> &old, const std::vector<TopoDS_Shape> &now) {
+        for (const TopoDS_Shape &f : old)
+            Drop(f);
+        for (const TopoDS_Shape &s : now)
+            for (TopExp_Explorer f(s, TopAbs_FACE); f.More(); f.Next())
+                Add(f.Current());
+    }
+
     double SecondsSince(std::chrono::steady_clock::time_point since) {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - since).count();
     }
 
-    // each thread its own: Split and Trim run without Python's lock
+    namespace {
+
+        thread_local PreSplitCounts *heldCounts = nullptr;
+
+        struct HeldCounts {
+            PreSplitCounts *before;
+
+            explicit HeldCounts(PreSplitCounts &counts) : before(heldCounts) { heldCounts = &counts; }
+            ~HeldCounts() { heldCounts = before; }
+        };
+
+    }
+
+    // each thread its own: Split and Trim run without Python's lock; a task of `ForEachIndex` its own
     PreSplitCounts &PreSplitCounted() {
         thread_local PreSplitCounts counts;
-        return counts;
+        return heldCounts ? *heldCounts : counts;
+    }
+
+    void ForEachIndexOf(size_t n, void (*f)(void *, size_t), void *of) {
+#ifdef PLANEX_THREADS
+        if (n >= 2 && Executor().num_workers() >= 2) {
+            std::vector<std::vector<std::string>> held(n);
+            std::vector<PreSplitCounts> counts(n);
+            const auto task = [&](size_t k) {
+                const HeldWarnings holdWarnings(held[k]);
+                const HeldCounts holdCounts(counts[k]);
+                f(of, k);
+            };
+            if (Executor().this_worker_id() < 0) {
+                tf::Taskflow flow;
+                flow.for_each_index(size_t{0}, n, size_t{1}, task);
+                Executor().run(flow).get();
+            } else {
+                tf::TaskGroup group = Executor().task_group();
+                for (size_t k = 0; k < n; ++k)
+                    group.silent_async([&task, k] { task(k); });
+                group.corun();
+            }
+            PreSplitCounts &into = PreSplitCounted();
+            for (size_t k = 0; k < n; ++k) {
+                for (const std::string &text : held[k])
+                    Warning() << text;
+                into.Add(counts[k]);
+            }
+            return;
+        }
+#endif
+        for (size_t k = 0; k < n; ++k)
+            f(of, k);
     }
 
     bool &PreSplitCurvedSurfaces() {
@@ -846,13 +1181,13 @@ namespace planex2d {
                 counts.why = std::string("the pre-split failed: ") + x.what();
             }
             counts.CountLeftToOCC();
-            return {parts, SelfImagesOf(parts)};
+            return {parts, SelfImagesOf(parts), {}};
         }
 
     }
 
     // each list given back in its order
-    TopTools_DataMapOfShapeListOfShape PreSplitTogether(TopTools_ListOfShape &objects, TopTools_ListOfShape &tools) {
+    PreSplitParts PreSplitTogether(TopTools_ListOfShape &objects, TopTools_ListOfShape &tools) {
         std::vector<TopoDS_Shape> all;
         for (const TopoDS_Shape &s : objects)
             all.push_back(s);
@@ -864,7 +1199,7 @@ namespace planex2d {
         tools.Clear();
         for (size_t k = 0; k < split.parts.size(); ++k)
             (k < n ? objects : tools).Append(split.parts[k]);
-        return std::move(split.images);
+        return split;
     }
 
     // coordinates one rounding apart share a cell of q, distinct points of the geometry are far more than this apart (as in
@@ -875,25 +1210,35 @@ namespace planex2d {
         PreSplitCounts &counts = PreSplitCounted();
         const auto start = std::chrono::steady_clock::now();
         TopTools_DataMapOfShapeListOfShape images = SelfImagesOf(parts);
+        TopTools_DataMapOfShapeListOfShape originsOf = images;
         const double size = LargestCoordinate(parts);
         const double q = 1e-9 * size;
         std::vector<TopoDS_Shape> out = parts;
+        std::vector<bool> isClosed;
+        for (const TopoDS_Shape &p : parts)
+            isClosed.push_back(IsEachShellClosed(p));
+        std::vector<gp_Pln> planes;
         auto t = std::chrono::steady_clock::now();
         std::vector<OnSurface> surfaces = SurfacesOf(out, size, q);
+        SurfaceSlots slots(surfaces);
+        std::vector<AncestorMaps> ancestors(parts.size());
+        for (size_t i = 0; i < parts.size(); ++i)
+            ancestors[i].Map(parts[i]);
         counts.surfacesSeconds += SecondsSince(t);
         for (size_t n = 0; n < surfaces.size(); ++n) {
             const OnSurface *next = &surfaces[n];
             t = std::chrono::steady_clock::now();
-            const std::optional<std::vector<PreSplitSwap>> swaps = SwapsOn(*next, out, q, counts);
+            const std::optional<std::vector<PreSplitSwap>> swaps = SwapsOn(*next, out, ancestors, q, false, counts);
             counts.splitSeconds += SecondsSince(t);
             if (!swaps) {
                 counts.CountLeftToOCC();
                 continue;
             }
             t = std::chrono::steady_clock::now();
-            Reshaped after = ReshapedBy(out, *swaps);
+            Reshaped after = ReshapedBy(out, ancestors, *swaps);
+            counts.applySeconds += SecondsSince(t);
             // a curved surface's pieces are checked: a part they leave invalid keeps its faces for OCC
-            const bool isLeftValid = next->plane || IsEachChangedPartSound(after.parts, out);
+            const bool isLeftValid = next->plane || IsEachChangedPartSound(after, out, ancestors, *swaps, isClosed);
             // tests only: a part left invalid that the step lets through is the pre-split's fault (a plane's pieces are exact by
             // construction, a curved surface's new faces checked)
             if (isLeftValid && PreSplitCheckParts())
@@ -910,11 +1255,23 @@ namespace planex2d {
             }
             ++counts.planes;
             counts.faces += next->faces.size();
-            const TopTools_DataMapOfShapeListOfShape step = StepOf(out, after.parts, after.histories);
+            if (next->plane)
+                planes.push_back(*next->plane);
+            auto u = std::chrono::steady_clock::now();
+            const TopTools_DataMapOfShapeListOfShape step = StepOf(out, ancestors, after);
+            counts.stepSeconds += SecondsSince(u);
+            u = std::chrono::steady_clock::now();
+            Follow(images, originsOf, step);
+            slots.Follow(surfaces, n, after);
+            for (size_t i = 0; i < out.size(); ++i)
+                if (!after.parts[i].IsSame(out[i])) {
+                    if (ancestors[i].byFaces)
+                        ancestors[i].Replace(after.touched[i], after.rebuilt[i]);
+                    else
+                        ancestors[i].Map(after.parts[i]);
+                }
             out = std::move(after.parts);
-            Follow(images, step);
-            for (size_t m = n + 1; m < surfaces.size(); ++m)
-                surfaces[m].Follow(after.histories);
+            counts.followSeconds += SecondsSince(u);
             counts.reshapeSeconds += SecondsSince(t);
         }
         t = std::chrono::steady_clock::now();
@@ -922,6 +1279,33 @@ namespace planex2d {
             s = WithCurvesOnFaces(s);
         counts.curvesSeconds += SecondsSince(t);
         counts.seconds += SecondsSince(start);
-        return {out, images};
+        return {out, images, PlaneOfEachFace(out, planes, size, q)};
+    }
+
+    // one face and the curves on it straight into the plane or curved split: no grouping by surface (which drops a curve it
+    // cannot fit onto the surface), no reshape of parts and no part checks (OCC's Booleans need those, one face does not).
+    // The face's own part goes in whole: its edges the faces beside it hold are fixed, so their corners come back (a
+    // cylinder's cap alone joined its rim's arcs across the rim's corner at the seam, which the side's pieces keep: fuzz
+    // seed 2028)
+    std::optional<TopoDS_Shape> SplitFace(const TopoDS_Face &face, const TopoDS_Shape &part, const TopoDS_Compound &curves) {
+        const std::vector<TopoDS_Shape> parts{part, curves};
+        std::vector<AncestorMaps> ancestors(parts.size());
+        for (size_t i = 0; i < parts.size(); ++i)
+            ancestors[i].Map(parts[i]);
+        OnSurface on{face, FlatPlaneOf(face), {{0, face}}, {UVMap{}}, {}};
+        for (TopExp_Explorer e(curves, TopAbs_EDGE); e.More(); e.Next())
+            on.curves.emplace_back(1, TopoDS::Edge(e.Current()));
+        PreSplitCounts &counts = PreSplitCounted();
+        const std::optional<std::vector<PreSplitSwap>> swaps = SwapsOn(on, parts, ancestors, 1e-9 * LargestCoordinate(parts), true, counts);
+        if (!swaps) {
+            counts.CountLeftToOCC();
+            return std::nullopt;
+        }
+        for (const PreSplitSwap &s : *swaps)
+            if (s.part == 0 && s.from.IsSame(face)) {
+                const TopoDS_Shape pieces = WithCurvesOnFaces(s.to);
+                return face.Orientation() == TopAbs_REVERSED ? pieces.Reversed() : pieces;
+            }
+        return face;
     }
 }

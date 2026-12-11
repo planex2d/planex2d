@@ -138,7 +138,7 @@ def WriteBrep(obj: Face | Shape | Wire | Sketch | QuickSketch | Compound, path: 
 
 
 # id= is the id wrapper's (_ids.with_id), which names the result; declared here so that type checkers see it
-def FromOCC(source: Any, /, *, id: str | None = None) -> Shape | px3.Shape:
+def FromOCC(source: Any, /, *, merge_faces: bool | None = None, id: str | None = None) -> Shape | px3.Shape:
     """Reads netgen's OCC shape: a Shape on its plane if it lies in one plane, else a px3.Shape.
 
     A planar shape's faces come with their properties, glued as by px.Glue (an overlap becomes a face of its own); edges
@@ -148,8 +148,12 @@ def FromOCC(source: Any, /, *, id: str | None = None) -> Shape | px3.Shape:
 
     Args:
         source: netgen's OCC shape or a px3.Shape.
+        merge_faces: True merges the faces that lie on one surface and touch into one face, as px3.MergeFaces (a
+            px3.Shape given comes back as a new one); False keeps them as they are; None takes
+            px.config.merge_faces_on_import (False by default). A merge its check refuses keeps the faces, with a warning.
 
     Raises:
+        ImportError: merge_faces=True without planex2d-occ.
         TypeError: a file path; FromOCC reads netgen's objects.
 
     Examples:
@@ -161,10 +165,12 @@ def FromOCC(source: Any, /, *, id: str | None = None) -> Shape | px3.Shape:
     if isinstance(source, (str, os.PathLike)):
         raise TypeError("FromOCC: reads netgen's OCC objects; read a file with px.FromStep, px.FromBrep or px.FromIges")
     if not _occ.loaded:
+        if merge_faces:
+            _occ_needed("FromOCC with merge_faces=True")
         return px._FromOCC(source)
     from ._part import FromOCC as read
 
-    return read(source)
+    return read(source, merge_faces)
 
 
 def _reading(unit, scale, call):
@@ -224,9 +230,10 @@ def FromStep(path: str | os.PathLike, /, unit: float | Auto = Auto,
             raise
         planar = e
     try:
-        from ._part import _result
+        from ._part import _merging, _result
 
-        return _result(_through_occ(path, _step_occ_factor(text, given, factor), (".step", ".stp"), "STEP", id))
+        return _result(_through_occ(path, _step_occ_factor(text, given, factor), (".step", ".stp"), "STEP", id,
+                                    _merging(None, "FromStep")))
     except Exception:
         if isinstance(planar, _UnreadContent):
             raise
@@ -313,17 +320,18 @@ def FromBrep(path: str | os.PathLike, /, scale: float | Auto = Auto, *,
             raise
         planar = e
     try:
-        from ._part import _result
+        from ._part import _merging, _result
 
-        return _result(_through_occ(path, factor, (".brep",), "BREP", id))
+        return _result(_through_occ(path, factor, (".brep",), "BREP", id, _merging(None, "FromBrep")))
     except Exception:
         if isinstance(planar, _UnreadContent):
             raise
         raise planar from None
 
 
-def _through_occ(path, factor, extensions, kind, id):
-    """the file read by netgen's OCC, its numbers (millimetres for STEP and IGES) times factor: a px3.Shape"""
+def _through_occ(path, factor, extensions, kind, id, merging=None):
+    """the file read by netgen's OCC, its numbers (millimetres for STEP and IGES) times factor: a px3.Shape; with merging
+    (the reading call's name) its faces on one surface merged"""
     import shutil
     import tempfile
 
@@ -338,14 +346,14 @@ def _through_occ(path, factor, extensions, kind, id):
             copy = os.path.join(folder, "file" + extensions[0])
             shutil.copyfile(path, copy)
             shape = OCCGeometry(copy).shape
-    part = _wrap(shape, kind, id)
+    part = _wrap(shape, kind, id, merging)
     if factor != 1.0:
         part.Scale((0, 0, 0), factor, scale_maxh=True)
     return part
 
 
-def FromIges(path: str | os.PathLike, /, unit: float | Auto = Auto,
-             scale: float | Auto = Auto, *, id: str | None = None) -> Face | Shape | Wire | px3.Shape:
+def FromIges(path: str | os.PathLike, /, unit: float | Auto = Auto, scale: float | Auto = Auto, *,
+             merge_faces: bool | None = None, id: str | None = None) -> Face | Shape | Wire | px3.Shape:
     """Reads an IGES file through OCC (with planex2d-occ): a planex Shape if it lies in one plane, else a px3.Shape.
 
     netgen's OCC reads the file with its names. The coordinates come in meters, converted from the unit the file names,
@@ -355,6 +363,9 @@ def FromIges(path: str | os.PathLike, /, unit: float | Auto = Auto,
         path: the IGES file.
         unit: the length the file counts in; px.Auto takes the one it names.
         scale: what the file's numbers are multiplied by; px.Auto converts them from unit into meters, 1 keeps them.
+        merge_faces: True merges the faces that lie on one surface and touch into one face, as px3.MergeFaces (other CAD
+            often writes a face in pieces); False keeps them as read; None takes px.config.merge_faces_on_import (False by
+            default). A merge its check refuses keeps the faces as read, with a warning.
 
         id: the id of what it reads; through OCC the px3.Shape's id and the scope of its ids (IGES.1.Face.12, ...);
             default the format and a number, counted across the session.
@@ -372,9 +383,9 @@ def FromIges(path: str | os.PathLike, /, unit: float | Auto = Auto,
     given, factor = _reading(unit, scale, "FromIges")
     mm = _IgesMillimetresPerUnit(str(path))
     millimetres = factor if factor is not None else given if given is not None else mm * 1e-3
-    from ._part import _result
+    from ._part import _merging, _result
 
-    return _result(_through_occ(path, millimetres / mm, (".iges",), "IGES", id))
+    return _result(_through_occ(path, millimetres / mm, (".iges",), "IGES", id, _merging(merge_faces, "FromIges")))
 
 
 def WriteIges(obj: Face | Shape | Wire | Sketch | QuickSketch | Compound | px3.Shape, path: str | os.PathLike, /,

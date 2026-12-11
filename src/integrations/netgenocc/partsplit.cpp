@@ -5,7 +5,6 @@
 
 #include <cmath>
 #include <limits>
-#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -13,6 +12,8 @@
 #include <BRepBndLib.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepGProp_Face.hxx>
+#include <BRepTools_History.hxx>
+#include <BRepTools_ReShape.hxx>
 #include <BRep_Tool.hxx>
 #include <Bnd_Box.hxx>
 #include <ElSLib.hxx>
@@ -26,14 +27,13 @@
 #include <TopTools_ListOfShape.hxx>
 #include <TopoDS.hxx>
 
-#include "planex/core/config.hpp"
 #include "planex/core/disjointsets.hpp"
 #include "planex/integrations/netgenocc/booleans.hpp"
 #include "planex/integrations/netgenocc/convert.hpp"
 #include "planex/integrations/netgenocc/joined.hpp"
 #include "planex/integrations/netgenocc/measure.hpp"
 #include "planex/integrations/netgenocc/occprops.hpp"
-#include "planex/integrations/netgenocc/planarfaces.hpp"
+#include "planex/integrations/netgenocc/pairfilter.hpp"
 #include "planex/integrations/netgenocc/mergefaces.hpp"
 #include "planex/integrations/netgenocc/presplit.hpp"
 
@@ -48,14 +48,15 @@ namespace planex2d {
         struct Kinds {
             TopAbs_ShapeEnum piece;
             TopAbs_ShapeEnum border;
+            TopAbs_ShapeEnum split;
         };
 
         Kinds KindsOf(const TopoDS_Shape &part) {
             if (TopExp_Explorer(part, TopAbs_SOLID).More())
-                return {TopAbs_SOLID, TopAbs_FACE};
+                return {TopAbs_SOLID, TopAbs_FACE, TopAbs_FACE};
             if (TopExp_Explorer(part, TopAbs_FACE).More())
-                return {TopAbs_FACE, TopAbs_EDGE};
-            return {TopAbs_EDGE, TopAbs_VERTEX};
+                return {TopAbs_FACE, TopAbs_EDGE, TopAbs_FACE};
+            return {TopAbs_EDGE, TopAbs_VERTEX, TopAbs_EDGE};
         }
 
         std::vector<Group> Connected(const TopoDS_Shape &s, Kinds k, const TopTools_IndexedMapOfShape &cut) {
@@ -93,54 +94,6 @@ namespace planex2d {
             return out;
         }
 
-        struct PartCut {
-            Kinds kinds;
-            std::vector<Group> bodies;
-            std::vector<std::vector<Group>> pieces;
-            TopTools_IndexedMapOfShape borders;
-
-            bool Separates() const {
-                for (const std::vector<Group> &p : pieces)
-                    if (p.size() > 1)
-                        return true;
-                return false;
-            }
-        };
-
-        PartCut CutOf(const TopoDS_Shape &givenPart, const TopoDS_Shape &givenCutter) {
-            const std::vector<TopoDS_Shape> both = CopiedForOCC({givenPart, givenCutter});
-            const TopoDS_Shape &part = both[0], &cutter = both[1];
-            TopTools_ListOfShape arguments, tools;
-            arguments.Append(part);
-            tools.Append(cutter);
-            const TopTools_DataMapOfShapeListOfShape images = config::state->occ_fuse_pre_split ? PreSplitTogether(arguments, tools) : TopTools_DataMapOfShapeListOfShape();
-            const std::unique_ptr<BRepAlgoAPI_Splitter> made = IsPlanarFacesTrial() ? std::make_unique<WithPlanarFaces<BRepAlgoAPI_Splitter>>()
-                                                                                  : std::make_unique<BRepAlgoAPI_Splitter>();
-            BRepAlgoAPI_Splitter &split = *made;
-            split.SetArguments(arguments);
-            split.SetTools(tools);
-            split.SetRunParallel(true);
-            split.Build();
-            if (!split.IsDone())
-                throw std::runtime_error("OCC's split failed");
-            ThroughPreSplit<BRepAlgoAPI_Splitter> history(images, split);
-            PropagateProperties(history, part);
-            PropagateProperties(history, cutter);
-            PartCut c{KindsOf(part), {}, {}, CutBorders(history, part, cutter)};
-            c.bodies = Connected(part, c.kinds, TopTools_IndexedMapOfShape());
-            TopTools_DataMapOfShapeInteger bodyOf;
-            for (size_t b = 0; b < c.bodies.size(); ++b)
-                for (const TopoDS_Shape &s : c.bodies[b]) {
-                    bodyOf.Bind(s, (int)b);
-                    for (const TopoDS_Shape &m : history.Modified(s))
-                        bodyOf.Bind(m, (int)b);
-                }
-            c.pieces.resize(c.bodies.size());
-            for (Group &piece : Connected(split.Shape(), c.kinds, c.borders))
-                c.pieces[(size_t)bodyOf.Find(piece.front())].push_back(std::move(piece));
-            return c;
-        }
-
         TopoDS_Shape ShapeOf(const Group &g, TopAbs_ShapeEnum kind) {
             if (g.size() == 1)
                 return g.front();
@@ -149,6 +102,79 @@ namespace planex2d {
             if (kind == TopAbs_EDGE)
                 return JoinedEdges(g);
             return CompoundOf(g);
+        }
+
+        TopoDS_Shape WithoutSlits(const TopoDS_Shape &s, const TopTools_IndexedMapOfShape &borders) {
+            BRepTools_ReShape reshape;
+            for (TopExp_Explorer x(s, TopAbs_EDGE); x.More(); x.Next())
+                if (x.Current().Orientation() == TopAbs_INTERNAL && borders.Contains(x.Current()))
+                    reshape.Remove(x.Current());
+            const TopoDS_Shape out = reshape.Apply(s);
+            PropagateProperties(*reshape.History(), s);
+            return out;
+        }
+
+        struct PartCut {
+            Kinds kinds;
+            std::vector<Group> bodies;
+            std::vector<std::vector<Group>> pieces;
+            TopTools_IndexedMapOfShape borders;
+            bool byCurves;
+            bool splits;
+
+            bool Separates() const {
+                for (const std::vector<Group> &p : pieces)
+                    if (p.size() > 1)
+                        return true;
+                return false;
+            }
+            bool IsCut() const { return Separates() || (byCurves && splits); }
+            TopoDS_Shape Whole(size_t b) const {
+                Group all;
+                for (const Group &g : pieces[b])
+                    all.insert(all.end(), g.begin(), g.end());
+                return WithoutSlits(ShapeOf(all, kinds.piece), borders);
+            }
+            TopoDS_Shape Kept(size_t b) const { return byCurves ? Whole(b) : ShapeOf(bodies[b], kinds.piece); }
+            TopoDS_Shape Piece(const Group &g) const {
+                return byCurves ? WithoutSlits(ShapeOf(g, kinds.piece), borders) : FacesMerged(ShapeOf(g, kinds.piece));
+            }
+        };
+
+        PartCut CutOf(const TopoDS_Shape &givenPart, const TopoDS_Shape &givenCutter) {
+            return WithPreSplitOrWhole([&](bool split) {
+                const std::vector<TopoDS_Shape> both = CopiedForOCC({givenPart, givenCutter});
+                const TopoDS_Shape &part = both[0], &cutter = both[1];
+                TopTools_ListOfShape arguments, tools;
+                arguments.Append(part);
+                tools.Append(cutter);
+                const PreSplitParts preSplit = split ? PreSplitTogether(arguments, tools) : PreSplitParts();
+                const OCCOperation<BRepAlgoAPI_Splitter> made = OCCOperation<BRepAlgoAPI_Splitter>::Of(arguments, tools, preSplit.planeOf, true);
+                BRepAlgoAPI_Splitter &splitter = *made.op;
+                splitter.SetArguments(arguments);
+                splitter.SetTools(tools);
+                splitter.SetRunParallel(true);
+                splitter.Build();
+                if (!splitter.IsDone())
+                    throw std::runtime_error("OCC's split failed");
+                ThroughPreSplit<BRepAlgoAPI_Splitter> history(preSplit.images, splitter);
+                PropagateProperties(history, part);
+                PropagateProperties(history, cutter);
+                PartCut c{KindsOf(part), {}, {}, CutBorders(history, part, cutter), !TopExp_Explorer(cutter, TopAbs_FACE).More(), false};
+                c.splits = CountOf(splitter.Shape(), c.kinds.split) > CountOf(part, c.kinds.split);
+                c.bodies = Connected(part, c.kinds, TopTools_IndexedMapOfShape());
+                TopTools_DataMapOfShapeInteger bodyOf;
+                for (size_t b = 0; b < c.bodies.size(); ++b)
+                    for (const TopoDS_Shape &s : c.bodies[b]) {
+                        bodyOf.Bind(s, (int)b);
+                        for (const TopoDS_Shape &m : history.Modified(s))
+                            bodyOf.Bind(m, (int)b);
+                    }
+                c.pieces.resize(c.bodies.size());
+                for (Group &piece : Connected(splitter.Shape(), c.kinds, c.borders))
+                    c.pieces[(size_t)bodyOf.Find(piece.front())].push_back(std::move(piece));
+                return c;
+            });
         }
 
         // +1 on the side the cutter's normal points to, -1 on the other, from the face of the cutter nearest to p
@@ -239,33 +265,51 @@ namespace planex2d {
 
     std::vector<TopoDS_Shape> SplitPieces(const TopoDS_Shape &part, const TopoDS_Shape &cutter) {
         const PartCut c = CutOf(part, cutter);
-        if (!c.Separates())
+        if (!c.IsCut()) {
+            Warning() << "Split: the cutter separates nothing; the part comes back as it is";
             return {part};
+        }
         std::vector<TopoDS_Shape> out;
         for (size_t b = 0; b < c.bodies.size(); ++b) {
             if (c.pieces[b].size() < 2)
-                out.push_back(ShapeOf(c.bodies[b], c.kinds.piece));
+                out.push_back(c.Kept(b));
             else
                 for (const Group &piece : c.pieces[b])
-                    out.push_back(FacesMerged(ShapeOf(piece, c.kinds.piece)));
+                    out.push_back(c.Piece(piece));
         }
         return out;
     }
 
     TopoDS_Shape TrimmedPart(const TopoDS_Shape &part, const TopoDS_Shape &cutter, const PartRule &rule) {
         const PartCut c = CutOf(part, cutter);
-        if (!c.Separates())
+        if (!c.Separates()) {
+            Warning() << "Trim: the cutter separates nothing; the part comes back as it is";
             return part;
+        }
         std::vector<TopoDS_Shape> kept;
         for (size_t b = 0; b < c.bodies.size(); ++b) {
             if (c.pieces[b].size() < 2) {
-                kept.push_back(ShapeOf(c.bodies[b], c.kinds.piece));
+                kept.push_back(c.Kept(b));
                 continue;
             }
             for (size_t k : Chosen(c.pieces[b], c, cutter, rule))
-                kept.push_back(FacesMerged(ShapeOf(c.pieces[b][k], c.kinds.piece)));
+                kept.push_back(c.Piece(c.pieces[b][k]));
         }
         return kept.size() == 1 ? kept.front() : TopoDS_Shape(CompoundOf(kept));
+    }
+
+    TopoDS_Shape Imprinted(const TopoDS_Shape &part, const TopoDS_Shape &curves) {
+        if (TopExp_Explorer(curves, TopAbs_FACE).More())
+            throw std::invalid_argument("Imprint: the curves are edges or wires; a shape with faces cuts as Split's cutter");
+        const PartCut c = CutOf(part, curves);
+        if (!c.splits) {
+            Warning() << "Imprint: the curves split no face of the part; it comes back as it is";
+            return part;
+        }
+        std::vector<TopoDS_Shape> bodies;
+        for (size_t b = 0; b < c.bodies.size(); ++b)
+            bodies.push_back(c.Whole(b));
+        return bodies.size() == 1 ? bodies.front() : TopoDS_Shape(CompoundOf(bodies));
     }
 
 }

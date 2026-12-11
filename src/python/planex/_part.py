@@ -237,16 +237,25 @@ Shape.Plot3d = Plot3d
 Shape._repr_svg_ = _repr_svg_
 
 
-def _wrap(occ_shape: Any, kind: str = "OCC", id: str | None = None) -> Shape:
+def _wrap(occ_shape: Any, kind: str = "OCC", id: str | None = None, merging: str | None = None) -> Shape:
     """netgen's OCC shape (or a list of them) as a px3.Shape, its parts' properties read from netgen's table, numbered
-    under the reader's scope"""
-    return _m._Part(occ_shape, _scope(id, kind))
+    under the reader's scope; with merging (the reading call's name) its faces on one surface merged"""
+    scope = _scope(id, kind)
+    part = _m._Part(occ_shape, scope)
+    return part if merging is None else _m._MergedOnImport(part, scope, merging)
 
 
-def FromOCC(source: Any, /) -> Any:
+def _merging(merge_faces: bool | None, call: str) -> str | None:
+    """the reading call's name where it merges the faces it reads: merge_faces=, else px.config.merge_faces_on_import"""
+    return call if (px.config.merge_faces_on_import if merge_faces is None else merge_faces) else None
+
+
+def FromOCC(source: Any, /, merge_faces: bool | None = None) -> Any:
     """px.FromOCC with planex2d-occ: netgen's shape or a px3.Shape, a planex Shape if it lies in one plane"""
-    part = source if isinstance(source, Shape) else _wrap(source)
-    return _result(part)
+    merging = _merging(merge_faces, "FromOCC")
+    if not isinstance(source, Shape):
+        return _result(_wrap(source, merging=merging))
+    return _result(source if merging is None else _m._MergedOnImport(source, _scope(None, "OCC"), merging))
 
 
 def Faces(faces: Any, /, tol: float | None = None, *, id: str | None = None) -> Any:
@@ -365,6 +374,8 @@ def Glue(parts: Any, /, multithreaded: bool = True, *, id: str | None = None) ->
     """The parts as one part where they touch or overlap: every piece kept (an overlap a solid of its own), the faces
     they share shared, so a mesh is conforming there; each keeps its properties.
 
+    A curve lying on a face splits the face along it and stays whole: its stretches off the faces are free edges.
+
     Args:
         parts: px3 parts or netgen's shapes, as a list.
         multithreaded: True runs OCC's boolean on several threads.
@@ -373,6 +384,7 @@ def Glue(parts: Any, /, multithreaded: bool = True, *, id: str | None = None) ->
             kind and a number, counted across the session (Glue.1).
     Examples:
         px3.Glue([box, px3.Box((10, 0, 0), 5, 20, 5)])
+        px3.Glue([housing, px3.Develop(label, housing.faces(kind="cylinder")[0])])
     """
     return _m._Glue(parts, multithreaded, id)
 
@@ -563,10 +575,14 @@ def Split(self, cutter: Any, /, *, id: str | None = None) -> list:
     """Cuts the part by the cutter into one part per piece; each solid (or connected surface, or curve) splits on its own.
 
     What the cutter does not separate stays as it is; the pieces keep the part's properties, the cut faces the cutter's.
+    Curves lying on the part's faces split those faces where they separate them: a surface part comes back as its
+    pieces, a solid as one piece with its faces split (as Imprinted). Where the cutter separates nothing, a warning says
+    so.
 
     Args:
         cutter: a plane (px.Plane, px.XY, ...) or a flat face (of a part, netgen's, or a px.Face), which cuts along its
-            whole plane; a surface part, a curved face or netgen's shape, which cuts where it reaches.
+            whole plane; a surface part, a curved face or netgen's shape, which cuts where it reaches; curves lying on
+            the part's faces (px3.Develop, px3.Projection), which split those faces.
         id: the scope of the split: piece k is the part id.k; the faces, edges and vertices the cut makes are numbered
             under it; default the call's kind and a number, counted across the session (Split.1).
 
@@ -585,11 +601,13 @@ def Trim(self, cutter: Any, *, keep_closest_to: Any = None, remove_closest_to: A
     """Cuts the part by the cutter and keeps the pieces the one option given chooses, of each solid (or connected surface,
     or curve) on its own.
 
-    What the cutter does not separate stays as it is.
+    What the cutter does not separate stays as it is; curves lying on a surface part's faces cut it where they separate
+    it. Where the cutter separates nothing, a warning says so and the part comes back as it is.
 
     Args:
         cutter: a plane (px.Plane, px.XY, ...) or a flat face (of a part, netgen's, or a px.Face), which cuts along its
-            whole plane; a surface part, a curved face or netgen's shape, which cuts where it reaches.
+            whole plane; a surface part, a curved face or netgen's shape, which cuts where it reaches; curves lying on
+            the part's faces (px3.Develop, px3.Projection), which split those faces.
         keep_closest_to: keeps the piece whose center is closest to this point (x, y, z).
         remove_closest_to: removes the piece closest to this point and keeps the others.
         keep_largest: keeps the piece of the largest volume (area for a surface, length for a curve).
@@ -603,7 +621,8 @@ def Trim(self, cutter: Any, *, keep_closest_to: Any = None, remove_closest_to: A
         id: the scope of the faces, edges and vertices the trim makes (id.Face.1, ...); default the call's kind and a
             number, counted across the session (Trim.1); the faces it only changes keep their ids.
     Raises:
-        ValueError: not exactly one option is given; keep_left or keep_right with no piece on that side.
+        ValueError: not exactly one option is given; keep_left or keep_right with no piece on that side, or with
+            curves as the cutter.
         TypeError: the cutter or the point has the wrong form.
 
     Examples:
@@ -614,8 +633,51 @@ def Trim(self, cutter: Any, *, keep_closest_to: Any = None, remove_closest_to: A
                     keep_right, id)
 
 
+def Imprinted(self, curves: Any, /, *, id: str | None = None) -> Any:
+    """The part with its faces split along the curves lying on them, as one part.
+
+    A face splits where a curve separates it (border to border, or a closed loop); a curve ending inside a face and the
+    stretches of a curve off the faces leave nothing. The new edges take the curves' properties. Where the curves split
+    no face, a warning says so and the part comes back as it is.
+
+    Args:
+        curves: a px3 shape of curves lying on the part's faces, e.g. from px3.Develop or px3.Projection.
+        id: the scope of the faces, edges and vertices the imprint makes (id.Face.1, ...); default the call's kind and a
+            number, counted across the session (Imprint.1); the faces it does not split keep their ids.
+
+    Returns:
+        a new px3.Shape; this one is not changed.
+
+    Raises:
+        ValueError: the curves have faces (Split and Trim cut with those).
+
+    Examples:
+        labelled = can.Imprinted(px3.Develop(label, can.faces(kind="cylinder")[0]))
+    """
+    return _m._Imprint(self, _occ(curves), id)
+
+
+def Imprint(part: Any, curves: Any, /, *, id: str | None = None) -> Any:
+    """The part with its faces split along the curves lying on them, as one part: part.Imprinted(curves).
+
+    Args:
+        part: the px3 part whose faces the curves split.
+        curves: a px3 shape of curves lying on the part's faces, e.g. from px3.Develop or px3.Projection.
+        id: the scope of the faces, edges and vertices the imprint makes (id.Face.1, ...); default the call's kind and a
+            number, counted across the session (Imprint.1).
+
+    Returns:
+        a new px3.Shape; the part is not changed.
+
+    Examples:
+        px3.Imprint(can, px3.Develop(label, can.faces(kind="cylinder")[0]))
+    """
+    return part.Imprinted(curves, id=id)
+
+
 Shape.Split = Split
 Shape.Trim = Trim
+Shape.Imprinted = Imprinted
 
 
 def RemoveFaces(part: Any, faces: Any, /, keep: Any = None, *, id: str | None = None) -> Any:
@@ -764,7 +826,9 @@ def Develop(obj: Any, face: Any, /, *flags: Any, origin: Any = None, vertices: b
     there) lays h along the origin's circle, then v along the profile; px3.DevelopVH v along the profile, then h along
     the circle at that height; px3.DevelopH h along the circle and v along the axis; px3.DevelopV v along the profile
     and h projected onto the circle. The result stays on the whole surface, also past the face's edges and around
-    more than once, each edge with its name.
+    more than once, each edge with its name. On a cylinder the curves are exact (a line along the axis a line, around
+    it an arc); elsewhere they lie within 1e-9 of the result's size of their exact form, at least 1e-9 and at most
+    1e-7.
 
     Args:
         obj: a Wire, an edge, a Sketch or QuickSketch (its drawn edges), or a Shape of wires.

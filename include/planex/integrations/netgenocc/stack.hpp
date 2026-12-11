@@ -121,6 +121,11 @@ namespace planex2d {
 
     void ShareCorners(Shape &region, ShapeList &interfaces, double tol, double snap);
 
+    // the side walls of the region's prism between the interfaces at[i] (at z[i]) and at[i + 1], on the interfaces' own
+    // edges and corners, with the properties of the region's edges
+    std::vector<TopoDS_Face> WallsBetween(const Shape &shared, const std::vector<Interface> &at, size_t i, const std::vector<double> &z, double q,
+                                          const ArcFit &arcs, const SplineFit &fit, const Cleanup &inner);
+
     TopoDS_Shape StackedPrisms(const ShapeList &interfaces, const Shape &region, const std::vector<double> &z,
                                const std::vector<std::string> &names, const ArcFit &arcs = config::state->arc_fit,
                                const SplineFit &fit = config::state->spline_fit, const Cleanup &cleanup = config::state->cleanup);

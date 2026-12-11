@@ -283,17 +283,42 @@ class ConfigMeta(base):
                 "so that OpenCASCADE has almost nothing left to intersect there (a board with both copper layers glued onto it: "
                 "5.2 s with OpenCASCADE alone, 1.3 s). True (the default); False leaves all of it to OpenCASCADE, to compare times "
                 "or results. px.config.occ_fuse_pre_split_cleanup sets the cleanup of the split.");
+    ConfigValue(cfg, "occ_fuse_skip_edge_contacts", config::state->occ_fuse_skip_edge_contacts,
+                "occ_fuse_skip_edge_contacts: bool\n\nWhether px3's Boolean operations (unions, differences, common parts, Glue, Split, "
+                "Trim, Pocket) leave out of OpenCASCADE's intersections the pairs of faces that can meet only along edges: a face on "
+                "a plane against a face that lies on one side of that plane and crosses it where it meets it (a plane at an angle to "
+                "it, a cylinder whose axis is not parallel to it), whose meeting OpenCASCADE finds from the edges; and, on a plane "
+                "they split in planex first, two pieces that meet only along their shared edges (900 pads united with their plate: "
+                "1.4 s, more than ten times as long intersecting every pair). The results are the same. True (the default); False "
+                "intersects every pair, to compare times or results.");
     ConfigValue(cfg, "occ_fuse_merge_faces", config::state->occ_fuse_merge_faces,
                 "occ_fuse_merge_faces: bool\n\nWhether px3's unions, differences and common parts, and the pieces of Split and Trim, "
                 "merge the faces of their result that lie on one surface and touch into one face, in planex (two boxes side by "
                 "side unite into 6 faces, not 10). True (the default); False keeps the faces as OpenCASCADE makes them. Glue keeps "
                 "its faces either way; px3.MergeFaces merges on request.");
+    ConfigValue(cfg, "merge_faces_on_import", config::state->merge_faces_on_import,
+                "merge_faces_on_import: bool\n\nWhether px3.FromStep, px3.FromBrep, FromIges and FromOCC merge the faces of what "
+                "they read through OpenCASCADE that lie on one surface and touch into one face, as px3.MergeFaces does (other CAD "
+                "often writes a face in pieces); their merge_faces= decides for one call. False (the default) keeps the faces as "
+                "read; px.FromStep and px.FromBrep follow it for the files they read through OpenCASCADE.");
     ConfigValue(cfg, "occ_recognize_analytic_faces", config::state->occ_recognize_analytic_faces,
                 "occ_recognize_analytic_faces: bool\n\nWhether a free-form face (a B-spline or other surface) that lies as a whole on "
                 "the plane, cylinder, cone, sphere or torus of a face it meets counts as lying on that surface, within planex's "
                 "tolerance: px3.MergeFaces and the merge after px3's Booleans merge it with that face (a loft's flat side beside a "
                 "box's side), and the pre-split splits it on that surface. True (the default); False takes only faces of one "
                 "description as one surface.");
+    ConfigValue(cfg, "occ_refuse_nearly_coincident_faces", config::state->occ_refuse_nearly_coincident_faces,
+                "occ_refuse_nearly_coincident_faces: bool\n\nWhether px3's Boolean operations (unions, differences, common parts, "
+                "Glue) raise where two parts' faces lie almost on one another over most of their area: closer than 1e-4 of their "
+                "size, yet too far apart to be one surface (two spheres of radius 100, 1e-3 apart), where OpenCASCADE's "
+                "intersection fails without an error (the cut empty, the common the whole sphere). True (the default); False "
+                "leaves such parts to OpenCASCADE as they are.");
+    ConfigValue(cfg, "occ_planex_intersects_analytic_faces", config::state->occ_planex_intersects_analytic_faces,
+                "occ_planex_intersects_analytic_faces: bool\n\nA prototype: whether two solids that "
+                "occ_refuse_nearly_coincident_faces refuses go through planex's own intersection of their faces instead (each "
+                "face's cut with the other traced in its (u, v), the faces split there, the pieces kept by the operation), where "
+                "every pair of their faces is a plane, cylinder, cone, sphere or torus against a plane, cylinder, cone or sphere. "
+                "False (the default) refuses them; it falls back to the refusal where it does not take a pair.");
     cfg.def_property_static("occ_fuse_pre_split_cleanup", [](py::object) { return PreSplitOptions(); },
                             [](py::object, const py::object &v) { SetPreSplitOptions(v); },
                             "occ_fuse_pre_split_cleanup: dict\n\nThe cleanup px3's Booleans, Glue and Split give the edges of their parts "

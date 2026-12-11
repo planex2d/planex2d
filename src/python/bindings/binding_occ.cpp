@@ -546,7 +546,7 @@ void BindOCC(py::module_ &m) {
           "    shape: a px3.Shape or netgen's OCC shape.\n\n"
           "Returns:\n"
           "    {valid: BRepCheck's verdict, closed: every edge used twice with opposite orientations, free_edges: the "
-          "number of edges with fewer than two faces}.\n\n"
+          "number of edges with fewer than two faces, a sphere's pole and a cone's apex not counted}.\n\n"
           "Examples:\n"
           "    px._planex.CheckShape(occ_shape)");
 

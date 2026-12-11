@@ -185,6 +185,27 @@ def test_remove_faces_grows_up_to_the_faces_kept():
         px3.RemoveFaces(tube, tube.faces[0])
 
 
+def test_remove_faces_takes_off_rounds_occ_refuses_in_the_order_given():
+    def rounded_box(x0, x1, y0, y1, z0, z1, r):
+        block = px3.Box((x0, y0, z0), x1 - x0, y1 - y0, z1 - z0)
+        return block.Filleted(block.edges(kind="line")[(px.z > z0 + 1e-6) & (px.z < z1 - 1e-6)], r)
+
+    def boss(x, y, r, length):
+        return px3.Cylinder((0, 0, 0), r, length, plane=px.Plane(origin=(x, y, 80), normal=(0, 1, 0), axis=(1, 0, 0)))
+
+    body = rounded_box(-110, 110, -65, 65, 0, 140, 12)
+    body.faces("Fillet.**").name = "round"
+    body = px3.Shell(body, body.faces.Max(px.z), 8)
+    body.faces("Shell.**")(kind="cylinder").name = "round"
+    part = body + (rounded_box(-124, 124, -79, 79, 128, 140, 26) - rounded_box(-102, 102, -57, 57, 127, 141, 4))
+    for x, r_boss, r_bore in ((-55, 40, 26), (60, 46, 31)):
+        part = part + boss(x, -77, r_boss, 20) + boss(x, 57, r_boss, 20)
+        part = part + px3.Box((x - 5, -77, 10), 10, 12, 80 - r_boss) + px3.Box((x - 5, 65, 10), 10, 12, 80 - r_boss)
+        part = part - boss(x, -78, r_bore, 156)
+    plain = px3.RemoveFaces(part, part.faces(name="round"))
+    assert plain.mass == pytest.approx(1141727.748610, rel=1e-9)
+
+
 def test_a_cut_and_the_faces_beside_it_on_one_plane_merge_as_in_a_boolean():
     body = px3.Unify([px3.Box((0, 0, 0), 70, 20, 45), px3.Box((20, 0, 0), 30, 20, 60)])
     plane = px.Plane(px.XY, (0, 0, 45))

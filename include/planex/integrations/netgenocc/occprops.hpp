@@ -6,7 +6,9 @@
 #include <string>
 #include <vector>
 
+#include <TopExp.hxx>
 #include <TopExp_Explorer.hxx>
+#include <TopTools_IndexedMapOfShape.hxx>
 #include <TopTools_ListOfShape.hxx>
 #include <TopoDS_Shape.hxx>
 #include <occ/occgeom.hpp>
@@ -52,16 +54,20 @@ namespace planex2d {
     // is any of OCC's with Modified (BRepOffset_MakeOffset is no BRepBuilderAPI_MakeShape)
     template <class Builder>
     void PropagateProperties(Builder &builder, const TopoDS_Shape &original) {
-        for (TopAbs_ShapeEnum type : {TopAbs_SOLID, TopAbs_FACE, TopAbs_EDGE, TopAbs_VERTEX})
-            for (TopExp_Explorer e(original, type); e.More(); e.Next()) {
-                if (const std::string id = IdOf(e.Current()); !id.empty())
-                    PassId(id, builder.Modified(e.Current()));
-                if (!netgen::OCCGeometry::HaveProperties(e.Current()))
+        for (TopAbs_ShapeEnum type : {TopAbs_SOLID, TopAbs_FACE, TopAbs_EDGE, TopAbs_VERTEX}) {
+            TopTools_IndexedMapOfShape shapes;
+            TopExp::MapShapes(original, type, shapes);
+            for (int k = 1; k <= shapes.Extent(); ++k) {
+                const TopoDS_Shape &s = shapes(k);
+                if (const std::string id = IdOf(s); !id.empty())
+                    PassId(id, builder.Modified(s));
+                if (!netgen::OCCGeometry::HaveProperties(s))
                     continue;
-                netgen::ShapeProperties prop = netgen::OCCGeometry::GetProperties(e.Current());
-                for (const TopoDS_Shape &m : builder.Modified(e.Current()))
+                netgen::ShapeProperties prop = netgen::OCCGeometry::GetProperties(s);
+                for (const TopoDS_Shape &m : builder.Modified(s))
                     netgen::OCCGeometry::GetProperties(m).Merge(prop);
             }
+        }
     }
 
     // OCC's draft leaves the faces it tilts out of Modified; ModifiedShape has them

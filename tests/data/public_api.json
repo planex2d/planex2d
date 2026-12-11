@@ -865,7 +865,7 @@
   "(path: str | os.PathLike, /, tol: float = 1e-07, layers: list[str] | None = None, unit: float | Auto = px.Auto, scale: float | Auto = px.Auto, plane: Plane | None = None, *, id: str | None = None) -> list[Face | Wire]"
  ],
  "px.FromIges": [
-  "(path: str | os.PathLike, /, unit: float | Auto = px.Auto, scale: float | Auto = px.Auto, *, id: str | None = None) -> Face | Shape | Wire | px3.Shape"
+  "(path: str | os.PathLike, /, unit: float | Auto = px.Auto, scale: float | Auto = px.Auto, *, merge_faces: bool | None = None, id: str | None = None) -> Face | Shape | Wire | px3.Shape"
  ],
  "px.FromKiCad": [
   "(path: str | os.PathLike, /, layer: str | list[str] | list[float] | dict | Any | None = None, remove_faces_smaller: float | None = None, merge_small_faces_instead: bool | None = None, remove_edges_smaller: float | None = None, close_gaps_smaller: float | None = None, remove_free_edges: bool | None = None, merge_collinear_closer: float | None = None, fit_arcs: bool | dict | None = None, fit_splines: bool | dict | None = None, remove_holes_smaller: float | None = None, merge_slivers_thinner: float | None = None, *, id: str | None = None) -> dict[str, Shape] | Shape | Any"
@@ -880,7 +880,7 @@
   "FromNumpy(data: dict, /, plane: Plane | None = None) -> Wire"
  ],
  "px.FromOCC": [
-  "(source: Any, /, *, id: str | None = None) -> Shape | px3.Shape"
+  "(source: Any, /, *, merge_faces: bool | None = None, id: str | None = None) -> Shape | px3.Shape"
  ],
  "px.FromPolyline": [
   "FromPolyline(points: np.ndarray | list[Point], /, closed: bool = False, *, plane: Plane | None = None, name: str | None = None, maxh: float | None = None, col: tuple[float, ...] | None = None, minh: float | None = None, hpref: float | None = None, layer: int | None = None, partition: list[float] | None = None, id: str | None = None) -> Wire"
@@ -2640,22 +2640,25 @@
  "px3.FixY": "value",
  "px3.FixZ": "value",
  "px3.FromBrep": [
-  "(path: 'str | os.PathLike', /, scale: 'float | Auto' = px.Auto, *, id: 'str | None' = None) -> 'px3.Shape'"
+  "(path: 'str | os.PathLike', /, scale: 'float | Auto' = px.Auto, *, merge_faces: 'bool | None' = None, id: 'str | None' = None) -> 'px3.Shape'"
  ],
  "px3.FromIges": [
-  "(path: str | os.PathLike, /, unit: float | Auto = px.Auto, scale: float | Auto = px.Auto, *, id: str | None = None) -> Face | Shape | Wire | px3.Shape"
+  "(path: str | os.PathLike, /, unit: float | Auto = px.Auto, scale: float | Auto = px.Auto, *, merge_faces: bool | None = None, id: str | None = None) -> Face | Shape | Wire | px3.Shape"
  ],
  "px3.FromOCC": [
-  "(source: Any, /, *, id: str | None = None) -> Shape | px3.Shape"
+  "(source: Any, /, *, merge_faces: bool | None = None, id: str | None = None) -> Shape | px3.Shape"
  ],
  "px3.FromStep": [
-  "(path: 'str | os.PathLike', /, unit: 'float | Auto' = px.Auto, scale: 'float | Auto' = px.Auto, *, id: 'str | None' = None) -> 'px3.Shape'"
+  "(path: 'str | os.PathLike', /, unit: 'float | Auto' = px.Auto, scale: 'float | Auto' = px.Auto, *, merge_faces: 'bool | None' = None, id: 'str | None' = None) -> 'px3.Shape'"
  ],
  "px3.Glue": [
   "(parts: 'Any', /, multithreaded: 'bool' = True, *, id: 'str | None' = None) -> 'Any'"
  ],
  "px3.Hole": [
   "(target: 'Any', sketch: 'Any', d: 'Any' = None, length: 'float | None' = None, dir: 'Any' = px.Auto, reverse: 'bool' = False, until: 'Any' = None, offset: 'float' = 0.0, point_angle: 'float | None' = None, counterbore: 'Any' = None, countersink: 'Any' = None, *, id: 'str | None' = None) -> 'Shape'"
+ ],
+ "px3.Imprint": [
+  "(part: 'Any', curves: 'Any', /, *, id: 'str | None' = None) -> 'Any'"
  ],
  "px3.Instance": [
   "(self, assembly: 'Assembly', index: 'int') -> 'None'"
@@ -2853,6 +2856,9 @@
  ],
  "px3.Shape.Filleted": [
   "Filleted(edges: EdgeView | Selection | list[EdgeView], r: float | list[tuple[Point3 | VertexView, float]], /, *, id: str | None = None) -> px3.Shape"
+ ],
+ "px3.Shape.Imprinted": [
+  "(self, curves: 'Any', /, *, id: 'str | None' = None) -> 'Any'"
  ],
  "px3.Shape.Measure": [
   "Measure(name=None, to=None) -> dict"

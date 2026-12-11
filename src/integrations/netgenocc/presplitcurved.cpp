@@ -64,6 +64,9 @@ namespace planex2d {
 
     namespace {
 
+        // halvings of a bracket: below a double's resolution of it
+        constexpr int halvings = 60;
+
         constexpr double turn = 2.0 * std::numbers::pi;
 
         Vertex VertexOf(const gp_Pnt2d &p) { return {p.X(), p.Y()}; }
@@ -83,6 +86,14 @@ namespace planex2d {
         }
 
         // a curve on the surface in planex 2D, running as the curve does: a line exact, else OCC's B-spline of it
+        // one Newton step from t towards p's foot on c: p lies a rounding off the curve near c(t)
+        double ParameterNear(const Handle(Geom_Curve) &c, double t, const gp_Pnt &p) {
+            gp_Pnt at;
+            gp_Vec d;
+            c->D1(t, at, d);
+            return t + gp_Vec(at, p).Dot(d) / d.SquareMagnitude();
+        }
+
         std::vector<Edge> Edges2d(const Handle(Geom2d_Curve) &c, double f, double l) {
             std::vector<Edge> out;
             if (Geom2dAdaptor_Curve(c).GetType() == GeomAbs_Line) {
@@ -121,8 +132,11 @@ namespace planex2d {
         class CurvedSplit {
             private:
                 const std::vector<TopoDS_Shape> &parts;
+                const std::vector<AncestorMaps> &ancestors;
                 const FacesOfParts &faces;
                 const std::vector<std::optional<UVMap>> &maps;
+                const CurvesOfParts &curves;
+                std::vector<Wire> curveWires;
                 double q;
                 BRepAdaptor_Surface surface;
                 TopLoc_Location location;
@@ -144,6 +158,13 @@ namespace planex2d {
                 std::vector<std::vector<Vertex>> readAt;
                 TopTools_DataMapOfShapeInteger madeFrom;
                 BRep_Builder builder;
+                // a piece on a part's own curve and the corners made for its ends
+                struct OnOwnCurve {
+                    TopoDS_Edge edge;
+                    Handle(Geom_Curve) curve;
+                    TopoDS_Vertex start, end;
+                };
+                std::vector<OnOwnCurve> onOwnCurves;
 
                 // a face off the surface holds e, or an edge that no face on it holds has one of e's corners; never a face's
                 // own seam, nor an edge of no length at a pole (the pole is a fixed corner through the edges that end there)
@@ -220,6 +241,45 @@ namespace planex2d {
                     if (cleaned.Size() == 0)
                         return Refused("a face whose outline does not close on the surface");
                     return cleaned;
+                }
+
+                struct CurveRead {
+                    Handle(Geom2d_Curve) c;
+                    std::vector<Edge> pieces;
+                };
+
+                // a curve that has its own on the first face (a cut traced in that face's (u, v)) keeps it: fitted again from
+                // its 3D curve it would be a second approximation. Read on its own, side by side with the others: none where
+                // it is not on the surface; the surface's adaptor its own (one on a free-form surface caches as it evaluates)
+                std::optional<CurveRead> ReadCurve(const TopoDS_Edge &edge) const {
+                    const TopoDS_Edge forward = TopoDS::Edge(edge.Oriented(TopAbs_FORWARD));
+                    double f, l, ownF, ownL;
+                    BRep_Tool::Range(forward, f, l);
+                    Handle(Geom2d_Curve) c = BRep_Tool::CurveOnSurface(forward, faces.front().second, ownF, ownL);
+                    if (c.IsNull())
+                        c = CurveOnAnalytic(forward, BRepAdaptor_Surface(surface.Face(), false), std::max(tol, BRep_Tool::Tolerance(forward)));
+                    if (c.IsNull())
+                        return std::nullopt;
+                    return CurveRead{c, Edges2d(c, f, l)};
+                }
+
+                std::optional<Wire> CurveOf(size_t part, const TopoDS_Edge &edge, std::optional<CurveRead> read) {
+                    if (!read)
+                        return Refused("a curve not on the surface within its tolerance");
+                    const TopoDS_Edge forward = TopoDS::Edge(edge.Oriented(TopAbs_FORWARD));
+                    if ((size_t)book.sources.Add(forward) > onBase.size())
+                        onBase.push_back(read->c);
+                    Wire w;
+                    for (Edge &p : read->pieces)
+                        w.Add(std::move(p));
+                    if (w.Size() == 0)
+                        return Refused("a curve of no length on the surface");
+                    TopoDS_Vertex a, b;
+                    TopExp::Vertices(forward, a, b);
+                    Wire::MoveEnd(w[0], false, ReadCorner(a, StartOf(w[0])));
+                    Wire::MoveEnd(w[w.Size() - 1], true, ReadCorner(b, EndOf(w[w.Size() - 1])));
+                    book.Tag(part, w, std::vector<TopoDS_Edge>(w.Size(), forward), std::vector<bool>(w.Size(), true));
+                    return w;
                 }
 
                 Handle(Geom2d_Curve) OnAnalytic(const TopoDS_Edge &e, const TopoDS_Face &face) const {
@@ -370,6 +430,63 @@ namespace planex2d {
 
                 bool IsPastTurn(double u) const { return periodicU && u > w + turnU + 1e-9 * turnU; }
                 bool IsPastTurnV(double v) const { return periodicV && v > wV + turnV + 1e-9 * turnV; }
+
+                // a curve laid into the turn as InTurn lays an outline: its edges split wherever they cross a seam line x = from +
+                // k turn (or y), the point put on the line, each piece moved by the whole turns that bring its middle into
+                // [from, from + turn) (a cut round a cylinder, a circle about a sphere's axis, a cut round a torus once or more
+                // either way, fuzz seeds 71, 96, 116); 64 samples an edge find each crossing of a curve that turns at most a few
+                // times across it
+                static void CutAtSeams(Wire &c, bool isU, double from, double turn, double tol) {
+                    constexpr int samples = 64;
+                    const auto turnOf = [&](const Vertex &p) { return std::floor(((isU ? p.x : p.y) - from) / turn); };
+                    std::vector<std::vector<Vertex>> points(c.Size());
+                    for (size_t k = 0; k < c.Size(); ++k)
+                        std::visit(
+                            [&](const auto &e) {
+                                const auto f = [&](double t) { return turnOf(e.PointAtFraction(t)); };
+                                for (int i = 0; i < samples; ++i) {
+                                    double lo = (double)i / samples, hi = (double)(i + 1) / samples;
+                                    const double before = f(lo), after = f(hi);
+                                    if (before == after)
+                                        continue;
+                                    const double at = from + turn * std::max(before, after);
+                                    const auto isPast = [&](double t) { const Vertex p = e.PointAtFraction(t); return (isU ? p.x : p.y) > at; };
+                                    const bool isLoPast = isPast(lo);
+                                    for (int h = 0; h < halvings; ++h) {
+                                        const double mid = 0.5 * (lo + hi);
+                                        (isPast(mid) == isLoPast ? lo : hi) = mid;
+                                    }
+                                    Vertex x = e.PointAtFraction(0.5 * (lo + hi));
+                                    (isU ? x.x : x.y) = at;
+                                    points[k].push_back(x);
+                                }
+                            },
+                            c[k]);
+                    // Wire::SplitAt leaves splines whole, and a cut is a spline unless it runs along a line of the surface
+                    Wire cut(c.Axes());
+                    for (size_t k = 0; k < c.Size(); ++k)
+                        std::visit(
+                            [&](const auto &e) {
+                                using E = std::decay_t<decltype(e)>;
+                                if constexpr (IsCircle<E>) {
+                                    cut.Add(Edge(e));
+                                } else {
+                                    SplitPoints pts;
+                                    for (const Vertex &p : points[k])
+                                        if constexpr (std::is_same_v<E, Spline>)
+                                            pts.Add(e.Param(p, tol), p);
+                                        else
+                                            pts.Add(e.Param(p), p);
+                                    for (E &piece : Split(e, pts, tol)) {
+                                        const double back = -turn * turnOf(piece.MidPoint());
+                                        piece.Translate(isU ? Vertex{back, 0.0} : Vertex{0.0, back});
+                                        cut.Add(Edge(std::move(piece)));
+                                    }
+                                }
+                            },
+                            c[k]);
+                    c = std::move(cut);
+                }
 
                 static Shape CutAtTurn(const Shape &region, const Shape &near, const Shape &far, const Vertex &back) {
                     ShapeList inNear, inFar;
@@ -611,6 +728,7 @@ namespace planex2d {
                     if (!isMoved) {
                         builder.UpdateEdge(e, on, turned, location, BRep_Tool::Tolerance(source));
                         builder.Range(e, r->ta, r->tb);
+                        onOwnCurves.push_back({e, c, va, vb});
                     }
                     double t0, t1;
                     const Handle(Geom_Curve) made = BRep_Tool::Curve(e, t0, t1);
@@ -627,6 +745,24 @@ namespace planex2d {
                     builder.UpdateVertex(TopoDS::Vertex(va.Oriented(TopAbs_FORWARD)), t0, e, reach);
                     builder.UpdateVertex(TopoDS::Vertex(vb.Oriented(TopAbs_REVERSED)), t1, e, reach);
                     return std::pair{e, r->against};
+                }
+
+                // the parts' own corners come with TakeFixed, after the pieces: a piece on a part's own curve ended at the corner made
+                // from 2D (up to 1.3e-8 off the own one, a cap's area 3e-8 short) and now ends at the own one
+                void RangeToOwnCorners() {
+                    for (const OnOwnCurve &p : onOwnCurves) {
+                        const TopoDS_Shape *a = book.own.Seek(p.start.Oriented(TopAbs_FORWARD)), *b = book.own.Seek(p.end.Oriented(TopAbs_FORWARD));
+                        const bool closed = p.start.IsSame(p.end);
+                        if ((!a && !b) || (closed && !p.curve->IsPeriodic()))
+                            continue;
+                        double ta, tb;
+                        BRep_Tool::Range(p.edge, ta, tb);
+                        const double sa = a ? ParameterNear(p.curve, ta, BRep_Tool::Pnt(TopoDS::Vertex(*a))) : ta;
+                        const double sb = closed ? sa + (tb - ta) : b ? ParameterNear(p.curve, tb, BRep_Tool::Pnt(TopoDS::Vertex(*b))) : tb;
+                        builder.Range(p.edge, sa, sb);
+                        builder.UpdateVertex(TopoDS::Vertex(p.start.Oriented(TopAbs_FORWARD)), sa, p.edge, BRep_Tool::Tolerance(p.start));
+                        builder.UpdateVertex(TopoDS::Vertex(p.end.Oriented(TopAbs_REVERSED)), sb, p.edge, BRep_Tool::Tolerance(p.end));
+                    }
                 }
 
                 // corners on a pole or the seam line canonical
@@ -693,10 +829,11 @@ namespace planex2d {
                     return out;
                 }
 
-                // the piece faces the way face f (forward) does where the piece is
-                bool IsSameSide(const Vertex &at, const TopoDS_Face &f) const {
+                // the piece faces the way face k (forward) does where the piece is
+                bool IsSameSide(const Vertex &at, size_t k) const {
                     if (!revolution)
-                        return true;
+                        return !maps[k] || !maps[k]->IsTurnedOver();
+                    const TopoDS_Face f = TopoDS::Face(faces[k].second.Oriented(TopAbs_FORWARD));
                     gp_Pnt p;
                     gp_Vec du, dv;
                     surface.D1(at.x, at.y, p, du, dv);
@@ -716,32 +853,51 @@ namespace planex2d {
                     std::vector<TopTools_MapOfShape> mine(parts.size());
                     for (const auto &[part, face] : faces)
                         mine[part].Add(face);
-                    std::vector<TopTools_IndexedDataMapOfShapeListOfShape> facesOf(parts.size()), edgesOf(parts.size());
-                    for (size_t i = 0; i < parts.size(); ++i)
-                        if (!mine[i].IsEmpty()) {
-                            TopExp::MapShapesAndUniqueAncestors(parts[i], TopAbs_EDGE, TopAbs_FACE, facesOf[i]);
-                            TopExp::MapShapesAndUniqueAncestors(parts[i], TopAbs_VERTEX, TopAbs_EDGE, edgesOf[i]);
-                        }
                     std::vector<Wire> outlines;
                     for (size_t k = 0; k < faces.size(); ++k) {
                         const auto &[i, face] = faces[k];
-                        std::optional<Wire> o = OutlineOf(i, face, maps[k], facesOf[i], mine[i], edgesOf[i]);
+                        std::optional<Wire> o = OutlineOf(i, face, maps[k], ancestors[i].facesOf, mine[i], ancestors[i].edgesOf);
                         if (!o)
                             return std::nullopt;
                         outlines.push_back(std::move(*o));
                         outlineOf.resize(book.fixed.size(), outlines.size() - 1);
+                    }
+                    // the curves read side by side (their splines' fits most of a split's time: fuzz seed 2040, 0.19 of 0.23
+                    // s), taken in order
+                    std::vector<std::optional<CurveRead>> read(curves.size());
+                    ForEachIndex(curves.size(), [&](size_t k) { read[k] = ReadCurve(curves[k].second); });
+                    for (size_t k = 0; k < curves.size(); ++k) {
+                        std::optional<Wire> w = CurveOf(curves[k].first, curves[k].second, std::move(read[k]));
+                        if (!w)
+                            return std::nullopt;
+                        curveWires.push_back(std::move(*w));
+                        outlineOf.resize(book.fixed.size(), outlines.size() + curveWires.size() - 1);
                     }
                     return outlines;
                 }
 
                 // each outline in the turn, the fixed edges' ends with it; then gaps closed (corners of faces read a turn apart meet
                 // only here)
-                std::vector<Wire> InTurnRegions(std::vector<Wire> outlines) {
+                std::optional<std::vector<Wire>> InTurnRegions(std::vector<Wire> outlines) {
                     std::vector<Vertex> shifts;
                     std::vector<Wire> regions;
                     for (Wire &o : outlines) {
                         shifts.push_back(TurnsInto(o.Box()));
                         regions.push_back(InTurn(std::move(o), shifts.back()).Edges());
+                    }
+                    for (Wire &c : curveWires) {
+                        shifts.push_back(TurnsInto(c.Box()));
+                        c.Translate(shifts.back());
+                        if (IsPastTurn(c.Box().x1))
+                            CutAtSeams(c, true, w, turnU, 1e-9 * turnU);
+                        if (IsPastTurnV(c.Box().y1))
+                            CutAtSeams(c, false, wV, turnV, 1e-9 * turnV);
+                        if (const BBox box = c.Box(); IsPastTurn(box.x1) || IsPastTurnV(box.y1)) {
+                            PreSplitCounted().why = "a curve round the surface more than once: u " + NumberText(box.x0, 6) + " to " +
+                                                    NumberText(box.x1, 6) + ", v " + NumberText(box.y0, 6) + " to " + NumberText(box.y1, 6) +
+                                                    " against the turn from (" + NumberText(w, 6) + ", " + NumberText(wV, 6) + ")" + WhereOn(surface);
+                            return std::nullopt;
+                        }
                     }
                     for (size_t k = 0; k < book.fixed.size(); ++k) {
                         FixedEdges::Fixed &f = book.fixed[k];
@@ -796,7 +952,15 @@ namespace planex2d {
                     }
                     for (size_t i = 0; i < g.Size(); ++i) {
                         const Vertex a = Canonical(StartOf(g[i])), b = Canonical(EndOf(g[i]));
-                        const std::optional<std::pair<TopoDS_Edge, bool>> e = EdgeOf(g[i], a, b);
+                        std::optional<std::pair<TopoDS_Edge, bool>> e;
+                        // which glued edge OCC's edge builder refuses, in the reason
+                        try {
+                            e = EdgeOf(g[i], a, b);
+                        } catch (const Standard_Failure &x) {
+                            PreSplitCounted().why = "OCC refused the edge from " + PointText(a) + " to " + PointText(b) + " in (u, v)" + WhereOn(surface) + ": " +
+                                                    x.GetMessageString();
+                            return false;
+                        }
                         if (!e)
                             return false;
                         book.endsOf.emplace_back(a, b);
@@ -841,18 +1005,18 @@ namespace planex2d {
                                 in = in || r.Edges().Contains(*at);
                             if (!in)
                                 continue;
-                            const TopoDS_Face forward = TopoDS::Face(faces[k].second.Oriented(TopAbs_FORWARD));
                             const TopoDS_Shape face = taken ? PieceCopyOf(TopoDS::Face(rebuilt[c])) : rebuilt[c];
                             taken = true;
-                            builder.Add(inside[k], IsSameSide(*at, forward) ? face : face.Reversed());
+                            builder.Add(inside[k], IsSameSide(*at, k) ? face : face.Reversed());
                         }
                     }
                     return inside;
                 }
 
             public:
-                CurvedSplit(const std::vector<TopoDS_Shape> &parts, const FacesOfParts &faces, const std::vector<std::optional<UVMap>> &maps, double q)
-                    : parts(parts), faces(faces), maps(maps), q(q), surface(TopoDS::Face(faces.front().second.Oriented(TopAbs_FORWARD)), false),
+                CurvedSplit(const std::vector<TopoDS_Shape> &parts, const std::vector<AncestorMaps> &ancestors, const FacesOfParts &faces,
+                            const std::vector<std::optional<UVMap>> &maps, const CurvesOfParts &curves, double q)
+                    : parts(parts), ancestors(ancestors), faces(faces), maps(maps), curves(curves), q(q), surface(TopoDS::Face(faces.front().second.Oriented(TopAbs_FORWARD)), false),
                       geom(UntrimmedSurface(BRep_Tool::Surface(faces.front().second, location))), tol(BRep_Tool::Tolerance(faces.front().second)),
                       book(parts, WhereOn(surface)), revolution(IsRevolutionSurface(surface)),
                       periodicU(revolution || geom->IsUClosed()), periodicV(surface.GetType() == GeomAbs_Torus || (!revolution && geom->IsVClosed())),
@@ -875,21 +1039,28 @@ namespace planex2d {
                         return std::nullopt;
                     ChooseSeamLine(*outlines);
                     TurnToSeamLine();
-                    const std::vector<Wire> regionEdges = InTurnRegions(std::move(*outlines));
+                    const std::optional<std::vector<Wire>> regionEdges = InTurnRegions(std::move(*outlines));
+                    if (!regionEdges)
+                        return std::nullopt;
                     std::vector<Shape> regions;
                     ShapeList all;
-                    for (const Wire &r : regionEdges) {
+                    for (const Wire &r : *regionEdges) {
                         regions.emplace_back(r, nullptr);
                         all.push_back(regions.back());
                     }
+                    for (const Wire &c : curveWires)
+                        all.emplace_back(AxisSystem(), FaceList{}, WireList{c});
                     Shape glued = Glue(all);
                     CutSeamLinesAtTwins(glued.Edges());
                     const Wire &g = glued.Edges();
                     if (!MakeEdges(g))
                         return std::nullopt;
-                    book.Sources(g, regionEdges);
+                    std::vector<Wire> read = *regionEdges;
+                    read.insert(read.end(), curveWires.begin(), curveWires.end());
+                    book.Sources(g, read);
                     if (!book.TakeFixed())
                         return std::nullopt;
+                    RangeToOwnCorners();
                     const auto pieceIndices = glued.FaceIndices();
                     const std::vector<TopoDS_Shape> rebuilt = Rebuilt(g, glued, pieceIndices);
                     const std::optional<std::vector<TopoDS_Compound>> inside = Inside(glued, pieceIndices, regions, rebuilt);
@@ -907,9 +1078,10 @@ namespace planex2d {
 
     }
 
-    std::optional<std::vector<PreSplitSwap>> CurvedSwaps(const std::vector<TopoDS_Shape> &parts, const FacesOfParts &faces,
-                                                             const std::vector<std::optional<UVMap>> &maps, double q, size_t &pieces) {
-        return CurvedSplit(parts, faces, maps, q).Swaps(pieces);
+    std::optional<std::vector<PreSplitSwap>> CurvedSwaps(const std::vector<TopoDS_Shape> &parts, const std::vector<AncestorMaps> &ancestors,
+                                                         const FacesOfParts &faces, const std::vector<std::optional<UVMap>> &maps,
+                                                         const CurvesOfParts &curves, double q, size_t &pieces) {
+        return CurvedSplit(parts, ancestors, faces, maps, curves, q).Swaps(pieces);
     }
 
 }

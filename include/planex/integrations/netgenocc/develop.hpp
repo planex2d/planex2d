@@ -7,6 +7,7 @@
 #include <string>
 
 #include <GeomAbs_SurfaceType.hxx>
+#include <Geom2d_Curve.hxx>
 #include <Geom_Surface.hxx>
 #include <TopoDS_Edge.hxx>
 #include <TopoDS_Face.hxx>
@@ -48,7 +49,11 @@ namespace planex2d {
             double Checked(double v) const;
             gp_Pnt2d UV(double h, double v) const;
             bool IsAffine() const { return type == GeomAbs_Cylinder && mode != DevelopMode::V; }
-            TopoDS_Edge DevelopedEdge(const TopoDS_Edge &e) const;
+            double FitTolerance(const TopoDS_Shape &planar) const;
+            Handle(Geom2d_Curve) AffineImage(const Handle(Geom2d_Curve) &flat, double f, double l) const;
+            Handle(Geom2d_Curve) Fitted(const Handle(Geom2d_Curve) &flat, double f, double l, double tol) const;
+            std::optional<TopoDS_Edge> OnAxisOrCircle(const Handle(Geom2d_Curve) &onSurface) const;
+            TopoDS_Edge DevelopedEdge(const TopoDS_Edge &e, double tol) const;
             TopoDS_Shape DevelopedVertex(const TopoDS_Shape &v) const;
             std::string Past(const char *what) const { return std::string("Develop: the object runs past ") + what + "; move it or give origin="; }
     };

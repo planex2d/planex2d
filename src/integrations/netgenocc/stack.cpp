@@ -4,11 +4,17 @@
 #include "planex/integrations/netgenocc/stack.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <optional>
 
+#include <BRepAdaptor_Surface.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
+#include <BRepTools.hxx>
 #include <gp_Ax3.hxx>
 #include <gp_Trsf.hxx>
+#include <gp_Vec2d.hxx>
 
+#include "planex/core/timer.hpp"
 #include "planex/integrations/netgenocc/convert.hpp"
 #include "planex/integrations/netgenocc/occprops.hpp"
 #include "planex/shape/shapeops.hpp"
@@ -16,6 +22,8 @@
 namespace planex2d {
 
     Interface InterfaceAt(const Shape &shape, double z, double q, const ArcFit &arcs, const SplineFit &fit, const Cleanup &cleanup) {
+        static Timer t("planex stack interface");
+        Region region(t);
         Interface in;
         Shape s = shape;
         s.Translate(Vector3{0.0, 0.0, z});
@@ -185,6 +193,8 @@ namespace planex2d {
     }
 
     void ShareCorners(Shape &region, ShapeList &interfaces, double tol, double snap) {
+        static Timer t("planex stack corners");
+        Region timed(t);
         Wire &r = region.Edges();
         SplitCirclesAtEnds(r, interfaces, tol);
         const std::vector<Vertex> corners = r.Endpoints();
@@ -194,32 +204,67 @@ namespace planex2d {
             SnapToCorners(interfaces, r, corners, cornerGrid, tol, snap);
     }
 
-    static TopoDS_Solid PrismBetween(const Shape &shared, const std::vector<Interface> &at, size_t i, const std::vector<double> &z, double q, const ArcFit &arcs,
-                                     const SplineFit &fit, const Cleanup &inner) {
-        BRep_Builder builder;
+    std::vector<TopoDS_Face> WallsBetween(const Shape &shared, const std::vector<Interface> &at, size_t i, const std::vector<double> &z, double q,
+                                          const ArcFit &arcs, const SplineFit &fit, const Cleanup &inner) {
+        static Timer baseTimer("planex stack walls base"), prismTimer("planex stack walls prism"), swapTimer("planex stack walls swap"), applyTimer("planex stack walls apply");
+        std::optional<Region> timed(std::in_place, baseTimer);
         Shape base = shared;
         base.Translate(Vector3{0.0, 0.0, z[i + 1]});
         const TopoDS_Shape face = ToOCCShape(base, arcs, fit, inner, false);
-        BRepPrimAPI_MakePrism prism(face, gp_Vec(0.0, 0.0, z[i] - z[i + 1]));
-        const std::vector<TopoDS_Face> walls = SideWalls(prism, face);
+        timed.emplace(prismTimer);
+        // each face its own prism: OCC's sweep of a compound of many faces costs far more than of each alone (900 squares:
+        // 1.23 s against 0.18 s for px3.Pad of them)
+        std::vector<TopoDS_Face> walls;
+        for (TopExp_Explorer f(face, TopAbs_FACE); f.More(); f.Next()) {
+            BRepPrimAPI_MakePrism prism(f.Current(), gp_Vec(0.0, 0.0, z[i] - z[i + 1]));
+            const std::vector<TopoDS_Face> sides = SideWalls(prism, f.Current());
+            walls.insert(walls.end(), sides.begin(), sides.end());
+        }
+        timed.emplace(swapTimer);
         BRepTools_ReShape reshape;
         SwapForInterfaces(reshape, walls, at, [&](const gp_Pnt &p) { return std::abs(p.Z() - z[i]) < std::abs(p.Z() - z[i + 1]) ? i : i + 1; }, q);
-        TopoDS_Shell shell;
-        builder.MakeShell(shell);
+        timed.emplace(applyTimer);
+        std::vector<TopoDS_Face> out;
         ShapeFix_Edge fix;
         for (const TopoDS_Face &w : walls) {
+            double u0, u1, v0, v1;
+            BRepTools::UVBounds(w, u0, u1, v0, v1);
             const TopoDS_Face swapped = TopoDS::Face(reshape.Apply(w));
+            const BRepAdaptor_Surface surface(swapped, false);
             // the interfaces' edges know their curves on the flat caps only: a wall on a cylinder needs them on its
             // surface too, added to the same edges so they stay shared
             for (TopExp_Explorer e(swapped, TopAbs_EDGE); e.More(); e.Next()) {
+                const TopoDS_Edge &edge = TopoDS::Edge(e.Current());
                 double f, l;
-                if (BRep_Tool::CurveOnSurface(TopoDS::Edge(e.Current()), swapped, f, l).IsNull())
-                    fix.FixAddPCurve(TopoDS::Edge(e.Current()), swapped, false);
+                if (!BRep_Tool::CurveOnSurface(edge, swapped, f, l).IsNull())
+                    continue;
+                fix.FixAddPCurve(edge, swapped, false);
+                // a curve projected onto an extrusion is fitted: its parameters follow the edge's only within a tolerance
+                if (surface.GetType() == GeomAbs_SurfaceOfExtrusion)
+                    fix.FixSameParameter(edge);
+                if (!surface.IsUPeriodic())
+                    continue;
+                // OCC adds a curve on a closed surface where the projection falls, possibly a period away from the wall's seam
+                const Handle(Geom2d_Curve) c = BRep_Tool::CurveOnSurface(edge, swapped, f, l);
+                const double period = surface.UPeriod();
+                const double shift = period * std::floor((0.5 * (u0 + u1) - c->Value(0.5 * (f + l)).X()) / period + 0.5);
+                if (shift != 0.0)
+                    BRep_Builder().UpdateEdge(edge, Handle(Geom2d_Curve)::DownCast(c->Translated(gp_Vec2d(shift, 0.0))), swapped, BRep_Tool::Tolerance(edge));
             }
             if (netgen::OCCGeometry::HaveProperties(w))
                 netgen::OCCGeometry::GetProperties(swapped).Merge(netgen::OCCGeometry::GetProperties(w));
-            builder.Add(shell, swapped);
+            out.push_back(swapped);
         }
+        return out;
+    }
+
+    static TopoDS_Solid PrismBetween(const Shape &shared, const std::vector<Interface> &at, size_t i, const std::vector<double> &z, double q, const ArcFit &arcs,
+                                     const SplineFit &fit, const Cleanup &inner) {
+        BRep_Builder builder;
+        TopoDS_Shell shell;
+        builder.MakeShell(shell);
+        for (const TopoDS_Face &w : WallsBetween(shared, at, i, z, q, arcs, fit, inner))
+            builder.Add(shell, w);
         for (const TopoDS_Face &f : at[i].caps)
             builder.Add(shell, f);
         for (const TopoDS_Face &f : at[i + 1].caps)

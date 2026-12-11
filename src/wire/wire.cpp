@@ -3,6 +3,7 @@
 
 #include "planex/wire/wire.hpp"
 
+#include <algorithm>
 #include <map>
 
 namespace planex2d {
@@ -121,6 +122,38 @@ namespace planex2d {
         edges = std::move(split);
         owners = std::move(splitOwners);
         ++changed.n;
+    }
+
+    // a circle's start is no corner of its own: a circle is cut at every corner on it, its start among them, once another
+    // lies on it
+    void Wire::CutAtCorners(std::vector<Vertex> corners, double tol) {
+        std::ranges::sort(corners, [](const Vertex &a, const Vertex &b) { return a.x < b.x || (a.x == b.x && a.y < b.y); });
+        corners.erase(std::unique(corners.begin(), corners.end()), corners.end());
+        Grid grid = Grid::Of(corners, tol);
+        std::vector<uint32_t> nearby;
+        std::vector<std::vector<Vertex>> at(edges.size());
+        for (size_t i = 0; i < edges.size(); ++i) {
+            nearby.clear();
+            grid.InBox(BoxOf(edges[i]).Grown(tol), nearby);
+            std::visit([&](const auto &e) {
+                using E = std::decay_t<decltype(e)>;
+                if constexpr (IsCircle<E>) {
+                    bool isApart = false;
+                    for (uint32_t k : nearby)
+                        if (e.OnCarrier(corners[k], tol)) {
+                            at[i].push_back(corners[k]);
+                            isApart = isApart || !corners[k].IsClose(e.Start(), tol);
+                        }
+                    if (!isApart)
+                        at[i].clear();
+                } else if constexpr (!std::is_same_v<E, Spline>) {
+                    for (uint32_t k : nearby)
+                        if (e.Locate(corners[k], tol) == Location::Inside)
+                            at[i].push_back(corners[k]);
+                }
+            }, edges[i]);
+        }
+        SplitAt(at, tol);
     }
 
     // returns per edge now the index it had before (empty: none halved)

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numbers>
 #include <optional>
 #include <random>
@@ -14,6 +15,9 @@
 #include <BRep_Tool.hxx>
 #include <ElSLib.hxx>
 #include <Geom2dAPI_Interpolate.hxx>
+#include <Geom2dAdaptor_Curve.hxx>
+#include <GeomAdaptor_Curve.hxx>
+#include <GeomProjLib.hxx>
 #include <Geom2d_BSplineCurve.hxx>
 #include <Geom_BSplineCurve.hxx>
 #include <Geom_Curve.hxx>
@@ -160,6 +164,25 @@ namespace planex2d {
             return stray;
         }
 
+        // a line or circle that is an iso-line: OCC projects it exactly; taken where it is a line within tol (the stray), moved by
+        // whole turns to start where the interpolation would
+        Handle(Geom2d_Curve) IsoLineOn(const BRepAdaptor_Surface &s, const Handle(Geom_Curve) &c, double first, double last, double tol) {
+            const GeomAbs_CurveType kind = GeomAdaptor_Curve(c).GetType();
+            if (kind != GeomAbs_Line && kind != GeomAbs_Circle)
+                return nullptr;
+            const Handle(Geom2d_Curve) line = GeomProjLib::Curve2d(c, first, last, BRep_Tool::Surface(s.Face()));
+            if (line.IsNull() || Geom2dAdaptor_Curve(line).GetType() != GeomAbs_Line)
+                return nullptr;
+            std::vector<double> t(17);
+            for (size_t i = 0; i < t.size(); ++i)
+                t[i] = first + (last - first) * (double)i / 16.0;
+            if (StrayOf(line, c, s, t) > tol)
+                return nullptr;
+            const gp_Pnt2d start = ParametersAt(c, s, {first, 0.5 * (first + last)}, std::nullopt, tol).front(), p = line->Value(first);
+            const gp_Vec2d d(turn * std::round((start.X() - p.X()) / turn), s.GetType() == GeomAbs_Torus ? turn * std::round((start.Y() - p.Y()) / turn) : 0.0);
+            return Handle(Geom2d_Curve)::DownCast(line->Translated(d));
+        }
+
         // one cubic, continuous where the spans meet, each span's poles and knots as they were
         Handle(Geom2d_BSplineCurve) Joined(const std::vector<Handle(Geom2d_BSplineCurve)> &spans) {
             if (spans.size() == 1)
@@ -186,6 +209,51 @@ namespace planex2d {
                 m((int)i + 1) = mults[i];
             }
             return new Geom2d_BSplineCurve(p, u, m, spans.front()->Degree());
+        }
+
+        struct AtPole {
+            double own = 0.0;
+            double angle = 0.0;
+        };
+
+        // the face's real edges at a pole: each one's own u there and its angle on the analytic surface a tenth of the way along
+        // it: OCC's curve may run past the pole within its tolerance next to it (a converted cone's edge of tolerance 12 runs
+        // 0.025 beyond the apex, where the angle reads half a turn off)
+        std::vector<AtPole> RealEdgesAt(const TopoDS_Vertex &pole, const TopoDS_Face &holder, const BRepAdaptor_Surface &s) {
+            std::vector<AtPole> out;
+            for (TopExp_Explorer x(holder, TopAbs_EDGE); x.More(); x.Next()) {
+                const TopoDS_Edge &e = TopoDS::Edge(x.Current());
+                TopoDS_Vertex a, b;
+                TopExp::Vertices(e, a, b);
+                if (BRep_Tool::Degenerated(e) || (!a.IsSame(pole) && !b.IsSame(pole)))
+                    continue;
+                double first, last, v;
+                const Handle(Geom2d_Curve) own = BRep_Tool::CurveOnSurface(e, holder, first, last);
+                const Handle(Geom_Curve) c = BRep_Tool::Curve(e, first, last);
+                const double at = BRep_Tool::Parameter(pole, e), away = std::abs(at - first) < std::abs(at - last) ? last : first;
+                AtPole p;
+                p.own = own->Value(at).X();
+                ParametersOn(s, c->Value(at + 0.1 * (away - at)), p.angle, v);
+                out.push_back(p);
+            }
+            return out;
+        }
+
+        // the own u the face's degenerated edges at a pole run over
+        std::pair<double, double> PoleRun(const TopoDS_Vertex &pole, const TopoDS_Face &holder) {
+            double from = std::numeric_limits<double>::infinity(), to = -from;
+            for (TopExp_Explorer x(holder, TopAbs_EDGE); x.More(); x.Next()) {
+                const TopoDS_Edge &e = TopoDS::Edge(x.Current());
+                if (!BRep_Tool::Degenerated(e) || !TopExp::FirstVertex(e).IsSame(pole))
+                    continue;
+                double first, last;
+                const Handle(Geom2d_Curve) own = BRep_Tool::CurveOnSurface(e, holder, first, last);
+                for (const double t : {first, last}) {
+                    from = std::min(from, own->Value(t).X());
+                    to = std::max(to, own->Value(t).X());
+                }
+            }
+            return {from, to};
         }
 
     }
@@ -243,6 +311,8 @@ namespace planex2d {
     Handle(Geom2d_Curve) CurveOnAnalytic(const TopoDS_Edge &edge, const BRepAdaptor_Surface &s, double tol) {
         double first, last;
         const Handle(Geom_Curve) c = BRep_Tool::Curve(edge, first, last);
+        if (const Handle(Geom2d_Curve) line = IsoLineOn(s, c, first, last, tol))
+            return line;
         std::vector<double> ends{first};
         // a knot within OCC's parametric precision of an end makes no span (a circle's knot at 2 pi, its range ending a rounding below)
         if (const Handle(Geom_BSplineCurve) b = Handle(Geom_BSplineCurve)::DownCast(c); !b.IsNull())
@@ -287,6 +357,20 @@ namespace planex2d {
             ParametersOn(s, h.Value(q.X(), q.Y()), pu, pv);
             end = i == 0 ? pu : pu + turn * std::round((end - pu) / turn);
             start = i == 0 ? pu : start;
+        }
+        // OCC's Boolean may leave a pole's degenerated edges running past the face in its own (u, v) (a converted cone's half,
+        // 270 degrees): their run goes from one real edge's angle to the other's, the way the samples turn, each edge its share
+        // by its own u; both ends at one angle (the face's seam there twice) make a whole turn
+        const std::vector<AtPole> real = RealEdgesAt(TopExp::FirstVertex(edge), holder, s);
+        const auto [from, to] = PoleRun(TopExp::FirstVertex(edge), holder);
+        if (std::abs(b.X() - a.X()) > std::abs(b.Y() - a.Y()) && real.size() == 2 && to > from && end != start) {
+            const bool firstAtFrom = std::abs(real[0].own - from) <= std::abs(real[1].own - from);
+            const AtPole &at = firstAtFrom ? real[0] : real[1], &other = firstAtFrom ? real[1] : real[0];
+            const double way = (end - start) * (b.X() - a.X()) > 0.0 ? 1.0 : -1.0;
+            const double wrapped = std::fmod(way * (other.angle - at.angle), turn), span = wrapped < 0.0 ? wrapped + turn : wrapped;
+            const double angles = span < 1e-6 ? turn : span;
+            start = at.angle + way * angles * (a.X() - from) / (to - from);
+            end = at.angle + way * angles * (b.X() - from) / (to - from);
         }
         ParametersOn(s, BRep_Tool::Pnt(TopExp::FirstVertex(edge)), pu, pv);
         TColgp_Array1OfPnt2d poles(1, 2);

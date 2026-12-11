@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 
 import math
+import re
 
 import warnings
 
@@ -66,8 +67,10 @@ def test_a_varying_radius_follows_the_points():
 def test_a_fillet_that_does_not_fit_names_its_chain():
     b = box()
     e = edge_at(b, 5, 0, 5)
-    with pytest.raises(ValueError, match=r"^Fillet: OCC cannot make the chains through \(Box\.\d+\.Edge\.\d+\); a smaller size may fit"):
-        b.Filleted(e, 6)
+    rod = px3.Cylinder((0, 0, 0), 5, 10)
+    rim = max((x for x in rod.edges if x.kind == "circle"), key=lambda x: x.center[2])
+    with pytest.raises(ValueError, match=r"^Fillet: OCC cannot make the chains through \(Cylinder\.\d+\.Edge\.\d+\); a smaller size may fit"):
+        rod.Filleted(rim, 6)
     with pytest.raises(ValueError, match=r"^Fillet: Box\.\d+\.Edge\.\d+ is an edge of another part"):
         box().Filleted(e, 1)
     with pytest.raises(ValueError, match=r"^Fillet: r = 0, a size is positive"):
@@ -95,6 +98,163 @@ def test_a_chamfer_takes_one_or_two_lengths_or_a_length_and_an_angle():
     with pytest.raises(ValueError, match=r"^Chamfer: angle = 90, the angle is in \(0, 90\) degrees"):
         b.Chamfered(e, 1, angle=90)
     assert b.Chamfer(e, 1) is b and len(b.faces) == 7
+
+
+def plate():
+    return px3.Box((0, 0, 0), 40, 40, 10)
+
+
+def rounded_then(base, at, size, features, call="Filleted"):
+    """the reference: the part rounded before its features, which come after as they are"""
+    r = getattr(base, call)([edge_at(base, *p) for p in at], size)
+    for sign, feature in features:
+        r = r - feature if sign < 0 else r + feature
+    return r.mass
+
+
+def sound(part):
+    check = px.debug.CheckShape(part)
+    return check["valid"] and check["free_edges"] == 0
+
+
+def local(id):
+    """an id without its shape's own prefix, which every new shape changes"""
+    return re.sub(r"^Shape\.\d+\.", "", id)
+
+
+@pytest.mark.parametrize("call, size", [("Filleted", 5), ("Chamfered", 4)])
+def test_a_rounding_into_a_nearby_hole_is_the_edge_rounded_before_the_hole(call, size):
+    hole = lambda: px3.Cylinder((20, 6, -1), 3, 12)
+    part = plate() - hole()
+    out = getattr(part, call)(edge_at(part, 20, 0, 10), size)
+    assert out.mass == pytest.approx(rounded_then(plate(), [(20, 0, 10)], size, [(-1, hole())], call), rel=TOL) and sound(out)
+
+
+def test_a_boss_beside_the_edge_stays_whole_and_keeps_its_id_and_properties():
+    boss = lambda: px3.Cylinder((20, 6, 10), 3, 5)
+    part = plate() + boss()
+    wall = next(f for f in part.faces if f.kind == "cylinder")
+    wall.col, wall.name, wall.maxh = (0.2, 0.4, 0.6, 1.0), "boss wall", 0.7
+    out = part.Filleted(edge_at(part, 20, 0, 10), 5)
+    down = px3.Cylinder((20, 6, 5), 3, 10)
+    assert out.mass == pytest.approx(rounded_then(plate(), [(20, 0, 10)], 5, [(1, down)]), rel=TOL) and sound(out)
+    walls = [f for f in out.faces if local(f.id) == local(wall.id)]
+    assert len(walls) == 1 and walls[0].name == "boss wall" and walls[0].maxh == 0.7
+    assert walls[0].col == pytest.approx((0.2, 0.4, 0.6, 1.0))
+    rounds = [local(f.id) for f in out.faces if local(f.id).startswith("Fillet.")]
+    assert rounds and all(re.fullmatch(r"Fillet\.\d+\.Face\.\d+", r) for r in rounds) and len(set(rounds)) == len(rounds)
+
+
+def test_a_hole_in_the_floor_of_an_inside_corner_runs_through_the_fillet_and_keeps_its_properties():
+    ell = lambda: px3.Unify([px3.Box((0, 0, 0), 40, 40, 10), px3.Box((0, 0, 0), 40, 10, 40)])
+    hole = lambda: px3.Cylinder((20, 14, -100), 3, 200)
+    part = ell() - hole()
+    wall = next(f for f in part.faces if f.kind == "cylinder")
+    wall.name, wall.maxh = "bore", 0.3
+    out = part.Filleted(edge_at(part, 20, 10, 10), 3)
+    assert out.mass == pytest.approx(rounded_then(ell(), [(20, 10, 10)], 3, [(-1, hole())]), rel=TOL) and sound(out)
+    walls = [f for f in out.faces if local(f.id) == local(wall.id) or local(f.id).startswith(local(wall.id) + ".")]
+    assert walls and all(f.name == "bore" and f.maxh == 0.3 for f in walls)
+
+
+def test_a_rounding_that_takes_up_a_face_rounds_and_one_wider_than_the_face_raises():
+    cube = px3.Box((0, 0, 0), 10, 10, 10)
+    assert cube.Filleted(edge_at(cube, 5, 0, 10), 10).mass == pytest.approx(250 * math.pi, rel=TOL)
+    assert cube.Filleted([edge_at(cube, 5, 0, 10), edge_at(cube, 5, 10, 10)], 5).mass == pytest.approx(500 + 125 * math.pi, rel=TOL)
+    b = box()
+    with pytest.raises(ValueError, match=r"^Fillet: the rounding of \([\w.]+\) runs past the faces beside it; a smaller size may fit"):
+        b.Filleted(edge_at(b, 5, 0, 5), 6)
+
+
+def test_a_rounding_at_the_foot_of_an_arch_runs_out_where_the_arch_ends():
+    block = lambda: px3.Box((0, 0, 0), 20, 25, 10)
+    arch = lambda: px3.Cylinder((10, 15, 10), (10, 25, 10), 10) * px3.Box((0, 15, 10), 20, 10, 20)
+    part = block() + arch()
+    out = part.Filleted(edge_at(part, 10, 15, 10), 1)
+    corner = px3.Box((0, 14, 10), 20, 1, 1) - px3.Cylinder((-1, 14, 11), (21, 14, 11), 1)
+    ref = (block() + arch() + corner * px3.Cylinder((10, -100, 10), (10, 100, 10), 10)).mass
+    assert out.mass == pytest.approx(ref, rel=1e-7) and sound(out)
+
+
+@pytest.mark.parametrize("case", ["y_corner", "slanted_in", "slanted_out", "step_end", "step_mixed", "l_loop", "two_inside"])
+def test_roundings_near_holes_equal_the_part_rounded_before_its_holes(case):
+    if case == "step_mixed":
+        from planex._planex import _px3
+
+        _px3._PreSplitCheckParts(False)
+    hole = lambda: px3.Cylinder((15, 6, -1), 3, 12)
+    if case == "y_corner":
+        base, at, size, hole = plate, [(20, 0, 10), (40, 20, 10), (40, 0, 5)], 4, lambda: px3.Cylinder((36, 4, -1), 1.5, 12)
+    elif case.startswith("slanted"):
+        lean = (1, 0, 0.5) if case == "slanted_in" else (1, 0, -0.5)
+        cut = lambda: px3.Box((35, -10, -50), 100, 100, 100).Rotated((35, 0, 0), (0, 1, 0), math.degrees(math.atan2(lean[2], lean[0])))
+        base, at, size = (lambda: plate() - cut()), [(15, 0, 10)], 5
+    elif case.startswith("step"):
+        base = lambda: px3.Unify([plate(), px3.Box((20, 0, 0), 20, 40, 30)])
+        at, size, hole = [(10, 0, 10)] + ([(20, 20, 10)] if case == "step_mixed" else []), 4, lambda: px3.Cylinder((10, 6, -1), 3, 12)
+    elif case == "l_loop":
+        base = lambda: px3.Unify([px3.Box((0, 0, 0), 40, 20, 5), px3.Box((0, 0, 0), 20, 40, 5)])
+        at = [e.center for e in base().edges if e.kind == "line" and e.start[2] == 5 and e.end[2] == 5]
+        size, hole = 2.5, lambda: px3.Cylinder((30, 3.5, -1), 1.5, 7)
+    else:
+        base = lambda: px3.Box((0, 0, 0), 40, 40, 20) - px3.Box((-1, 18, 10), 42, 4, 11)
+        at, size, hole = [(20, 18, 10), (20, 22, 10)], 1.9, lambda: px3.Cylinder((15, -1, 12), (15, 18.5, 12), 1.5)
+    part = base() - hole()
+    out = part.Filleted([edge_at(part, *p) for p in at], size)
+    through = (lambda: px3.Cylinder((15, -1, 12), (15, 20, 12), 1.5)) if case == "two_inside" else hole
+    # the copy's corner blend of an outside and an inside edge differs from OCC's on the whole part by a few 1e-9
+    rel = 1e-8 if case == "step_mixed" else TOL
+    assert out.mass == pytest.approx(rounded_then(base(), at, size, [(-1, through())]), rel=rel) and sound(out)
+
+
+@pytest.mark.xfail(strict=True, raises=RuntimeError, reason="the pre-split leaves a part invalid on the plane y = 0")
+def test_the_pre_split_keeps_both_parts_valid_where_a_rounding_meets_a_stepped_wall():
+    stepped = px3.Unify([plate(), px3.Box((20, 0, 0), 20, 40, 30)])
+    part = stepped - px3.Cylinder((10, 6, -1), 3, 12)
+    part.Filleted([edge_at(part, 10, 0, 10), edge_at(part, 20, 20, 10)], 4)
+
+
+def test_a_rounding_reaching_a_feature_beside_a_curved_face_raises():
+    rod = px3.Cylinder((0, 0, 0), 20, 40) - px3.Cylinder((16, 0, 30), 2, 20)
+    rim = max((x for x in rod.edges if x.kind == "circle" and x.center[2] == 40), key=lambda x: x.mass)
+    with pytest.raises(ValueError, match=r"^Fillet: the rounding of \([\w.]+\) reaches a feature beside it \(a hole, a "
+                                         r"boss, a slot\) where a face beside it is curved"):
+        rod.Filleted(rim, 5)
+
+
+def test_roundings_away_from_features_stay_occs_own():
+    holes = lambda: px3.Unify([px3.Cylinder((5 + 10 * i, 5 + 10 * j, -1), 2, 7) for i in range(4) for j in range(4)])
+    part = px3.Box((0, 0, 0), 40, 40, 5) - holes()
+    top = [e for e in part.edges if e.kind == "line" and e.start[2] == 5 and e.end[2] == 5]
+    out = part.Filleted(top, 1)
+    assert out.mass == pytest.approx(rounded_then(px3.Box((0, 0, 0), 40, 40, 5), [e.center for e in top], 1, [(-1, holes())]), rel=TOL)
+
+
+def split_on_one_surface(monkeypatch, *boxes):
+    monkeypatch.setattr(px.config, "occ_fuse_merge_faces", False)
+    return px3.Unify([px3.Box(*b) for b in boxes])
+
+
+def test_a_rounding_that_takes_in_a_strip_on_one_surface_merges_the_faces_beside_it(monkeypatch):
+    part = split_on_one_surface(monkeypatch, ((0, 1.5, 0), 10, 8.5, 5), ((0, 0, 0), 10, 1.5, 5))
+    front = edge_at(part, 5, 0, 5)
+    for call, size, mass in (("Filleted", 2, 500 - (4 - math.pi) * 10), ("Chamfered", 2, 500 - 2 * 10)):
+        with pytest.warns(px.PlanexWarning, match=rf"^{call[:-2]}: OCC makes it only with the faces on one surface beside the edges merged: "
+                                                  r"Box\.\d+\.Face\.[\d.]+, Box\.\d+\.Face\.[\d.]+; "):
+            rounded = getattr(part, call)(front, size)
+        check = px.debug.CheckShape(rounded)
+        assert rounded.mass == pytest.approx(mass, rel=TOL) and check["valid"] and check["free_edges"] == 0
+        assert len(rounded.faces) == 8 and len(part.faces) == 10
+    rounded = part.Filleted(front, 1)
+    assert len(rounded.faces) == 11 and rounded.mass == pytest.approx(500 - (1 - math.pi / 4) * 10, rel=TOL)
+
+
+def test_a_rounding_across_faces_on_one_surface_that_fits_keeps_them_without_a_warning(monkeypatch):
+    part = split_on_one_surface(monkeypatch, ((0, 0, 0), 10, 10, 10), ((10, 0, 0), 10, 10, 10))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        rounded = part.Filleted([e for e in part.edges if e.center[1] == 0 and e.center[2] == 10], 2)
+    assert len(rounded.faces) == 12 and rounded.mass == pytest.approx(2000 - (4 - math.pi) * 20, rel=TOL)
 
 
 def ring():

@@ -34,10 +34,10 @@ namespace planex2d {
                 BRepClass_FaceClassifier where(face, gp_Pnt(m.x, m.y, 0.0), Precision::Confusion());
                 if (where.State() != TopAbs_IN)
                     continue;
+                // OCC's way, as its Booleans leave one: the edge internal, its wire forward (an internal wire fails OCC's check)
                 TopoDS_Wire w;
                 builder.MakeWire(w);
-                builder.Add(w, e->edge);
-                w.Orientation(TopAbs_INTERNAL);
+                builder.Add(w, e->edge.Oriented(TopAbs_INTERNAL));
                 face.Free(true);
                 builder.Add(face, w);
             }

@@ -3,6 +3,21 @@
 ## v0.5.0
 
 ### Added
+- `merge_faces=` on `px3.FromStep`, `px3.FromBrep`, `FromIges` and `FromOCC`: True merges the faces of what they read
+  that lie on one surface and touch into one face, as `px3.MergeFaces` does; `px.config.merge_faces_on_import`
+  (default False) sets it for every read, `px.FromStep` and `px.FromBrep` included where they read through
+  OpenCASCADE. A merge its check refuses keeps the faces as read, with a warning.
+- `px3.Imprint(part, curves)` and `part.Imprinted(curves)`: the part with its faces split along curves lying on them
+  (from `px3.Develop` or `px3.Projection`), as one part; a curve ending inside a face or running off the faces leaves
+  nothing there, the new edges take the curves' names, and a warning says so where no face splits.
+- `px.config.occ_planex_intersects_analytic_faces` (a prototype, False by default): px3's `Unify`, `Subtract` and
+  `Intersect` of two solids that `px.config.occ_refuse_nearly_coincident_faces` refuses go through planex's own
+  intersection of their faces instead: each pair of faces' cut traced in one face's (u, v), the faces split there, the
+  pieces kept by the operation. Two spheres of radius 100, 1e-3 apart, then unite, meet and cut exactly (OpenCASCADE
+  alone returns the cut empty). It takes planes, cylinders, cones, spheres and tori against planes, cylinders, cones and
+  spheres; elsewhere the parts are refused as before.
+- `px.config.occ_fuse_skip_edge_contacts` (default True): False lets OpenCASCADE intersect every pair of faces in px3's
+  Booleans, `Glue`, `Split`, `Trim` and `Pocket`, to compare times or results.
 - `px.config.occ_fuse_merge_faces` (default True): False keeps the faces of px3's unions, differences, common parts and
   of the pieces of Split and Trim as OpenCASCADE makes them, instead of merging the faces that lie on one surface and
   touch.
@@ -335,6 +350,66 @@
   with the same `unit=` and `scale=`. The file calls are the same in `px3` (`px3.FromStep is px.FromStep`).
 
 ### Changed
+- px3's areas (`Measure`, a face's or a surface part's `mass`) of faces whose own rule in OpenCASCADE is not exact (a
+  cylinder or cone trimmed by a curve of intersection, a surface of revolution, a B-spline) come from planex's
+  integrals over the face's (u, v) region; planes, cylinders, cones, spheres and tori bounded by lines, circles and
+  ellipses keep OpenCASCADE's exact rule. Volumes of solids with such faces came from planex already.
+- px3's `Fillet` and `Chamfer` check what OpenCASCADE makes: a result with a shell opened or a face OpenCASCADE's
+  check refuses counts as a failure. Where OpenCASCADE fails, they try once more with the faces on one surface at the
+  chains merged (a strip narrower than the size beside the edge: a box's top split 1.5 from the edge rounded by 2) and
+  say so in a warning naming the merged faces.
+- px3's `Fillet` and `Chamfer` round an edge near a feature themselves where the faces beside it are flat: where the
+  strip the rounding takes on such a face reaches a hole, a boss, a slot or the face's far side (a face the rounding
+  takes up), or meets another chain's strip on one face, the result is the edge rounded as if the feature came after
+  it: a hole runs through the rounding's material, a boss stays whole down through what the rounding takes, a face
+  taken up exactly is rounded to its far edge, and the rounding runs out where a face beside it ends at the chain's end.
+  OpenCASCADE alone rounds such edges wrong without an error (its blend rests on the hole's wall), refuses them or
+  crosses itself; elsewhere it rounds as before. A rounding wider than a face beside it (the line where it meets the
+  face leaves the face) raises, as OpenCASCADE refuses it: every rounding stays tangent to the faces it was asked
+  between. Where a face beside such a chain is curved the call raises too; both errors name the chains ("runs past the
+  faces beside it", "reaches a feature beside it ... where a face beside it is curved"). Every rounding is checked for
+  crossing itself (vertices on vertices, edges crossing, an edge through a face); such a result counts as a failure. A
+  crash inside OpenCASCADE's rounding becomes a failure with its chains named instead of ending the process.
+- px3's `Split` and `Trim` take curves lying on the part's faces as the cutter: those faces split in planex's (u, v)
+  where the curves separate them; a surface part comes back as its pieces, a solid as one piece with its faces split.
+  `px3.Glue` splits a face along a curve lying on it (planes, cylinders, cones, spheres, tori) in planex before
+  OpenCASCADE, the whole curve kept.
+- `Split` and `Trim` (of planex's faces, wires and shapes, and of px3's parts) warn where the cutter separates nothing;
+  the input comes back as it is, as before.
+- Raised and engraved outlines (`dir=px3.Normal`, `face=`) and `px3.Face(boundary, surface=)` cut their region out of
+  the face in planex's (u, v), as px3's Booleans cut faces, instead of with OpenCASCADE's splitter.
+- Where px3's Booleans, Glue, Split and Trim cut curved faces in planex, an edge that is a line along or a circle round
+  a cylinder, cone, sphere or torus keeps an exact line as its curve on the face (was interpolated within the edge's
+  tolerance), so OpenCASCADE's offsets and thickenings of those faces later stay exact.
+- `px3.Develop`: on a cylinder a line along the axis becomes an exact line and one around it an exact arc; on cones,
+  spheres, tori and revolved profiles (and with `px3.DevelopV`) the developed curves lie within 1e-9 of the result's
+  size of their exact form (at least 1e-9, at most 1e-7), where OpenCASCADE interpolated a fixed number of points.
+- `px3.StackedPrisms` (and `px.FromKiCad`'s boards in 3d) builds the walls of a region with many faces several times
+  faster: 900 square prisms 0.31 s, was 1.56 s.
+- px3's volumes, centres and inertia of solids with a face OpenCASCADE does not integrate exactly (B-spline, extrusion
+  and revolution surfaces, or analytic ones trimmed by other curves) come from planex's own integrals over the faces'
+  (u, v) regions: an extruded ellipse's prism and the ellipsoid exact to about 1e-15, where OpenCASCADE's rule was up
+  to 1.5e-8 off. A merge on a part with very loose edges that OpenCASCADE's volume could not check (it moved by 0.08 %)
+  is now checked and done.
+- px3's unions, differences, common parts, `Glue`, `Split`, `Trim` and `Pocket` leave out of OpenCASCADE's
+  intersections the pairs of faces that can meet only along an edge of one of them: a face on a plane against a face
+  lying on one side of that plane that crosses it where it meets it (a plane at an angle to it, a cylinder whose axis
+  is not parallel to it); OpenCASCADE finds where they meet from the edges; and on a plane planex split first, the
+  pairs of pieces that only meet along their shared edges. The results are the same and come faster where many parts
+  stand on one plane: 900 pads united with their plate in 1.4 s, more than ten times as long before
+  (`px.config.occ_fuse_skip_edge_contacts`).
+- px3's unions of many parts carry the parts' ids and properties to the result faster: 900 pads united with their
+  plate in 0.85 s with `px.config.occ_fuse_pre_split` off (was 1.46 s). The ids and properties are the same.
+- `px.debug.CheckShape` no longer counts a sphere's poles and a cone's apex as free edges: a closed sphere or cone has
+  `free_edges` 0, as "closed" says (a sphere counted 2, one merged from two halves 4). An edge OpenCASCADE marks
+  degenerated where the surface does not collapse to a point still counts.
+- `px3.MergeFaces` on a part whose own edges are too loose for its size to be checked (OpenCASCADE's section of two
+  tangent cylinders left edges of tolerance 29.75 on a tube 50 across, and OpenCASCADE's volume of the part moved
+  0.08 % with a merge that changed no face) raises a ValueError naming the loosest edge and its tolerance; before, a
+  RuntimeError blamed the merge. The merge after px3's Booleans leaves such faces as they were, as before.
+- px3's unions, differences, common parts, `Glue`, `Split`, `Trim` and `Pocket` run once more on the parts as given,
+  without planex's pre-split, where OpenCASCADE fails on the pre-split's pieces (it raises, or a union comes back
+  without a solid); the reason is counted with the pre-split's others. Before, only such a union was done again.
 - `px3.MergeFaces` and the merge after px3's Booleans merge a free-form face (a B-spline or other surface) that lies as
   a whole on the plane, cylinder, cone, sphere or torus of a face it meets, within planex's tolerance: the merged face
   lies on that surface (a loft's flat side and the box's side it continues, a ball's half stored as a B-spline and the
@@ -464,6 +539,14 @@
   (planex2d-occ with planex2d-webgpu), which draws them too (`px.Plot3d(face)` becomes `px3.Plot3d(face)`).
 
 ### Fixed
+- A planex face with an edge inside it (a line ending in the face, kept by `px.Glue`) passes OpenCASCADE's check once
+  in 3D: the edge is internal in a forward wire, as OpenCASCADE's own Booleans leave one (was an internal wire).
+- `px3.StackedPrisms`: a wall on a circle whose cap edge was split elsewhere could get that edge's curve on the wall a
+  full turn away from its seam, and a wall on a spline outline a curve that followed its edge only within a tolerance;
+  both left the solid invalid for OpenCASCADE's check. The curves now lie on the wall's own range and match their edges.
+- px3's Booleans of parts with faces on one curved surface (a loft's halves, cut lofts): the pieces planex splits on the
+  surface end exactly at the parts' corners; before, up to 1.3e-8 off them, which put the results' volumes up to about
+  1e-9 off (relative). On 80 cut lofts the volumes now lie within 6e-16 of the expected ones in the median.
 - `px3.MergeFaces` and the merge after px3's Booleans merge flat faces whose corners OpenCASCADE computed with the much
   larger tools a part was cut with (a cylinder's cap cut twice through its axis by large boxes stayed in four pieces,
   depending on the order of the cuts): faces count as on one surface within planex's tolerance of the whole part, not of
@@ -476,6 +559,40 @@
 - `px3.MergeFaces`, the merge after px3's Booleans and their pre-split take faces on copies of one B-spline or Bezier
   surface as one surface where the faces cover different parts of it (a B-spline cylinder's cells cut through and
   across its axis stayed in up to four side faces): the surfaces' own corners are compared, not the faces'.
+- `px3.MergeFaces` and the merge after px3's Booleans merge the faces of a body that touches another along a circle on
+  each side of the contact, never across it (two touching tori, each cut into cells: all 8 faces stayed, now 4 as for
+  the whole tori); before, nothing on such a surface merged. A band of a torus that ends on the torus's own seam circle
+  merges too.
+- px3's Booleans on parts cut apart from one solid (a cylinder's quarters, each cut by px3) no longer give an invalid
+  solid of the wrong volume where the parts meet on the solid's seam: planex's copy of the parts for OpenCASCADE now
+  copies their geometry too (the time unchanged).
+- `px3.MergeFaces` and the merge after px3's Booleans merge faces on a free-form surface with faces on a copy of it turned
+  over (flat B-spline caps of a part and of its flipped copy stayed apart: their faces' senses are now compared through
+  the map between the two descriptions).
+- px3's Booleans with the pre-split on, on a part on a free-form surface and a part on a copy of it turned over (a
+  B-spline cylinder's wedge and its mirrored copy): the union and the common came out empty, the difference half the
+  volume; the pre-split now turns a piece over where the face's surface is turned over against the first.
+- `px3.Unify` and `+` of parts that are all empty (an empty common part, for one) return an empty part instead of raising
+  OpenCASCADE's "NoSuchObject".
+- A Part's `Pad` with `until=` a face, and px3's unions with the pre-split on, no longer leave the part empty: where
+  a part's corner lies beside another part's edge in a plane, farther apart than planex's tolerance but within
+  OpenCASCADE's (a second pin boss padded up to a cavity wall the first boss had split: its end's arc 1e-12 inside the
+  wall's circle), the plane is left to OpenCASCADE, as two such corners already were; and a union of solids that
+  comes back without a solid is done again without the pre-split.
+- `px3.RemoveFaces` removes faces that OpenCASCADE 8's defeaturing refuses in the order given (a shelled housing's cast
+  rounds: one left, "OCC cannot remove Face.N", while the same part read back from STEP lost them all): a refused
+  order is tried once more reversed; the error, where that fails too, names the faces the given order left.
+- `px3.MergeFaces` and the merge after px3's Booleans merge faces that meet only at one corner on their way round a
+  surface (a slot's wall pinched where the slot touches the tube): the border's chaining there follows the face it came
+  along; before, it refused the faces as meeting only at points.
+- `px3.MergeFaces` and the merge after px3's Booleans: the check of the merged part's size allows a file's loose edges
+  at most 1e-6 of the size (a file with edges of tolerance 2.7e-4 allowed several percent).
+- `px3.MergeFaces` and the merge after px3's Booleans merge a cone's side whose apex piece is a B-spline cell next to a
+  mirrored cell: the apex's span is read from the edges meeting there a tenth of the way along them (OpenCASCADE's edge
+  there ran past the apex within its tolerance of 12); before, the side was refused.
+- px3's Booleans on parts with many faces on one plane (a plate with 900 pads): the merge after the Boolean no longer
+  measures a large face once per neighbour (7 s of a 12 s union, now none), and the pre-split leaves out the planes where
+  the parts' faces do not meet (3.3 s, now 0.4 s); the results unchanged.
 - `px3.MergeFaces` and the merge after px3's Booleans merge coplanar faces of a part far from the origin whose planes
   agree to rounding only (a part 2000 mm out: 25 merges were missed); the planes' tilt is weighed by the face's own size.
 - px3's Booleans: two lofted parts whose caps share a plane and touch (a loft's sections are circles only within its
@@ -754,6 +871,32 @@
   `px.normal` selector had it inward, an assembly's constraints on such a face and a sketch placed on it took it so, and
   `px3.MergeFaces` crashed on the faces. A mirror makes a plane's frame left-handed; the outward normal now takes that
   into account.
+- `px3.Glue` of sheets and solids took several times longer with the sheets first (a board's copper sheets and its
+  prism: 6 s against 0.6 s); the order no longer matters.
+- px3's Booleans of parts with many faces on shared surfaces took longer than OpenCASCADE alone (a four-layer board's
+  three dielectric prisms and four copper sheets: 36 s against 30 s): each step of the pre-split rebuilt and mapped
+  the whole parts it changed. It now rebuilds only the faces it changes (11 s); the result is the same.
+- px3's `Unify`, `Subtract`, `Intersect` and `Glue` (and `+`, `-`, `*`) raise where two parts' faces lie almost on one
+  another over most of their area: closer than 1e-4 of their size, yet too far apart to be one surface (two spheres of
+  radius 100, 1e-3 apart). OpenCASCADE's intersection fails there without an error (the cut came back empty, the common
+  the whole sphere). The error names the two faces and the gap. `px.config.occ_refuse_nearly_coincident_faces = False`
+  hands such parts to OpenCASCADE as they are.
+- `Simplify` (and the board readers' cleanup, `px.FromKiCad` and the others, with `merge_small_faces_instead`) merged a
+  small face into its neighbour so that a third face's corner was left on the merged face's edge without cutting it;
+  a later Boolean of the layer could then turn a hole into a face (a four-layer board's copper cut by its outline
+  covered four drill holes, and `px3.StackedPrisms` of it came out open, four wall faces missing). The merged face keeps
+  the corners now.
+- px3's `Unify`, `Subtract` and `Intersect` of solids (and `+`, `-`, `*`) no longer return OpenCASCADE's result where it
+  found where the solids meet but did not cut their faces there (two cylinders tangent at a seam corner: the cut came back
+  as the first cylinder unchanged; crossing cylinders of radii 1 and 1.00001: an invalid union): after a retry without
+  the pre-split the call raises a ValueError naming it. A union of solids that comes back without a solid raises too.
+- px3's `Intersect` of solids (and `*`) no longer returns an empty shape where OpenCASCADE's common of solids that
+  overlap comes back empty without an error (two cylinders tangent at a seam corner: empty instead of 74.86; two lofts
+  sharing an end section; a loft and a large cylinder): after a retry without the pre-split the call raises a ValueError
+  naming a face of one part that lies inside the others. Solids that do not overlap still give an empty common.
+- A px3 Boolean of two parts sharing a free-form edge on a plane (the boundary of one rounding reaching both) could
+  leave a part's curved face invalid inside the pre-split, where OpenCASCADE's whole Boolean then took over; that plane
+  is now left to OpenCASCADE from the start.
 - `px3.Glue` of a sheet onto a solid measured more volume than the solid (a unit box with a 0.5 x 0.5 sheet on it:
   1.0278): the glued part holds the sheet's faces beside the solid, and they were counted as volume. A part with faces
   besides its solids measures its solids' volume, center and inertia.

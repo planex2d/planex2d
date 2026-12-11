@@ -130,6 +130,18 @@ def test_a_wall_trimmed_by_a_cross_hole_measures_exactly():
     assert hub.mass - chamfered.mass == pytest.approx(2 * 2 * math.pi * (26 - 2 / 3), rel=1e-9)
 
 
+def test_a_wall_trimmed_by_a_cross_hole_measures_its_area_exactly():
+    R, r, h, n = 10.0, 3.0, 40.0, 256
+    k = r / R
+    # one patch of the wall inside the hole: 2 r^2 cos^2 p / sqrt(1 - k^2 sin^2 p) over half a turn; the hole's own wall:
+    # 2 r sqrt(R^2 - r^2 cos^2 p) over a turn; both smooth and periodic, so the trapezoid rule is exact to rounding
+    patch = sum(2 * r * r * math.cos(p) ** 2 / math.sqrt(1 - (k * math.sin(p)) ** 2) for p in (math.pi * (i / n - 0.5) for i in range(n))) * math.pi / n
+    bore = sum(2 * r * math.sqrt(R * R - (r * math.cos(p)) ** 2) for p in (2 * math.pi * i / n for i in range(n))) * 2 * math.pi / n
+    part = px3.Cylinder((0, 0, 0), R, h) - px3.Cylinder((-11, 0, 20), (11, 0, 20), r)
+    # the curves where the cylinders meet are OCC's B-spline approximations (1e-7): the faces themselves are that close
+    assert part.Measure()["area"] == pytest.approx(2 * math.pi * R * h - 2 * patch + bore + 2 * math.pi * R * R, rel=1e-9)
+
+
 @pytest.mark.parametrize("name", ["elliptic_prism", "elliptic_prism_nurbs", "elliptic_prism_halves"])
 def test_an_extruded_ellipse_measures_its_area_exactly(name):
     from pathlib import Path
@@ -139,7 +151,61 @@ def test_an_extruded_ellipse_measures_its_area_exactly(name):
     perimeter = sum(math.sqrt(100 * math.sin(t) ** 2 + 25 * math.cos(t) ** 2) for t in (2 * math.pi * k / n for k in range(n))) * 2 * math.pi / n
     m = prism.Measure()
     assert m["area"] == pytest.approx(2 * math.pi * 50 + 20 * perimeter, rel=1e-9)
-    # OCC's volume rule on these faces stays up to 1e-8 off
-    assert m["volume"] == pytest.approx(math.pi * 50 * 20, rel=1e-7)
+    # planex's integrals; OCC's volume rule on these faces was up to 1e-8 off
+    assert m["volume"] == pytest.approx(math.pi * 50 * 20, rel=1e-10)
     side = [f for f in prism.faces if f.bounding_box[1][2] - f.bounding_box[0][2] > 10]
     assert sum(f.mass for f in side) == pytest.approx(20 * perimeter, rel=1e-9)
+
+
+@pytest.mark.parametrize("offset", [(0.0, 0.0, 0.0), (5000.0, -3000.0, 2000.0)])
+def test_an_extruded_ellipse_in_b_spline_form_measures_its_volume_center_and_inertia_exactly(offset):
+    from pathlib import Path
+
+    a, b, h = 10.0, 5.0, 20.0
+    prism = px3.FromBrep(Path(__file__).parent / "data" / "measure" / "elliptic_prism_nurbs.brep").Translated(offset)
+    m = prism.Measure()
+    volume = math.pi * a * b * h
+    assert m["volume"] == pytest.approx(volume, rel=1e-12)
+    assert m["center"] == pytest.approx((offset[0], offset[1], offset[2] + h / 2), abs=1e-9 * (1 + max(map(abs, offset))))
+    if offset == (0.0, 0.0, 0.0):
+        inertia = m["inertia"]
+        expected = [volume * (b * b / 4 + h * h / 12), volume * (a * a / 4 + h * h / 12), volume * (a * a + b * b) / 4]
+        assert [inertia[k][k] for k in range(3)] == pytest.approx(expected, rel=1e-10)
+
+
+@pytest.fixture
+def planex_integrals():
+    from planex._planex import _px3
+
+    yield _px3._PlanexIntegrals
+    _px3._PlanexIntegrals(False)
+
+
+def close_entries(a, b, tol):
+    return all(abs(x - y) <= tol for x, y in zip(a, b))
+
+
+SHAPES_OCC_INTEGRATES_EXACTLY = {
+    "box": lambda: px3.Box((1, 2, 3), 10, 20, 5),
+    "cylinder": lambda: px3.Cylinder((0, 0, 0), 3, 7),
+    "cone": lambda: px3.Cone((0, 0, 0), 3, 1, 5),
+    "apex": lambda: px3.Cone((2, 0, 1), 5, 0, 10),
+    "sphere": lambda: px3.Sphere((1, 1, 1), 2),
+    "torus": lambda: px3.Torus((0, 0, 0), 10, 2),
+    "far plate with a hole": lambda: px3.Box((5000, -3000, 2000), 40, 30, 8) - px3.Cylinder((5020, -2985, 1999), 6, 10),
+}
+
+
+@pytest.mark.parametrize("name", list(SHAPES_OCC_INTEGRATES_EXACTLY))
+def test_planex_integrals_agree_with_occ_where_its_rule_is_exact(name, planex_integrals):
+    shape = SHAPES_OCC_INTEGRATES_EXACTLY[name]()
+    occ = shape.Measure()
+    planex_integrals(True)
+    planex = shape.Measure()
+    for key in ("volume", "area"):
+        assert planex[key] == pytest.approx(occ[key], rel=1e-12), key
+    size = 1.0 + max(abs(c) for corner in occ["bounding_box"] for c in corner)
+    assert close_entries(occ["center"], planex["center"], 1e-12 * size)
+    inertia = [x for row in occ["inertia"] for x in row]
+    # OCC integrates about the origin: 5000 away its products of inertia keep 3.5e-11 of the diagonal, planex's 0 by symmetry
+    assert close_entries(inertia, [x for row in planex["inertia"] for x in row], 1e-10 * max(map(abs, inertia)))

@@ -143,20 +143,35 @@ def standing_loft(sections, placement):
     return placed(px3.MultiSections(faces, solid=True), placement)
 
 
+# where OCC fails on the parts as given too, px3 names it
+OCC_FAILS = ("OCC found where the parts meet but did not cut their faces there", "OCC's union of the solids came back without a solid")
+
+
+def outcome(run):
+    try:
+        return run()
+    except ValueError as e:
+        assert any(m in str(e) for m in OCC_FAILS), str(e)
+        return str(e)
+
+
 def check_lofts_on_one_plane(spec):
     where, lofts, placement = spec
     a, b = (standing_loft(s, placement) for s in lofts)
     ops = {"+": lambda: a + b, "*": lambda: a * b, "-": lambda: a - b, "--": lambda: b - a}
-    results = {op: run() for op, run in ops.items()}
+    results = {op: outcome(run) for op, run in ops.items()}
     px.config.occ_fuse_pre_split = False
     try:
-        alone = {op: run() for op, run in ops.items()}
+        alone = {op: outcome(run) for op, run in ops.items()}
     finally:
         px.config.occ_fuse_pre_split = True
     scale = a.mass + b.mass
     for op, out in results.items():
+        if isinstance(out, str) or isinstance(alone[op], str):
+            assert out == alone[op], (op, spec)
+            continue
         assert out.mass == pytest.approx(alone[op].mass, rel=REL, abs=REL * scale), (op, spec)
-        if alone[op].mass > REL * scale:
+        if alone[op].mass > REL * scale and px.debug.CheckShape(alone[op])["valid"]:
             assert px.debug.CheckShape(out)["valid"], (op, spec)
 
 
@@ -170,6 +185,15 @@ PINNED_PLANE += [("inside touching", [[(0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 1.0, 1.0
                                       [(0.5, 0.0, 0.0, 0.5), (0.5, 0.0, 0.5, 0.5)]], ((0.0, 0.0, 1.0), 0.0, (0.0, 0.0, 0.0))),
                  ("inside touching", [[(0.0, 0.0, 0.0, 1.0), (0.5, 0.0, 0.375, 0.5), (0.5, 0.0, 0.875, 0.5), (0.5, 0.0, 1.1796875, 0.5)],
                                       [(0.75, 0.0, 0.0, 0.25), (0.75, 0.0, 0.125, 0.25)]], ((1.0, 0.0, 0.0), 0.0, (0.0, 0.0, 0.0)))]
+# OCC's own, alone as with the pre-split: the union gives no solid, the difference an invalid shape; px3 names both
+LOFT_0524 = [(0.0, 0.0, 0.0, 17.21612500904694), (-2.3019410315085165, -3.822747675973779e-15, 16.870326733253172, 8.60806250452347),
+             (-7.536933906595523, 0.0, 41.18268020149391, 24.17725708417587), (0.0, 5.137009042466035, 62.61430441887245, 8.60806250452347)]
+BASE_0524 = [(8.60806250452347, 0.0, 0.0, 8.60806250452347), (9.533686956682413, 0.0, 12.912093756785206, 6.356557571529391),
+             (8.60806250452347, -0.9980617596313599, 17.21612500904694, 12.912093756785204)]
+PINNED_PLANE += [("inside touching", [LOFT_0524, BASE_0524 + [(10.760078130654339, 0.0, 21.239325340802623, 8.877064457789828)]],
+                  ((0.0, 0.0, 1.0), 0.0, (1.5, 1.9375, 0.0))),
+                 ("inside touching", [LOFT_0524, BASE_0524 + [(8.234959077847822, 0.0, 21.239325340802623, 9.131431995010805)]],
+                  ((0.0, 0.0, -0.38344851550833015), 0.0, (90.75, 1.9375, 0.0)))]
 
 
 @pytest.mark.fuzz

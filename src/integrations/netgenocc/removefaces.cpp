@@ -3,6 +3,7 @@
 
 #include "planex/integrations/netgenocc/removefaces.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -37,25 +38,35 @@ namespace planex2d {
 
     }
 
+    // OCC's defeaturing removes a face or not by the order the faces are given in (a housing's twelve rounds: eleven in
+    // one order, all twelve reversed), so an order it refuses is tried once more reversed; the message names the faces
+    // the given order left
     TopoDS_Shape FacesRemoved(const Shape3 &part, const std::vector<int> &faces, const std::vector<int> &keep) {
-        const std::vector<int> removed = keep.empty() ? faces : FacesUpTo(part, faces, keep);
+        std::vector<int> removed = keep.empty() ? faces : FacesUpTo(part, faces, keep);
         if (removed.size() + keep.size() == (size_t)part.Count(TopAbs_FACE))
             throw std::invalid_argument("RemoveFaces: the faces to remove reach every face not kept; keep= does not close a feature off");
         const TopoDS_Shape solid = part.Exported();
-        BRepAlgoAPI_Defeaturing defeat;
-        defeat.SetShape(solid);
-        for (int f : removed)
-            defeat.AddFaceToRemove(part.SubShape(TopAbs_FACE, f));
-        defeat.SetRunParallel(true);
-        defeat.Build();
         std::string failed;
-        for (int f : removed)
-            if (!defeat.IsDone() || !defeat.IsDeleted(part.SubShape(TopAbs_FACE, f)))
-                failed += (failed.empty() ? "Face." : ", Face.") + std::to_string(f + 1);
-        if (!failed.empty())
-            throw std::invalid_argument("RemoveFaces: OCC cannot remove " + failed + "; their neighbours do not meet when extended");
-        PropagateProperties(defeat, solid);
-        return defeat.Shape();
+        for (int round = 0; round < 2; ++round) {
+            BRepAlgoAPI_Defeaturing defeat;
+            defeat.SetShape(solid);
+            for (int f : removed)
+                defeat.AddFaceToRemove(part.SubShape(TopAbs_FACE, f));
+            defeat.SetRunParallel(true);
+            defeat.Build();
+            std::string left;
+            for (int f : removed)
+                if (!defeat.IsDone() || !defeat.IsDeleted(part.SubShape(TopAbs_FACE, f)))
+                    left += (left.empty() ? "Face." : ", Face.") + std::to_string(f + 1);
+            if (left.empty()) {
+                PropagateProperties(defeat, solid);
+                return defeat.Shape();
+            }
+            if (round == 0)
+                failed = left;
+            std::reverse(removed.begin(), removed.end());
+        }
+        throw std::invalid_argument("RemoveFaces: OCC cannot remove " + failed + "; their neighbours do not meet when extended");
     }
 
 }

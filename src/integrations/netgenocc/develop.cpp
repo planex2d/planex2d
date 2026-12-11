@@ -8,9 +8,18 @@
 #include <limits>
 #include <numbers>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include <BRepBuilderAPI_MakeEdge.hxx>
+#include <gp_Dir2d.hxx>
+#include <gp_Ax2.hxx>
+#include <BRep_Builder.hxx>
+#include <TColStd_HArray1OfReal.hxx>
+#include <Geom_Line.hxx>
+#include <Geom_Circle.hxx>
+#include <Geom2d_Line.hxx>
+#include <GCE2d_MakeSegment.hxx>
 #include <BRepBuilderAPI_MakeVertex.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepLib.hxx>
@@ -189,33 +198,115 @@ namespace planex2d {
         return {u, Along(v0, m)};
     }
 
-    TopoDS_Edge Development::DevelopedEdge(const TopoDS_Edge &e) const {
+    // 1e-9 of the largest coordinate the result reaches, at least 1e-9 and at most OCC's 1e-7
+    double Development::FitTolerance(const TopoDS_Shape &planar) const {
+        double size = 1.0;
+        for (TopExp_Explorer e(planar, TopAbs_EDGE); e.More(); e.Next()) {
+            double f, l;
+            const Handle(Geom_Curve) c = BRep_Tool::Curve(TopoDS::Edge(e.Current()), f, l);
+            for (int k = 0; k <= 8; ++k) {
+                const Vertex hv = plane.ToHV(Vector3Of(c->Value(f + (l - f) * k / 8.0).XYZ()));
+                const gp_Pnt2d uv = UV(hv.x, hv.y);
+                const gp_Pnt p = surface->Value(uv.X(), uv.Y());
+                size = std::max({size, std::abs(p.X()), std::abs(p.Y()), std::abs(p.Z())});
+            }
+        }
+        return std::min(1e-9 * size, 1e-7);
+    }
+
+    // only where the map is affine
+    Handle(Geom2d_Curve) Development::AffineImage(const Handle(Geom2d_Curve) &flat, double f, double l) const {
+        if (Geom2dAdaptor_Curve(flat).GetType() == GeomAbs_Line) {
+            const gp_Pnt2d a = flat->Value(f), b = flat->Value(l);
+            return GCE2d_MakeSegment(UV(a.X(), a.Y()), UV(b.X(), b.Y())).Value();
+        }
+        Handle(Geom2d_BSplineCurve) image = Geom2dConvert::CurveToBSplineCurve(new Geom2d_TrimmedCurve(flat, f, l));
+        for (int k = 1; k <= image->NbPoles(); ++k)
+            image->SetPole(k, UV(image->Pole(k).X(), image->Pole(k).Y()));
+        return image;
+    }
+
+    // the error measured on the surface, at the midpoints between the interpolated points; the first count is OCC's
+    // former one (65 points plus 32 per turn)
+    Handle(Geom2d_Curve) Development::Fitted(const Handle(Geom2d_Curve) &flat, double f, double l, double tol) const {
+        const double length = GCPnts_AbscissaPoint::Length(Geom2dAdaptor_Curve(flat, f, l));
+        int n = std::min(65 + 32 * (int)(length / Radius(v0)), 4097);
+        const auto Image = [&](double t) {
+            const gp_Pnt2d p = flat->Value(t);
+            return UV(p.X(), p.Y());
+        };
+        while (true) {
+            Handle(TColgp_HArray1OfPnt2d) points = new TColgp_HArray1OfPnt2d(1, n);
+            Handle(TColStd_HArray1OfReal) at = new TColStd_HArray1OfReal(1, n);
+            for (int k = 1; k <= n; ++k) {
+                at->SetValue(k, f + (l - f) * (double)(k - 1) / (double)(n - 1));
+                points->SetValue(k, Image(at->Value(k)));
+            }
+            Geom2dAPI_Interpolate fit(points, at, false, Precision::PConfusion());
+            fit.Perform();
+            const Handle(Geom2d_BSplineCurve) curve = fit.Curve();
+            double error = 0.0;
+            for (int k = 1; k < n; ++k) {
+                const double t = 0.5 * (at->Value(k) + at->Value(k + 1));
+                const gp_Pnt2d exact = Image(t), fitted = curve->Value(t);
+                error = std::max(error, surface->Value(exact.X(), exact.Y()).Distance(surface->Value(fitted.X(), fitted.Y())));
+            }
+            if (error <= tol)
+                return curve;
+            if (n > 65536)
+                throw std::runtime_error("Develop: a developed curve does not come within " + NumberText(tol) + " of its exact form with " +
+                                         std::to_string(n) + " points");
+            n = 2 * n - 1;
+        }
+    }
+
+    // the line's and the circle's parameters are the cylinder's v and u
+    std::optional<TopoDS_Edge> Development::OnAxisOrCircle(const Handle(Geom2d_Curve) &onSurface) const {
+        if (type != GeomAbs_Cylinder)
+            return std::nullopt;
+        const Handle(Geom2d_TrimmedCurve) segment = Handle(Geom2d_TrimmedCurve)::DownCast(onSurface);
+        if (segment.IsNull())
+            return std::nullopt;
+        const gp_Pnt2d a = segment->StartPoint(), b = segment->EndPoint();
+        const gp_Cylinder cylinder = GeomAdaptor_Surface(surface).Cylinder();
+        const gp_Ax3 frame = cylinder.Position();
+        const double r = cylinder.Radius();
+        if (std::abs(a.X() - b.X()) <= Precision::PConfusion() && std::abs(a.Y() - b.Y()) > Precision::PConfusion()) {
+            const Handle(Geom_Line) line = new Geom_Line(surface->Value(a.X(), 0.0), frame.Direction());
+            const Handle(Geom2d_Line) on = new Geom2d_Line(gp_Pnt2d(a.X(), 0.0), gp_Dir2d(0.0, 1.0));
+            TopoDS_Edge e = BRepBuilderAPI_MakeEdge(line, std::min(a.Y(), b.Y()), std::max(a.Y(), b.Y())).Edge();
+            BRep_Builder().UpdateEdge(e, on, surface, TopLoc_Location(), Precision::Confusion());
+            return TopoDS::Edge(a.Y() < b.Y() ? e : e.Reversed());
+        }
+        const double turn = std::abs(a.X() - b.X());
+        if (std::abs(a.Y() - b.Y()) <= Precision::PConfusion() && turn > Precision::PConfusion() && turn <= 2.0 * std::numbers::pi + Precision::PConfusion()) {
+            // an indirect frame turns u the other way about its axis: the circle about the reversed axis keeps u as its parameter
+            const gp_Ax2 at(frame.Location().Translated(gp_Vec(frame.Direction()) * a.Y()),
+                            frame.Direct() ? frame.Direction() : frame.Direction().Reversed(), frame.XDirection());
+            const Handle(Geom_Circle) circle = new Geom_Circle(at, r);
+            const Handle(Geom2d_Line) on = new Geom2d_Line(gp_Pnt2d(0.0, a.Y()), gp_Dir2d(1.0, 0.0));
+            TopoDS_Edge e = BRepBuilderAPI_MakeEdge(circle, std::min(a.X(), b.X()), std::max(a.X(), b.X())).Edge();
+            BRep_Builder().UpdateEdge(e, on, surface, TopLoc_Location(), Precision::Confusion());
+            return TopoDS::Edge(a.X() < b.X() ? e : e.Reversed());
+        }
+        return std::nullopt;
+    }
+
+    TopoDS_Edge Development::DevelopedEdge(const TopoDS_Edge &e, double tol) const {
         double f, l;
         const Handle(Geom_Curve) curve = BRep_Tool::Curve(e, f, l);
         const Handle(Geom2d_Curve) flat = GeomAPI::To2d(curve, gp_Pln(ToOCC(plane)));
-        Handle(Geom2d_Curve) onSurface;
-        if (IsAffine()) {
-            Handle(Geom2d_BSplineCurve) b = Geom2dConvert::CurveToBSplineCurve(new Geom2d_TrimmedCurve(flat, f, l));
-            for (int k = 1; k <= b->NbPoles(); ++k)
-                b->SetPole(k, UV(b->Pole(k).X(), b->Pole(k).Y()));
-            onSurface = b;
-        } else {
-            const double length = GCPnts_AbscissaPoint::Length(Geom2dAdaptor_Curve(flat, f, l));
-            // 32 points more per turn around the axis
-            const int n = std::min(65 + 32 * (int)(length / Radius(v0)), 4097);
-            Handle(TColgp_HArray1OfPnt2d) points = new TColgp_HArray1OfPnt2d(1, n);
-            for (int k = 1; k <= n; ++k) {
-                const gp_Pnt2d p = flat->Value(f + (l - f) * (double)(k - 1) / (double)(n - 1));
-                points->SetValue(k, UV(p.X(), p.Y()));
-            }
-            Geom2dAPI_Interpolate fit(points, false, Precision::PConfusion());
-            fit.Perform();
-            onSurface = fit.Curve();
+        const Handle(Geom2d_Curve) onSurface = IsAffine() ? AffineImage(flat, f, l) : Fitted(flat, f, l, tol);
+        TopoDS_Edge out;
+        if (const std::optional<TopoDS_Edge> exact = OnAxisOrCircle(onSurface))
+            out = *exact;
+        else {
+            out = BRepBuilderAPI_MakeEdge(onSurface, surface).Edge();
+            BRepLib::BuildCurves3d(out, tol);
         }
-        TopoDS_Edge out = BRepBuilderAPI_MakeEdge(onSurface, surface).Edge();
-        BRepLib::BuildCurves3d(out, 1e-7);
         ReplaceProperties(out, PropertiesOf(e));
-        out.Orientation(e.Orientation());
+        if (e.Orientation() == TopAbs_REVERSED)
+            out.Reverse();
         return out;
     }
 
@@ -228,17 +319,18 @@ namespace planex2d {
     }
 
     TopoDS_Shape Development::Developed(const TopoDS_Shape &planar) const {
+        const double tol = FitTolerance(planar);
         std::vector<TopoDS_Shape> pieces;
         for (TopExp_Explorer w(planar, TopAbs_WIRE); w.More(); w.Next()) {
             BRepBuilderAPI_MakeWire wire;
             for (BRepTools_WireExplorer e(TopoDS::Wire(w.Current())); e.More(); e.Next())
-                wire.Add(DevelopedEdge(e.Current()));
+                wire.Add(DevelopedEdge(e.Current(), tol));
             if (!wire.IsDone())
                 throw std::runtime_error("Develop: OCC could not join the developed edges into a wire");
             pieces.push_back(wire.Wire());
         }
         for (TopExp_Explorer e(planar, TopAbs_EDGE, TopAbs_WIRE); e.More(); e.Next())
-            pieces.push_back(DevelopedEdge(TopoDS::Edge(e.Current())));
+            pieces.push_back(DevelopedEdge(TopoDS::Edge(e.Current()), tol));
         for (TopExp_Explorer v(planar, TopAbs_VERTEX, TopAbs_EDGE); v.More(); v.Next())
             pieces.push_back(DevelopedVertex(v.Current()));
         if (pieces.empty())

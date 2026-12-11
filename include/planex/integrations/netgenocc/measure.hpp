@@ -42,9 +42,11 @@ namespace planex2d {
         Vector3 center;
     };
     Mass3 MassOf(const TopoDS_Shape &s);
+    bool &PlanexIntegrals();
     double MassRelativeError(const TopoDS_Shape &s);
     bool IsSameMassByAdaptiveRule(const TopoDS_Shape &a, const TopoDS_Shape &b, double slack);
     std::array<Vector3, 2> BoundsOf(const TopoDS_Shape &s);
+    int CountOf(const TopoDS_Shape &s, TopAbs_ShapeEnum kind);
     Vector3 MidpointOf(const TopoDS_Edge &e);
     const char *SurfaceKind(const TopoDS_Face &f);
     const char *CurveKind(const TopoDS_Edge &e);

@@ -76,7 +76,9 @@ namespace planex2d {
     }
 
     void ParametersOn(const BRepAdaptor_Surface &s, const gp_Pnt &p, double &u, double &v) {
-        if (s.GetType() == GeomAbs_Cylinder)
+        if (s.GetType() == GeomAbs_Plane)
+            ElSLib::Parameters(s.Plane(), p, u, v);
+        else if (s.GetType() == GeomAbs_Cylinder)
             ElSLib::Parameters(s.Cylinder(), p, u, v);
         else if (s.GetType() == GeomAbs_Cone)
             ElSLib::Parameters(s.Cone(), p, u, v);
@@ -84,6 +86,16 @@ namespace planex2d {
             ElSLib::Parameters(s.Sphere(), p, u, v);
         else
             ElSLib::Parameters(s.Torus(), p, u, v);
+    }
+
+    // the face's own parameters, moved by whole periods next to its middle (a fillet's quarter cylinder may lie about the
+    // surface's seam: fuzz seed 3000)
+    gp_Pnt2d FootOn(const BRepAdaptor_Surface &s, const gp_Pnt &x) {
+        double u, v;
+        ParametersOn(s, x, u, v);
+        const double mu = 0.5 * (s.FirstUParameter() + s.LastUParameter()), mv = 0.5 * (s.FirstVParameter() + s.LastVParameter());
+        return {s.IsUPeriodic() ? u + s.UPeriod() * std::round((mu - u) / s.UPeriod()) : u,
+                s.IsVPeriodic() ? v + s.VPeriod() * std::round((mv - v) / s.VPeriod()) : v};
     }
 
     bool IsRevolutionSurface(const BRepAdaptor_Surface &s) {

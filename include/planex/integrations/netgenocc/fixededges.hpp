@@ -39,14 +39,17 @@ namespace planex2d {
 
         private:
             std::map<std::pair<double, double>, TopoDS_Vertex> cornerAt;
+            double cornerTol = 0.0;
             std::vector<std::vector<size_t>> piecesOf;
             std::vector<size_t> cut;
             TopTools_DataMapOfShapeInteger fixedIndex;
 
             static std::pair<double, double> KeyOf2D(const Vertex &p) { return {p.x, p.y}; }
+            std::map<std::pair<double, double>, TopoDS_Vertex>::const_iterator CornerNear(const Vertex &p) const;
             bool TakeCorner(size_t part, const TopoDS_Vertex &corner, const Vertex &p);
             bool HasOwnEnds(const Fixed &f) const;
             void TakeWhole(const Fixed &f, const TopoDS_Edge &made);
+            bool IsSharingAFreeFormEdge() const;
             std::optional<TopoDS_Compound> ChainOf(const Fixed &f, std::vector<size_t> pieces) const;
             std::optional<TopoDS_Shape> RangePiece(const TopoDS_Edge &edge, const TopoDS_Edge &x) const;
 

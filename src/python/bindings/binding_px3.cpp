@@ -35,6 +35,8 @@
 #include "planex/integrations/netgenocc/develop.hpp"
 #include "planex/integrations/netgenocc/draft.hpp"
 #include "planex/integrations/netgenocc/fillet.hpp"
+#include "planex/integrations/netgenocc/flattenedboolean.hpp"
+#include "planex/integrations/netgenocc/flattenedcut.hpp"
 #include "planex/integrations/netgenocc/joined.hpp"
 #include "planex/integrations/netgenocc/measure.hpp"
 #include "planex/integrations/netgenocc/mergefaces.hpp"
@@ -47,6 +49,7 @@
 #include "planex/integrations/netgenocc/removefaces.hpp"
 #include "planex/integrations/netgenocc/section.hpp"
 #include "planex/integrations/netgenocc/shell.hpp"
+#include "planex/integrations/netgenocc/slabs.hpp"
 
 std::optional<TopoDS_Shape> OCCShapeOf(const py::handle &h) {
     if (py::isinstance<TopoDS_Shape>(h))
@@ -661,6 +664,77 @@ void BindOffsets(py::module_ &m) {
         py::gil_scoped_release release;
         return Shape3(MergedFaces(solid, faces), scope);
     }, py::arg("part"), py::arg("groups"), py::arg("id") = py::none());
+    m.def("_MergedOnImport", [](const py::object &partObj, const std::string &scope, const std::string &call) {
+        const TopoDS_Shape shape = PartArg(partObj, call).Exported();
+        py::gil_scoped_release release;
+        return Shape3(FacesMergedOnImport(shape, call), scope);
+    }, py::arg("part"), py::arg("scope"), py::arg("call"));
+    // the prototype's cut of two faces in the first one's (u, v): per curve its points as (u, v, x, y, z, s, t, gap), (s, t) on
+    // the other face and gap the distance of the point there from (x, y, z); the tangent contacts' count apart; None where
+    // a face is of a kind it does not take yet
+    m.def("_FlattenedCut", [](const py::object &flat, const py::object &with, size_t cells) -> py::object {
+        const std::optional<FlattenedCut> cut = FlattenedCut::Of(FaceArg(flat, "_FlattenedCut"), FaceArg(with, "_FlattenedCut"), cells);
+        if (!cut)
+            return py::none();
+        py::list out;
+        for (const std::vector<gp_Pnt2d> &line : cut->Curves()) {
+            const std::vector<gp_Pnt2d> onOther = cut->OnOther(line);
+            py::list points;
+            for (size_t k = 0; k < line.size(); ++k) {
+                const gp_XYZ x = cut->Point(line[k].X(), line[k].Y());
+                const double gap = (cut->PointOnOther(onOther[k]) - x).Modulus();
+                points.append(py::make_tuple(line[k].X(), line[k].Y(), x.X(), x.Y(), x.Z(), onOther[k].X(), onOther[k].Y(), gap));
+            }
+            out.append(points);
+        }
+        py::dict d;
+        d["cuts"] = out;
+        d["touches"] = cut->Touches().size();
+        return d;
+    }, py::arg("flat"), py::arg("with_"), py::arg("cells") = 64);
+    // the prototype's cut edges alone, before any face is split with them; None where it does not take a pair
+    m.def("_FlattenedCuts", [](const py::object &a, const py::object &b, size_t cells) -> py::object {
+        const std::optional<TopoDS_Compound> out =
+            FlattenedCuts(PartArg(a, "_FlattenedCuts").Exported(), PartArg(b, "_FlattenedCuts").Exported(), cells);
+        if (!out)
+            return py::none();
+        return py::cast(Shape3(*out, ScopeOf(py::none(), "_FlattenedCuts")));
+    }, py::arg("a"), py::arg("b"), py::arg("cells") = 256);
+    // the prototype's cut edges and both solids with them imprinted, (edges, a, b); None where it does not take a pair
+    m.def("_FlattenedImprints", [](const py::object &a, const py::object &b, size_t cells) -> py::object {
+        const std::optional<Imprints> out =
+            FlattenedImprints(PartArg(a, "_FlattenedImprints").Exported(), PartArg(b, "_FlattenedImprints").Exported(), cells);
+        if (!out)
+            return py::none();
+        const auto shape = [](const TopoDS_Shape &s) { return py::cast(Shape3(s, ScopeOf(py::none(), "_FlattenedImprints"))); };
+        return py::make_tuple(shape(out->edges), shape(out->a), shape(out->b));
+    }, py::arg("a"), py::arg("b"), py::arg("cells") = 256);
+    // the prototype's Boolean of two solids through the flattened faces' cuts, op "+", "*" or "-"; None where a pair of faces
+    // is of a kind it does not take yet
+    m.def("_FlattenedBoolean", [](const py::object &a, const py::object &b, const std::string &op, size_t cells) -> py::object {
+        const BooleanOp kind = op == "+" ? BooleanOp::Union : op == "*" ? BooleanOp::Intersection : BooleanOp::Difference;
+        const std::optional<TopoDS_Shape> out =
+            FlattenedBoolean(PartArg(a, "_FlattenedBoolean").Exported(), PartArg(b, "_FlattenedBoolean").Exported(), kind, cells);
+        if (!out)
+            return py::none();
+        return py::cast(Shape3(*out, ScopeOf(py::none(), "_FlattenedBoolean")));
+    }, py::arg("a"), py::arg("b"), py::arg("op"), py::arg("cells") = 256);
+    // the probes' measure: the prototype's Booleans of (a, b, op) triples at once, each on a thread of its own; None for one not
+    // taken
+    m.def("_FlattenedBooleans", [](const py::list &calls, size_t cells) -> py::list {
+        std::vector<FlattenedCall> given;
+        for (const py::handle &c : calls) {
+            const py::tuple t = c.cast<py::tuple>();
+            const std::string op = t[2].cast<std::string>();
+            given.push_back({PartArg(t[0], "_FlattenedBooleans").Exported(), PartArg(t[1], "_FlattenedBooleans").Exported(),
+                             op == "+" ? BooleanOp::Union : op == "*" ? BooleanOp::Intersection : BooleanOp::Difference});
+        }
+        const std::vector<std::optional<TopoDS_Shape>> made = FlattenedBooleans(given, cells);
+        py::list out;
+        for (const std::optional<TopoDS_Shape> &s : made)
+            out.append(s ? py::cast(Shape3(*s, ScopeOf(py::none(), "_FlattenedBooleans"))) : py::none());
+        return out;
+    }, py::arg("calls"), py::arg("cells") = 256);
     // the trial's counts of planar faces since the last call (planex's pieces as OCC's, other than OCC's, left to OCC) and
     // the seconds of its stages: OCC's intersections, OCC's faces, planex's faces, the result built after the intersections
     m.def("_PlanarFacesCounts", []() {
@@ -695,6 +769,31 @@ void BindOffsets(py::module_ &m) {
     });
     m.def("_PreSplitCurvedSurfaces", [](bool on) { PreSplitCurvedSurfaces() = on; });
     m.def("_PreSplitCheckParts", [](bool on) { PreSplitCheckParts() = on; });
+    m.def("_SlabBooleans", [](bool on) { SlabBooleans() = on; });
+    m.def("_SlabCheckFull", [](bool on) { SlabCheckFull() = on; });
+    m.def("_RoundingCheckFull", [](bool on) { RoundingCheckFull() = on; });
+    m.def("_PlanexIntegrals", [](bool on) { PlanexIntegrals() = on; });
+    m.def("_SlabCounts", []() {
+        SlabCounts &counts = SlabCounted();
+        py::dict out;
+        out["built"] = counts.built;
+        out["left_to_occ"] = counts.leftToOCC;
+        out["why"] = counts.why;
+        out["read_seconds"] = counts.readSeconds;
+        out["project_seconds"] = counts.projectSeconds;
+        out["clean_seconds"] = counts.cleanSeconds;
+        out["sections_seconds"] = counts.sectionsSeconds;
+        out["local"] = counts.local;
+        out["local_why"] = counts.localWhy;
+        out["local_seconds"] = counts.localSeconds;
+        out["combine_seconds"] = counts.combineSeconds;
+        out["stack_seconds"] = counts.stackSeconds;
+        out["solids_seconds"] = counts.solidsSeconds;
+        out["merge_seconds"] = counts.mergeSeconds;
+        out["check_seconds"] = counts.checkSeconds;
+        counts = SlabCounts();
+        return out;
+    });
     m.def("_PreSplitCounts", []() {
         PreSplitCounts &counts = PreSplitCounted();
         py::dict out;
@@ -707,6 +806,9 @@ void BindOffsets(py::module_ &m) {
         out["surfaces_seconds"] = counts.surfacesSeconds;
         out["split_seconds"] = counts.splitSeconds;
         out["reshape_seconds"] = counts.reshapeSeconds;
+        out["apply_seconds"] = counts.applySeconds;
+        out["step_seconds"] = counts.stepSeconds;
+        out["follow_seconds"] = counts.followSeconds;
         out["curves_seconds"] = counts.curvesSeconds;
         out["history_seconds"] = counts.historySeconds;
         out["why"] = counts.why;
@@ -748,7 +850,11 @@ void BindOffsets(py::module_ &m) {
 
 void BindRoundings(py::class_<Shape3> &part) {
     const std::string roundOrder = "The faces only shortened keep their ids; the new faces are numbered under the call's "
-                                   "scope (Fillet.1.Face.1, ...) in the order the edges were given, each chain along its run.\n\n";
+                                   "scope (Fillet.1.Face.1, ...) in the order the edges were given, each chain along its run.\n\n"
+                                   "Between flat faces, an edge whose fillet or chamfer reaches a hole, a boss, a slot or a face's "
+                                   "far side is made as if that feature came after it: a hole runs through the new material, a boss "
+                                   "stays whole, a face taken up exactly is made to its far edge; one wider than a face beside it "
+                                   "raises.\n\n";
     const std::string filletArgs = "Args:\n"
                                    "    edges: edges of this part, a selection of them or a list; each takes the chain of edges that "
                                    "continue it tangentially, as part.edges(e, propagate=px.Tangent) shows it.\n"
@@ -757,7 +863,8 @@ void BindRoundings(py::class_<Shape3> &part) {
                                    "Raises:\n"
                                    "    TypeError: edges or r has another form.\n"
                                    "    ValueError: an edge of another part, a radius not positive, a point on no chain, a chain without "
-                                   "a radius, or chains OCC cannot round (named).\n\n";
+                                   "a radius, chains OCC cannot round (named), or a rounding that reaches a feature beside a curved "
+                                   "face or runs past the faces beside it.\n\n";
     part.def("Fillet", [](const py::object &self, const py::object &edges, const py::object &r, const py::object &id) {
         Shape3 &s = self.cast<Shape3 &>();
         const std::string scope = ScopeOf(id, "Fillet");
@@ -790,8 +897,9 @@ void BindRoundings(py::class_<Shape3> &part) {
                                     "    reverse: True measures d (and the angle) on the other face.\n" + std::string(FEATURE_ID_ARG) + "\n"
                                     "Raises:\n"
                                     "    TypeError: edges has another form, or d2 and angle both given.\n"
-                                    "    ValueError: an edge of another part, a length not positive, an angle outside (0, 90), or chains "
-                                    "OCC cannot cut (named).\n\n";
+                                    "    ValueError: an edge of another part, a length not positive, an angle outside (0, 90), chains "
+                                    "OCC cannot cut (named), or a cut that reaches a feature beside a curved face or runs past the "
+                                    "faces beside it.\n\n";
     part.def("Chamfer", [](const py::object &self, const py::object &edges, double d, const std::optional<double> &d2,
                            const std::optional<double> &angle, bool reverse, const py::object &id) {
         Shape3 &s = self.cast<Shape3 &>();
@@ -1348,6 +1456,17 @@ void BindPx3(py::module_ &core) {
         return Shape3(out, scope);
     }, py::arg("part"), py::arg("cutter"), py::arg("keep_closest_to"), py::arg("remove_closest_to"), py::arg("keep_largest"),
           py::arg("keep_smallest"), py::arg("keep_left"), py::arg("keep_right"), py::arg("id"));
+    m.def("_Imprint", [](const py::object &partObj, const py::object &curves, const py::object &id) {
+        const Shape3 &part = PartArg(partObj, "Imprint");
+        const TopoDS_Shape c = ShapeArg(curves, "Imprint"), shape = part.Exported();
+        const std::string scope = ScopeOf(id, "Imprint");
+        TopoDS_Shape out;
+        {
+            py::gil_scoped_release release;
+            out = Imprinted(shape, c);
+        }
+        return Shape3(out, scope);
+    }, py::arg("part"), py::arg("curves"), py::arg("id"));
     m.def("_RemoveFaces", [](const py::object &partObj, const py::object &faces, const py::object &keep, const py::object &id) {
         const Shape3 &part = PartArg(partObj, "RemoveFaces");
         if (part.Count(TopAbs_SOLID) == 0)

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <numbers>
 #include <vector>
 
@@ -19,6 +20,8 @@
 #include <Bnd_Box.hxx>
 #include <GCPnts_AbscissaPoint.hxx>
 #include <GProp_GProps.hxx>
+#include <Geom2dAdaptor_Curve.hxx>
+#include <Geom2d_BSplineCurve.hxx>
 #include <Geom2d_Curve.hxx>
 #include <TopExp.hxx>
 #include <TopExp_Explorer.hxx>
@@ -81,21 +84,70 @@ namespace planex2d {
 
         bool AllExactByDefault(const std::vector<TopoDS_Shape> &faces) { return std::ranges::all_of(faces, IsExactByDefault); }
 
-        // OCC's adaptive rule reports an error of 1e-16 on these and misses by 0.7 % on a face of an extruded ellipse, by 2e-5
-        // on its B-spline form (a curved mesh and the ellipse's perimeter agree)
-        bool IsMissedByOcc(const TopoDS_Shape &face) {
-            const GeomAbs_SurfaceType type = BRepAdaptor_Surface(TopoDS::Face(face), false).GetType();
-            return type == GeomAbs_SurfaceOfExtrusion || type == GeomAbs_BSplineSurface || type == GeomAbs_BezierSurface;
+        // the area element, the area's first and second moments about c
+        struct AreaMoments {
+            using Sums = std::array<double, 10>;
+            gp_XYZ c;
+
+            Sums operator()(const gp_Pnt &p, const gp_Vec &du, const gp_Vec &dv) const {
+                const gp_XYZ r = p.XYZ() - c;
+                const double a = du.Crossed(dv).Magnitude(), x = r.X(), y = r.Y(), z = r.Z();
+                return {a, a * x, a * y, a * z, a * x * x, a * y * y, a * z * z, a * x * y, a * x * z, a * y * z};
+            }
+            // each share's size on a face of this area and size
+            static Sums Scale(double area, double size) {
+                Sums s;
+                for (size_t m = 0; m < s.size(); ++m)
+                    s[m] = area * (m == 0 ? 1.0 : m < 4 ? size : size * size);
+                return s;
+            }
+        };
+
+        // the divergence theorem: a solid's volume and its first and second moments about c are integrals over its faces of
+        // r.n / 3, x^2 n_x / 2, y^2 n_y / 2, z^2 n_z / 2, x^3 n_x / 3, y^3 n_y / 3, z^3 n_z / 3, x^2 y n_x / 2, x^2 z n_x / 2 and
+        // y^2 z n_y / 2 (r = p - c, n = du x dv); the area element first, for the sense of the face's boundary
+        struct VolumeMoments {
+            using Sums = std::array<double, 11>;
+            gp_XYZ c;
+
+            Sums operator()(const gp_Pnt &p, const gp_Vec &du, const gp_Vec &dv) const {
+                const gp_XYZ n = du.Crossed(dv).XYZ(), r = p.XYZ() - c;
+                const double x = r.X(), y = r.Y(), z = r.Z();
+                return {n.Modulus(),           r.Dot(n) / 3.0,        0.5 * x * x * n.X(),       0.5 * y * y * n.Y(),
+                        0.5 * z * z * n.Z(),   x * x * x * n.X() / 3.0, y * y * y * n.Y() / 3.0, z * z * z * n.Z() / 3.0,
+                        0.5 * x * x * y * n.X(), 0.5 * x * x * z * n.X(), 0.5 * y * y * z * n.Y()};
+            }
+            static Sums Scale(double area, double size) {
+                Sums s;
+                for (size_t m = 0; m < s.size(); ++m)
+                    s[m] = area * (m == 0 ? 1.0 : m == 1 ? size : m < 5 ? size * size : size * size * size);
+                return s;
+            }
+        };
+
+        // the curve's parameters from a to b, a B-spline's knots between: the adaptive rule starts on each span, as a sharp turn
+        // between two of its first points would pass unseen (a cone's ruling drifting in u near the apex: 1.5e-7 of its area)
+        std::vector<double> SpansOf(const Handle(Geom2d_Curve) &c, double a, double b) {
+            std::vector<double> at{a};
+            const Geom2dAdaptor_Curve curve(c);
+            if (curve.GetType() == GeomAbs_BSplineCurve) {
+                const Handle(Geom2d_BSplineCurve) s = curve.BSpline();
+                for (int k = 1; k <= s->NbKnots(); ++k)
+                    if (s->Knot(k) > a && s->Knot(k) < b)
+                        at.push_back(s->Knot(k));
+            }
+            at.push_back(b);
+            return at;
         }
 
-        // the area, its first moments and its second moments about the origin
-        using Moments = std::array<double, 10>;
-
-        // a face's area, centre and inertia by Green's theorem in its (u, v): along its 2D curves, the integral across u from the
-        // face's first u, both by adaptive Gauss-Kronrod (7 and 15 points); errors to a relative 1e-12 of the face's area times
-        // its size to each moment's power, well below the 1e-10 asked of OCC's rule
-        class FaceProps : public GProp_GProps {
+        // a face's integral of what Integrand gives at each point, by Green's theorem in its (u, v): along its 2D curves, the
+        // integral across u from the face's first u, both by adaptive Gauss-Kronrod (7 and 15 points); errors to a relative
+        // 1e-12 of each share's size, well below the 1e-10 asked of OCC's rule. The face forward, the sums signed so that its
+        // area, the first, is positive
+        template <class Integrand>
+        class FaceIntegral {
             private:
+                using Sums = typename Integrand::Sums;
                 // the Kronrod nodes from the middle out, their weights, and the Gauss weights of the even ones
                 static constexpr std::array<double, 8> node = {0.0, 0.207784955007898467600689403773245, 0.405845151377397166906606412076961,
                                                               0.586087235467691130294144845693013, 0.741531185599394439863864773280788,
@@ -109,99 +161,265 @@ namespace planex2d {
                                                                0.279705391489276667901467771423780, 0.129484966168869693270611432679082};
                 static constexpr int maxDepth = 30;
                 static constexpr double relative = 1e-12;
+                // the integrand across u (a plane) or v (an extrusion) is a polynomial of degree 3 at most, across u on a surface
+                // of revolution (u its angle) a trigonometric one of degree 4 at most: those integrals are exact
+                enum class Rule { Adaptive, PolynomialInU, TurnInU, PolynomialInV };
 
                 BRepAdaptor_Surface surface;
-                double u0 = 0.0;
-                // errors allowed per unit length of u in the integral across, the size of each moment's share
-                Moments acrossTol{};
-                Moments scale{};
+                Integrand integrand;
+                Rule rule;
+                double u0 = 0.0, v0 = 0.0;
+                // errors allowed per unit length of u in the integral across
+                Sums acrossTol{};
 
-                Moments Integrand(double u, double v) const {
+                // a value and a bound of its rounding
+                struct Rounded {
+                    Sums value{}, rounding{};
+                };
+
+                Sums At(double u, double v) const {
                     gp_Pnt p;
                     gp_Vec du, dv;
                     surface.D1(u, v, p, du, dv);
-                    const double a = du.Crossed(dv).Magnitude(), x = p.X(), y = p.Y(), z = p.Z();
-                    return {a, a * x, a * y, a * z, a * x * x, a * y * y, a * z * z, a * x * y, a * x * z, a * y * z};
+                    return integrand(p, du, dv);
                 }
 
                 // tol: the error allowed per unit length of the interval
+                // the two rules differ by up to their values' rounding however short the interval (each rule's weights sum to
+                // 2): no halving below it (a small face's moments from samples round a whole turn, fuzz seed 8: the whole
+                // tree to maxDepth)
                 template <class F>
-                void Add(F &f, double a, double b, const Moments &tol, int depth, Moments &sum) const {
+                void Add(F &f, double a, double b, const Sums &tol, int depth, Rounded &sum) const {
                     const double c = 0.5 * (a + b), h = 0.5 * (b - a);
-                    Moments k{}, g{};
+                    Sums k{}, g{}, r{};
                     for (size_t i = 0; i < node.size(); ++i) {
-                        const Moments fx = f(c - h * node[i]);
-                        const Moments fy = i == 0 ? Moments{} : f(c + h * node[i]);
+                        const Rounded fx = f(c - h * node[i]);
+                        const Rounded fy = i == 0 ? Rounded{} : f(c + h * node[i]);
                         for (size_t m = 0; m < k.size(); ++m) {
-                            k[m] += kronrod[i] * (fx[m] + fy[m]);
+                            k[m] += kronrod[i] * (fx.value[m] + fy.value[m]);
+                            r[m] += kronrod[i] * (fx.rounding[m] + fy.rounding[m]);
                             if (i % 2 == 0)
-                                g[m] += gauss[i / 2] * (fx[m] + fy[m]);
+                                g[m] += gauss[i / 2] * (fx.value[m] + fy.value[m]);
                         }
                     }
                     bool isCoarse = false;
                     for (size_t m = 0; m < k.size() && !isCoarse; ++m)
-                        isCoarse = std::abs(h * (k[m] - g[m])) > tol[m] * std::abs(b - a);
+                        isCoarse = std::abs(h * (k[m] - g[m])) > std::max(tol[m] * std::abs(b - a), 2.0 * std::abs(h) * r[m]);
                     if (isCoarse && depth < maxDepth) {
                         Add(f, a, c, tol, depth + 1, sum);
                         Add(f, c, b, tol, depth + 1, sum);
                         return;
                     }
-                    for (size_t m = 0; m < k.size(); ++m)
-                        sum[m] += h * k[m];
+                    for (size_t m = 0; m < k.size(); ++m) {
+                        sum.value[m] += h * k[m];
+                        sum.rounding[m] += std::abs(h) * r[m];
+                    }
                 }
 
-                Moments Across(double u, double v, const Moments &tol) const {
-                    auto f = [&](double s) { return Integrand(s, v); };
-                    Moments sum{};
-                    Add(f, u0, u, tol, 0, sum);
+                // across u from the window's corner to du, at dv from it; the integrand's few products of the point's
+                // coordinates and the normal: some eps of each share
+                Rounded Across(double du, double dv, const Sums &tol) const {
+                    auto f = [&](double s) {
+                        Rounded out{At(u0 + s, v0 + dv), {}};
+                        for (size_t m = 0; m < out.value.size(); ++m)
+                            out.rounding[m] = 4.0 * std::numeric_limits<double>::epsilon() * std::abs(out.value[m]);
+                        return out;
+                    };
+                    Rounded sum;
+                    Add(f, 0.0, du, tol, 0, sum);
                     return sum;
                 }
 
+                static Rule RuleOf(GeomAbs_SurfaceType type) {
+                    switch (type) {
+                        case GeomAbs_Plane:
+                            return Rule::PolynomialInU;
+                        case GeomAbs_Cylinder:
+                        case GeomAbs_Cone:
+                        case GeomAbs_Sphere:
+                        case GeomAbs_Torus:
+                        case GeomAbs_SurfaceOfRevolution:
+                            return Rule::TurnInU;
+                        case GeomAbs_SurfaceOfExtrusion:
+                            return Rule::PolynomialInV;
+                        default:
+                            return Rule::Adaptive;
+                    }
+                }
+
+                // Gauss-Legendre's 3 points: exact up to degree 5; its rounding 4 eps of its terms' sizes
+                template <class F>
+                static Rounded Polynomial(F f, double a, double b) {
+                    const double c = 0.5 * (a + b), h = 0.5 * (b - a), x = h * std::sqrt(0.6);
+                    const Sums l = f(c - x), m = f(c), r = f(c + x);
+                    Rounded out;
+                    for (size_t k = 0; k < out.value.size(); ++k) {
+                        out.value[k] = h * (5.0 * (l[k] + r[k]) + 8.0 * m[k]) / 9.0;
+                        out.rounding[k] = 4.0 * std::numeric_limits<double>::epsilon() * std::abs(h) * (5.0 * (std::abs(l[k]) + std::abs(r[k])) + 8.0 * std::abs(m[k])) / 9.0;
+                    }
+                    return out;
+                }
+
+                // 9 samples a turn hold a trigonometric polynomial of degree 4 whole; its antiderivative over length from `from`
+                // in closed form
+                // the differences of sines and cosines as products: on a face narrow in u the samples round the turn are far
+                // larger than the integral (fuzz seed 8: 10 against 3e-13), as differences they left eps of them whatever the
+                // stretch. Its rounding: each coefficient n eps of the samples' sizes, the angles' own a few eps of a turn or two
+                // more, all over the stretch (|sin kb - sin ka| <= k |b - a|)
+                Rounded Turn(double v, double from, double length) const {
+                    constexpr int n = 9;
+                    std::array<Sums, n> f;
+                    for (int j = 0; j < n; ++j)
+                        f[(size_t)j] = At(2.0 * std::numbers::pi * j / n, v);
+                    const double mid = from + 0.5 * length, half = 0.5 * length;
+                    Rounded out;
+                    for (size_t m = 0; m < out.value.size(); ++m) {
+                        double mean = 0.0, size = 0.0;
+                        for (int j = 0; j < n; ++j) {
+                            mean += f[(size_t)j][m];
+                            size += std::abs(f[(size_t)j][m]);
+                        }
+                        double sum = mean / n * length;
+                        for (int k = 1; k <= 4; ++k) {
+                            double ak = 0.0, bk = 0.0;
+                            for (int j = 0; j < n; ++j) {
+                                const double s = 2.0 * std::numbers::pi * j * k / n;
+                                ak += f[(size_t)j][m] * std::cos(s);
+                                bk += f[(size_t)j][m] * std::sin(s);
+                            }
+                            sum += 4.0 / n * (ak * std::cos(k * mid) + bk * std::sin(k * mid)) * std::sin(k * half) / k;
+                        }
+                        out.value[m] = sum;
+                        out.rounding[m] = 8.0 * n * std::numeric_limits<double>::epsilon() * size * std::abs(length);
+                    }
+                    return out;
+                }
+
+                // Green's theorem: across u along the boundary's dv, or across v along its du with the other sign; p the
+                // boundary's offset from the window's corner
+                Rounded Along(const gp_Pnt2d &p, const gp_Vec2d &d) const {
+                    Rounded m;
+                    double step = d.Y();
+                    switch (rule) {
+                        case Rule::PolynomialInU:
+                            m = Polynomial([&](double s) { return At(u0 + s, v0 + p.Y()); }, 0.0, p.X());
+                            break;
+                        case Rule::TurnInU:
+                            m = Turn(v0 + p.Y(), u0, p.X());
+                            break;
+                        case Rule::PolynomialInV:
+                            m = Polynomial([&](double t) { return At(u0 + p.X(), v0 + t); }, 0.0, p.Y());
+                            step = -d.X();
+                            break;
+                        case Rule::Adaptive:
+                            m = Across(p.X(), p.Y(), acrossTol);
+                            break;
+                    }
+                    for (size_t k = 0; k < m.value.size(); ++k) {
+                        m.value[k] *= step;
+                        m.rounding[k] *= std::abs(step);
+                    }
+                    return m;
+                }
+
             public:
-                explicit FaceProps(const TopoDS_Face &face) : surface(face) {
+                Sums sums{};
+
+                FaceIntegral(const TopoDS_Face &face, const Integrand &integrand)
+                    : surface(face), integrand(integrand), rule(RuleOf(surface.GetType())) {
                     const TopoDS_Face forward = TopoDS::Face(face.Oriented(TopAbs_FORWARD));
-                    double u1, v0, v1;
+                    double u1, v1;
                     BRepTools::UVBounds(forward, u0, u1, v0, v1);
                     Bnd_Box box;
                     BRepBndLib::Add(face, box);
-                    const double size = std::max(1.0, gp_Pnt(box.CornerMin()).Distance(gp::Origin()) + std::sqrt(box.SquareExtent()));
+                    const double size = std::max(1.0, gp_Pnt(box.CornerMin()).Distance(gp_Pnt(integrand.c)) + std::sqrt(box.SquareExtent()));
                     // a first look at the face's size: one rule across u at its middle v, unrefined
-                    Moments none;
+                    Sums none;
                     none.fill(1e300);
-                    const double area = std::max(std::abs(Across(u1, 0.5 * (v0 + v1), none)[0]) * (v1 - v0), 1e-300);
-                    for (size_t m = 0; m < scale.size(); ++m)
-                        scale[m] = area * (m == 0 ? 1.0 : m < 4 ? size : size * size);
+                    const double area = std::max(std::abs(Across(u1 - u0, 0.5 * (v1 - v0), none).value[0]) * (v1 - v0), 1e-300);
+                    const Sums scale = Integrand::Scale(area, size);
                     std::vector<TopoDS_Edge> edges;
                     for (TopExp_Explorer x(forward, TopAbs_EDGE); x.More(); x.Next())
                         edges.push_back(TopoDS::Edge(x.Current()));
                     for (size_t m = 0; m < scale.size(); ++m)
                         acrossTol[m] = relative * scale[m] / std::max((u1 - u0) * (v1 - v0), 1e-300);
-                    Moments sum{};
+                    Rounded total;
                     for (const TopoDS_Edge &e : edges) {
                         double a, b;
-                        const Handle(Geom2d_Curve) c = BRep_Tool::CurveOnSurface(e, forward, a, b);
+                        // the boundary as offsets from the window's corner, each pole's difference rounded once: a face far from
+                        // its parameters' origin had its points and tangents only to eps of their size, 1e-12 of the face (strips
+                        // 1.4e-4 wide at u 2 pi, 4e-4 tall at v 6.3: fuzz seeds 109, 119), the rules' difference above its target
+                        // to maxDepth all along
+                        const Handle(Geom2d_Curve) c =
+                            Handle(Geom2d_Curve)::DownCast(BRep_Tool::CurveOnSurface(e, forward, a, b)->Translated(gp_Vec2d(-u0, -v0)));
                         const double sense = e.Orientation() == TopAbs_REVERSED ? -1.0 : 1.0;
                         auto along = [&](double t) {
                             gp_Pnt2d p;
                             gp_Vec2d d;
                             c->D1(t, p, d);
-                            Moments m = Across(p.X(), p.Y(), acrossTol);
-                            for (double &x : m)
-                                x *= sense * d.Y();
+                            Rounded m = Along(p, d);
+                            for (double &x : m.value)
+                                x *= sense;
                             return m;
                         };
-                        Moments alongTol;
+                        Sums alongTol;
                         for (size_t m = 0; m < scale.size(); ++m)
                             alongTol[m] = relative * scale[m] / ((double)edges.size() * std::max(b - a, 1e-300));
-                        Add(along, a, b, alongTol, 0, sum);
+                        const std::vector<double> at = SpansOf(c, a, b);
+                        for (size_t k = 0; k + 1 < at.size(); ++k)
+                            Add(along, at[k], at[k + 1], alongTol, 0, total);
                     }
-                    const double sign = sum[0] < 0.0 ? -1.0 : 1.0;
-                    dim = sign * sum[0];
-                    g = gp_Pnt(sum[1] / sum[0], sum[2] / sum[0], sum[3] / sum[0]);
-                    const double xx = sign * sum[4], yy = sign * sum[5], zz = sign * sum[6], xy = sign * sum[7], xz = sign * sum[8], yz = sign * sum[9];
+                    sums = total.value;
+                    if (sums[0] < 0.0)
+                        for (double &x : sums)
+                            x = -x;
+                }
+        };
+
+        class FaceProps : public GProp_GProps {
+            public:
+                explicit FaceProps(const TopoDS_Face &face) {
+                    const AreaMoments::Sums s = FaceIntegral<AreaMoments>(face, AreaMoments{}).sums;
+                    dim = s[0];
+                    g = gp_Pnt(s[1] / s[0], s[2] / s[0], s[3] / s[0]);
+                    inertia = gp_Mat(gp_XYZ(s[5] + s[6], -s[7], -s[8]), gp_XYZ(-s[7], s[4] + s[6], -s[9]), gp_XYZ(-s[8], -s[9], s[4] + s[5]));
+                }
+        };
+
+        // the volume, centre and inertia of solids from their faces, integrated about the centre of their box (a part far from
+        // the origin keeps its digits), the inertia then about the origin as OCC keeps it; a face two glued solids share
+        // counts for each, outward from each
+        class SolidProps : public GProp_GProps {
+            public:
+                explicit SolidProps(const TopoDS_Shape &solids) {
+                    Bnd_Box box;
+                    BRepBndLib::Add(solids, box);
+                    const gp_XYZ c = 0.5 * (box.CornerMin().XYZ() + box.CornerMax().XYZ());
+                    VolumeMoments::Sums s{};
+                    for (TopExp_Explorer f(solids, TopAbs_FACE); f.More(); f.Next()) {
+                        const VolumeMoments::Sums share = FaceIntegral<VolumeMoments>(TopoDS::Face(f.Current()), VolumeMoments{c}).sums;
+                        const double sense = f.Current().Orientation() == TopAbs_REVERSED ? -1.0 : 1.0;
+                        for (size_t m = 1; m < s.size(); ++m)
+                            s[m] += sense * share[m];
+                    }
+                    const double v = s[1], cx = c.X(), cy = c.Y(), cz = c.Z();
+                    const double xx = s[5] + 2.0 * cx * s[2] + cx * cx * v, yy = s[6] + 2.0 * cy * s[3] + cy * cy * v,
+                                 zz = s[7] + 2.0 * cz * s[4] + cz * cz * v, xy = s[8] + cx * s[3] + cy * s[2] + cx * cy * v,
+                                 xz = s[9] + cx * s[4] + cz * s[2] + cx * cz * v, yz = s[10] + cy * s[4] + cz * s[3] + cy * cz * v;
+                    dim = v;
+                    g = gp_Pnt(c + gp_XYZ(s[2], s[3], s[4]) / v);
                     inertia = gp_Mat(gp_XYZ(yy + zz, -xy, -xz), gp_XYZ(-xy, xx + zz, -yz), gp_XYZ(-xz, -yz, xx + yy));
                 }
         };
+
+        bool HasCurvesOnSurface(const TopoDS_Shape &face) {
+            for (TopExp_Explorer e(face, TopAbs_EDGE); e.More(); e.Next()) {
+                double a, b;
+                if (BRep_Tool::CurveOnSurface(TopoDS::Edge(e.Current()), TopoDS::Face(face), a, b).IsNull())
+                    return false;
+            }
+            return true;
+        }
 
         // the solids alone where the shape holds faces besides them (Glue's compound holds a glued sheet again, beside the
         // solid that shares its faces): OCC would measure a volume for them
@@ -216,22 +434,27 @@ namespace planex2d {
             return solids;
         }
 
-        // OCC measures a face's part of a volume from the face's own location, so a volume is not a sum over faces: a shape
-        // with any other surface goes in one call by the adaptive rule; a face two glued solids share counts for each
+        // OCC measures a face's part of a volume from the face's own location, so a volume is not a sum over OCC's faces: a
+        // shape with any other surface goes whole to planex's integrals, to OCC's adaptive rule where a face lacks a curve on
+        // its surface; a face two glued solids share counts for each
         GProp_GProps VolumeProps(const TopoDS_Shape &s) {
             const TopoDS_Shape solids = SolidsOf(s);
             std::vector<TopoDS_Shape> faces;
             for (TopExp_Explorer f(solids, TopAbs_FACE); f.More(); f.Next())
                 faces.push_back(f.Current());
             GProp_GProps p;
-            if (AllExactByDefault(faces))
+            if (AllExactByDefault(faces) && !PlanexIntegrals())
                 BRepGProp::VolumeProperties(solids, p);
+            else if (std::ranges::all_of(faces, HasCurvesOnSurface))
+                p = SolidProps(solids);
             else
                 BRepGProp::VolumeProperties(solids, p, adaptiveError);
             return p;
         }
 
-        // a face once, however many solids share it; areas and their moments add up face by face, each by its rule
+        // a face once, however many solids share it; areas and their moments add up face by face: OCC's default rule where it
+        // is exact, else planex's integrals (OCC's adaptive rule reported an error of 1e-16 and missed by 0.7 % on a face of
+        // an extruded ellipse), OCC's adaptive rule where a face lacks a curve on its surface
         GProp_GProps SurfaceProps(const TopoDS_Shape &s) {
             TopTools_IndexedMapOfShape unique;
             TopExp::MapShapes(s, TopAbs_FACE, unique);
@@ -239,15 +462,15 @@ namespace planex2d {
             for (int i = 1; i <= unique.Extent(); ++i)
                 faces.push_back(unique(i));
             GProp_GProps all;
-            if (AllExactByDefault(faces)) {
+            if (AllExactByDefault(faces) && !PlanexIntegrals()) {
                 BRepGProp::SurfaceProperties(s, all, true);
                 return all;
             }
             for (const TopoDS_Shape &f : faces) {
                 GProp_GProps p;
-                if (IsExactByDefault(f))
+                if (IsExactByDefault(f) && !PlanexIntegrals())
                     BRepGProp::SurfaceProperties(f, p);
-                else if (IsMissedByOcc(f))
+                else if (HasCurvesOnSurface(f))
                     p = FaceProps(TopoDS::Face(f));
                 else
                     BRepGProp::SurfaceProperties(f, p, adaptiveError);
@@ -261,12 +484,6 @@ namespace planex2d {
             GProp_GProps p;
             BRepGProp::LinearProperties(s, p, true);
             return p;
-        }
-
-        int CountOf(const TopoDS_Shape &s, TopAbs_ShapeEnum kind) {
-            TopTools_IndexedMapOfShape all;
-            TopExp::MapShapes(s, kind, all);
-            return all.Extent();
         }
 
         // by TopAbs_ShapeEnum's order
@@ -368,6 +585,12 @@ namespace planex2d {
             return m;
         }
 
+    }
+
+    // a timing trial: also the faces OCC's default rule is exact on by planex's integrals
+    bool &PlanexIntegrals() {
+        static bool on = false;
+        return on;
     }
 
     // 0 where OCC's Gauss rule is exact on every face, else its adaptive rule's
@@ -473,6 +696,12 @@ namespace planex2d {
         double x0, y0, z0, x1, y1, z1;
         box.Get(x0, y0, z0, x1, y1, z1);
         return {Vector3{x0, y0, z0}, Vector3{x1, y1, z1}};
+    }
+
+    int CountOf(const TopoDS_Shape &s, TopAbs_ShapeEnum kind) {
+        TopTools_IndexedMapOfShape all;
+        TopExp::MapShapes(s, kind, all);
+        return all.Extent();
     }
 
     Vector3 MidpointOf(const TopoDS_Edge &e) {

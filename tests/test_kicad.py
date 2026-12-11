@@ -225,6 +225,20 @@ def test_small_faces_are_thrown_away_or_merged():
     assert len(px.Glue([big, strip, fleck]).Simplify(remove_faces_smaller=2e-4).faces) == 1
 
 
+
+def test_a_merged_small_face_keeps_a_neighbours_corner_on_its_edges():
+    # the strip merges into the left face, their top edges join on one line across (2, 1), where the face above has its
+    # corner: the merged face keeps it (left uncut, a later cut by a holed region turned a hole into a face)
+    left = px.QuickSketch().Move((0, 0)).Rectangle(2, 1).Face()
+    strip = px.QuickSketch().Move((2, 0)).Rectangle(1e-3, 1).Face()
+    above = px.QuickSketch().Move((2, 1)).Rectangle(1, 1).Face()
+    shape = px.Glue([left, strip, above]).Simplify(remove_faces_smaller=1e-2, merge_small_faces_instead=True)
+    merged = max(shape.faces, key=lambda f: f.mass)
+    assert len(shape.faces) == 2 and merged.mass == pytest.approx(2.001, rel=1e-12)
+    assert any(e.start[0] == pytest.approx(2, abs=1e-12) and e.start[1] == pytest.approx(1, abs=1e-12) for e in merged.edges)
+    glued = px.Glue(list(shape.faces))
+    assert sorted(len(f.edges) for f in glued.faces) == sorted(len(f.edges) for f in shape.faces)
+
 def test_from_kicad_merges_tiny_faces_by_default():
     every = px.FromKiCad(BOARD, remove_faces_smaller=0)
     default = px.FromKiCad(BOARD)

@@ -29,9 +29,10 @@ namespace planex2d {
         return along ? surface.Axis().Direction() : surface.Axis().Direction().Reversed();
     }
 
-    // the normal points out of the face's solid
+    // the normal points out of the face's solid; the adaptor without the face's (u, v) bounds, which would walk all its edges
+    //
     inline std::optional<gp_Pln> FlatPlaneOf(const TopoDS_Face &face) {
-        const BRepAdaptor_Surface s(face);
+        const BRepAdaptor_Surface s(face, false);
         if (s.GetType() != GeomAbs_Plane)
             return std::nullopt;
         const gp_Pln p = s.Plane();
