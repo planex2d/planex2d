@@ -35,6 +35,7 @@
 #include "planex/brep/offset3d.hpp"
 #include "planex/brep/part3d.hpp"
 #include "planex/brep/prism3d.hpp"
+#include "planex/brep/rounding3d.hpp"
 #include "planex/brep/shape3dbuilder.hpp"
 #include "planex/brep/spacecurve.hpp"
 #include "planex/brep/solids3d.hpp"
@@ -2240,6 +2241,43 @@ void BindPx3Own(py::module_ &core) {
         }
         return Part3d(std::move(out), scope);
     }, py::arg("wires"), py::arg("face"), py::arg("origin"), py::arg("id"));
+    // the answer to "is this face a fillet?": its numbers in the part, or why it is none
+    m.def("_RoundingOf", [](const PartView<Kind3d::Face> &v) -> py::object {
+        const Shape3d &s = v.Body().Shape();
+        std::string why;
+        const std::optional<Rounding3d> r = RoundingOf(v.Body(), v.i, why);
+        if (!r)
+            return py::str(why);
+        const Vector3 p = s.Edges()[r->contacts[0]].PointAtFraction(0.5);
+        py::dict out;
+        out["face"] = r->face;
+        out["sides"] = py::make_tuple(r->sides[0], r->sides[1]);
+        out["contacts"] = py::make_tuple(r->contacts[0], r->contacts[1]);
+        out["ends"] = r->ends;
+        out["radius"] = r->radius;
+        out["outer"] = Dot(v.Body().OutwardNormal(v.i, p), p - BallCentreNear(s.Faces()[v.i].Map(), p)) > 0.0;
+        return out;
+    }, py::arg("face"));
+    m.def("_BallCentreNear", [](const PartView<Kind3d::Face> &v, const std::array<double, 3> &p) { return Tuple3(BallCentreNear(v.Body().Shape().Faces()[v.i].Map(), Pnt3(p))); },
+          py::arg("face"), py::arg("point"));
+    // the part without the faces, each a rounding; per face the number of the edge its sides meet in; per face of the part its number now
+    m.def("_Unrounded", [](const Part3d &part, const py::object &faces, const py::object &id) {
+        std::vector<Rounding3d> roundings;
+        for (uint32_t f : FacesOf(part, faces, "Unrounded")) {
+            std::string why;
+            const std::optional<Rounding3d> r = RoundingOf(part, f, why);
+            if (!r)
+                throw py::value_error("Unrounded: " + part.IdAt(Kind3d::Face, f) + " is no rounding: " + why);
+            roundings.push_back(*r);
+        }
+        const std::string scope = ScopeArg(id, "Unrounded");
+        Unrounded3d out;
+        {
+            py::gil_scoped_release release;
+            out = Unrounded(part.Shape(), roundings, "Unrounded");
+        }
+        return py::make_tuple(part.Featured(std::move(out.shape), {}, scope, true), out.edges, out.faces);
+    }, py::arg("part"), py::arg("faces"), py::arg("id"));
     m.def("_CloseSurface", [](const Part3d &surface, const py::object &id) {
         if (surface.Count(Kind3d::Solid) > 0)
             throw py::value_error("CloseSurface: the part is a solid already; close a surface");

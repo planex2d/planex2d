@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Sebastian Hirnschall
 # SPDX-License-Identifier: LGPL-2.1-or-later
 
-"""The own kernel's sweeps, lofts and blends, gap round 2 (knowledge_base/gap_own_kernel_2026-12-19.md section 3 items
-9-11): hand values where the shape gives one, px3occ's where OCC builds the same shape."""
+"""The own kernel's sweeps, lofts and blends: hand values where the shape gives one, px3occ's where OCC builds the same shape."""
 import math
 
 import numpy as np

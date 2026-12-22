@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Sebastian Hirnschall
 # SPDX-License-Identifier: LGPL-2.1-or-later
 
-"""The own kernel's curves, sweeps and lofts of the planning round of 2026-12-22: hand values, px3occ's only where named."""
+"""The own kernel's curves, sweeps and lofts: hand values, px3occ's only where named."""
 import math
 
 import numpy as np

@@ -10,8 +10,8 @@
 
 namespace planex2d {
 
-    // the own procedural kinds as B-spline surfaces for the export: exact across, fitted along within tolerance (decision
-    // 0573's log, 2026-12-19). A side face ruled between its borders at w0 and w1 over s0 <= s <= s1, its (U, V) the
+    // the own procedural kinds as B-spline surfaces for the export: exact across, fitted along within tolerance.
+    // A side face ruled between its borders at w0 and w1 over s0 <= s <= s1, its (U, V) the
     // picture's (s, w); a fillet face of the rolling ball's surface rational of degree 2 across (its arcs exact), its U the
     // surface's own u, its V the arc's rational parameter (`FittedUV`). Raised where the fit does not come within tolerance
     BSplineMap FittedOf(const NormalSweepMap &m, double s0, double s1, double tolerance);

@@ -742,8 +742,7 @@ namespace planex2d::ssi {
         }
 
 
-        // the fit's refusal bar, the knots chosen against a hundredth of it: the SSI's tolerance, the band (a config setting
-        // later, the user 2026-12-12)
+        // the fit's refusal bar, the knots chosen against a hundredth of it: the SSI's tolerance, the band
         double FitTolerance() { return fitTolerance; }
 
         // the copy next to near of p's (u, v) on map: on a B-spline face the foot by Newton from near where it settles within

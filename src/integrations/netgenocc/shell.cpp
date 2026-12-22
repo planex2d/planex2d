@@ -256,7 +256,7 @@ namespace planex2d {
     namespace {
 
         // a moved face and a face that stays, meeting tangentially: the slab's side there is a band, a step; whether the other
-        // face moves too or the fillet between is set again is the user's to say
+        // face moves too or the fillet between is set again is for the caller to say
         void WarnBands(const TopTools_IndexedDataMapOfShapeListOfShape &owners, const TopTools_MapOfShape &moved, double t) {
             std::vector<std::string> pairs;
             for (int i = 1; i <= owners.Extent(); ++i) {

@@ -81,7 +81,7 @@ def test_sphere_opening_at_latitude_30_is_tangent_to_the_sphere():
 
 
 def test_tangent_to_some_pieces_only_builds():
-    # since the fills for the car: any subset of the pieces may carry a face
+    # any subset of the pieces may carry a face
     sphere = _pl._SphereSolid((0, 0, 0), (0, 0, 1), (1, 0, 0), 1.0)
     quarters = [arc(k * math.pi / 2, (k + 1) * math.pi / 2, 0.8, 0.6) for k in range(4)]
     assert problems(own._FillShape([(quarters[0], sphere, 0, 1)] + quarters[1:], None, [], [], None)) == []

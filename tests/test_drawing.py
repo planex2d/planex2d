@@ -520,7 +520,7 @@ def test_the_frame_has_grid_reference_zones():
         ax = px.Sheet(px.Drawing(plate(), unit=px.mm), frame=True, **kw)._figure().axes[0]
         return sorted(t.get_text() for t in ax.texts if len(t.get_text()) == 1)
 
-    # on both sides on every size (the user's choice; ISO 5457 4.4 has A4's on the top and right only)
+    # on both sides on every size (ISO 5457 4.4 has A4's on the top and right only)
     assert labels() == sorted(list("1234ABCDEF") * 2) and labels(landscape=True) == sorted(list("123456ABCD") * 2)
     assert labels(size="A3") == sorted(list("12345678ABCDEF") * 2)
     lines = [l.get_xydata() for l in px.Sheet(px.Drawing(plate(), unit=px.mm), frame=True)._figure().axes[0].lines

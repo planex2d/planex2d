@@ -454,7 +454,7 @@ namespace planex2d {
             return out;
         }
 
-        // the user's idea: OCC rounds a copy of the solid near the group with the features in its strip filled in (the faces
+        // OCC rounds a copy of the solid near the group with the features in its strip filled in (the faces
         // extended); what it took away and added, less the features' columns, is cut from and fused to the solid: holes run
         // through the rounding, bosses stay whole, a face run past is rounded as if it went on
         template <class Builder, class Add>

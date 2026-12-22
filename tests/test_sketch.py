@@ -21,7 +21,7 @@ def test_line_overloads():
     assert point(s.Line((5, 5)).pen.position) == (5, 5)
     assert point(s.Line([6, 5]).pen.position) == (6, 5)
     assert point(s.Line(np.array((6, 7))).pen.position) == (6, 7)
-    # the pen goes on along the line drawn last (2026-10-11), also after a line to a point
+    # the pen goes on along the line drawn last, also after a line to a point
     assert point(s.Line(1.5).pen.position) == (6, 8.5)
     assert len(s.Wire(unify=False).edges) == 6
 

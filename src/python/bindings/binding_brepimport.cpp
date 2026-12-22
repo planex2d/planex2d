@@ -353,6 +353,7 @@ namespace {
 void BindBrepImport(py::module_ &m) {
     py::options options;
     options.disable_function_signatures();
+    m.def("_ImportedShape3d", [](const TopoDS_Shape &shape) { return Shape3dOf(shape); }, py::arg("shape"));
     m.def("_Shape3dOf", [](const TopoDS_Shape &shape, const std::vector<double> &fractions) {
         const Shape3d s = Shape3dOf(shape);
         TopTools_IndexedMapOfShape vertices, edges, faces;

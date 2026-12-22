@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Sebastian Hirnschall
 # SPDX-License-Identifier: LGPL-2.1-or-later
 
-"""px3's calls on the own kernel that the gap list (knowledge_base/gap_own_kernel_2026-12-19.md, sections 1 and 2) found
-on OCC only: each own route against px3occ for the same input (counts, volume, area or length, the own check clean), and
+"""px3's calls on the own kernel that were on OCC only before: each own route against px3occ for the same input (counts, volume, area or length, the own check clean), and
 the cases that stay refused."""
 import math
 

@@ -1059,8 +1059,7 @@ namespace planex2d {
         // two faces of one kind, copies of one surface within precision by their parameters: axes or normals within OCC's
         // own angle for "the same" surfaces (1e-8 rad), positions and radii within tol. One surface then, though their far
         // ends may lie farther apart (the angle times their size). A global test for rigid copies of one kind only (a W over
-        // a plane is close at one dip, its normals parallel at both). To be reconsidered (the user: "not quite happy with it
-        // just yet")
+        // a plane is close at one dip, its normals parallel at both)
         bool IsNearCopy(const TopoDS_Face &a, const TopoDS_Face &b, double tol) {
             constexpr double angle = 1e-8;
             const BRepAdaptor_Surface x(a, false), y(b, false);

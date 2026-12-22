@@ -121,6 +121,8 @@ namespace planex2d {
             std::optional<Axis> PlaneAt(uint32_t face) const;
             // the face's normal out of the material at the point of it nearest p
             Vector3 OutwardNormal(uint32_t face, const Vector3 &p) const;
+            // two faces across an edge, two edges at a vertex: they run on into each other
+            bool Continues(Kind3d kind, uint32_t across, uint32_t from, uint32_t to, Continuity c) const;
             // the distance along the unit direction from origin to the first of the faces it meets farther than OCC's confusion
             std::optional<double> FirstHit(const Vector3 &origin, const Vector3 &direction, const std::vector<uint32_t> &faces) const;
 
@@ -138,7 +140,6 @@ namespace planex2d {
             template <bool isSecond>
             Moments3d SolidMoments(uint32_t i) const;
             bool IsTurned(uint32_t face) const;
-            bool Continues(Kind3d kind, uint32_t across, uint32_t from, uint32_t to, Continuity c) const;
             double AcrossCurvature(uint32_t face, const Vector3 &p, const Vector3 &tangent) const;
     };
 

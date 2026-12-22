@@ -105,7 +105,7 @@ else()
     set(planex_library STATIC)
 endif()
 
-# a binding file takes up to 1.4 GB to compile (measured 2026-10-10); 3 GB per compile leaves room for everything else
+# a binding file takes up to 1.4 GB to compile; 3 GB per compile leaves room for everything else
 # running, more parallel compiles than the memory holds swap and take many times longer
 cmake_host_system_information(RESULT PLANEX_MEMORY_MB QUERY TOTAL_PHYSICAL_MEMORY)
 math(EXPR PLANEX_COMPILE_JOBS "${PLANEX_MEMORY_MB} / 3072")

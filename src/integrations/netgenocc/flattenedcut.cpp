@@ -1734,7 +1734,7 @@ namespace planex2d {
                         const LinePath &path = (*paths)[p];
                         std::vector<Position> &at = on[p];
                         std::sort(at.begin(), at.end(), [](const Position &a, const Position &b) { return a.run < b.run || (a.run == b.run && a.t < b.t); });
-                        // a loop between folds with no seed touches no outline and no pierce (the user's second case, a dip):
+                        // a loop between folds with no seed touches no outline and no pierce (a dip):
                         // its folds are its seeds, a piece from each to the next with a corner at each (one closed edge round a
                         // seam lost the face's corner there in the curved split, fuzz seed 44). A turn round the face without
                         // a seed: one closed piece from its start
