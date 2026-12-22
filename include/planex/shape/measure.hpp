@@ -244,9 +244,23 @@ namespace planex2d {
 
     // Boundary: on any edge, within the rounding tolerance
     enum class Where { Outside, Inside, Boundary };
+    // the box holding an edge's exact curve: a spline's distance is its exact curve's, which lies in its segment's poles'
+    // hull, not always in its approximation's box
+    inline BBox ReachOf(const Edge &e) {
+        BBox reach = BoxOf(e);
+        if (const Spline *spline = std::get_if<Spline>(&e))
+            for (const Vertex &q : spline->Segment().poles)
+                reach.Grow(q);
+        return reach;
+    }
+
+    // an edge whose reach lies farther than the tolerance is not within it: only the edges near p are measured
     inline Where Locate(const Planar &s, const Vertex &p) {
-        if (NearestTo(s.All(), p).d <= std::max(s.Tolerance(), Tol(NormInf(p))))
-            return Where::Boundary;
+        const double tol = std::max(s.Tolerance(), Tol(NormInf(p)));
+        for (const Wire *w : {&s.region, &s.curves})
+            for (const Edge &e : *w)
+                if (BoxGap(ReachOf(e), p) <= tol && NearestOnEdge(e, p).d <= tol)
+                    return Where::Boundary;
         return s.Inside(p) ? Where::Inside : Where::Outside;
     }
 
@@ -256,7 +270,8 @@ namespace planex2d {
         return NearestTo(s.All(), p);
     }
 
-    // the wire must outlive it. A query marks the edges it has seen in the grid: every thread queries its own copy
+    // the wire must outlive it. A query marks the edges it has seen in the grid: every thread queries its own copy. Each
+    // edge in the grid by its reach (`ReachOf`)
     class EdgeIndex {
         private:
             const Wire &edges;
@@ -271,7 +286,7 @@ namespace planex2d {
             explicit EdgeIndex(const Wire &w)
                 : edges(w), box(w.Empty() ? BBox::Of({}, {}) : w.Box()), cell(CellOf(w, box)), grid(box, cell) {
                 for (size_t k = 0; k < w.Size(); ++k)
-                    grid.Insert(k, BoxOf(w[k]));
+                    grid.Insert(k, ReachOf(w[k]));
             }
             bool Empty() const { return edges.Empty(); }
             const BBox &Box() const { return box; }

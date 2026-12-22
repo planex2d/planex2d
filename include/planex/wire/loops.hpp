@@ -27,6 +27,7 @@ namespace planex2d {
         Vertex dir;
         double curvature;
         double spread;
+        double curvatureSpread = 0.0;
     };
 
     // in (-pi, pi]: atan2 gives -pi for a leftward direction with y = -0.0
@@ -75,8 +76,11 @@ namespace planex2d {
     // the ends at a vertex counterclockwise by their exact direction (angle in (-pi, pi]); neighbours within rounding of
     // each other (both spreads: each direction may be turned by its own) are one direction, ordered by curvature, then
     // by the exact angle, also across the seam at pi
-    template <class T>
-    void SortAround(std::vector<T> &a) {
+    // two ends of one direction whose curvatures differ by no more than their curvature spreads (a spline's rounding) are
+    // ordered by isRightOf(p, q): p before q where p lies on the right of q. Edges that meet only at vertices cannot cross
+    // again, so the side of one edge's midpoint of the other's curve is their order about the vertex
+    template <class T, class Side>
+    void SortAround(std::vector<T> &a, const Side &isRightOf) {
         std::sort(a.begin(), a.end(), [](const T &p, const T &q) { return p.angle < q.angle; });
         auto same = [](const T &p, const T &q, double turn) {
             return std::abs(q.angle + turn - p.angle) <= p.d.spread + q.d.spread;
@@ -91,11 +95,19 @@ namespace planex2d {
             size_t j = i + 1;
             while (j < a.size() && same(a[j - 1], a[j], 0.0))
                 ++j;
-            std::stable_sort(a.begin() + (long)i, a.begin() + (long)j, [](const T &p, const T &q) {
+            std::stable_sort(a.begin() + (long)i, a.begin() + (long)j, [&](const T &p, const T &q) {
+                const double spread = p.d.curvatureSpread + q.d.curvatureSpread;
+                if (spread > 0.0 && std::abs(p.d.curvature - q.d.curvature) <= spread)
+                    return isRightOf(p, q);
                 return p.d.curvature != q.d.curvature ? p.d.curvature < q.d.curvature : p.angle < q.angle;
             });
             i = j;
         }
+    }
+
+    template <class T>
+    void SortAround(std::vector<T> &a) {
+        SortAround(a, [](const T &, const T &) { return false; });
     }
 
     // a loop is split off at every revisited vertex, so loops are simple

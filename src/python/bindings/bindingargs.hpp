@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <iomanip>
@@ -62,6 +63,13 @@ inline OffsetCorner CornersOf(OffsetForm f) {
         throw py::value_error(std::string("Offset: corners= is px.Round, px.Sharp or px.Chamfer, not px.") + OffsetFormName(f) +
                               "; px.Flat and px.Square are ends=");
     return f == OffsetForm::Round ? OffsetCorner::Round : f == OffsetForm::Sharp ? OffsetCorner::Sharp : OffsetCorner::Chamfer;
+}
+
+// px3's corners= of its offsets
+inline OffsetCorner Px3CornersArg(const py::handle &corners, const std::string &call) {
+    if (!IsA<OffsetForm>(corners) || (corners.cast<OffsetForm>() != OffsetForm::Sharp && corners.cast<OffsetForm>() != OffsetForm::Round))
+        throw py::type_error(call + "(corners=): px.Sharp or px.Round");
+    return CornersOf(corners.cast<OffsetForm>());
 }
 
 inline Shape OffsetFacesOf(Shape s, double d, OffsetForm corners) {
@@ -161,6 +169,54 @@ inline py::tuple PlaneOf(const Wire &w) {
 }
 
 std::string CallText(const std::string &function, const std::vector<std::pair<const char *, py::handle>> &args);
+
+inline double SizeArg(double v, const char *what, const std::string &call) {
+    if (!(v > 0.0) || !std::isfinite(v))
+        throw py::value_error(call + ": " + what + " = " + NumberText(v) + ", a size is positive and finite");
+    return v;
+}
+
+// one value for both sides, or a pair (first, second)
+inline std::array<py::object, 2> PerSide(const py::handle &h, bool single, const std::string &call) {
+    if (single)
+        return {py::reinterpret_borrow<py::object>(h), py::reinterpret_borrow<py::object>(h)};
+    if (!py::isinstance<py::sequence>(h) || py::len(h) != 2)
+        throw py::type_error(call + ": one value for both curves or a pair (first, second), not " + py::repr(h).cast<std::string>());
+    return {h[py::int_(0)], h[py::int_(1)]};
+}
+
+// a curve's tension: a number or (fraction, tension) pairs along its length, sorted
+inline std::vector<std::pair<double, double>> TensionLawArg(const py::handle &h, const std::string &call) {
+    if (IsNumber(h)) {
+        const double v = SizeArg(h.cast<double>(), "tension", call);
+        return {{0.0, v}, {1.0, v}};
+    }
+    const auto wrong = [&] {
+        return py::type_error(call + ": a curve's tension is a number or (fraction, tension) pairs such as ((0, 1), (1, 2)); two curves take a pair of these, "
+                              "such as (1, 2) or (((0, 1), (1, 2)), 1), not " + py::repr(h).cast<std::string>());
+    };
+    if (!py::isinstance<py::sequence>(h))
+        throw wrong();
+    std::vector<std::pair<double, double>> law;
+    for (const py::handle &pair : py::iter(h)) {
+        if (!py::isinstance<py::sequence>(pair) || py::len(pair) != 2 || !IsNumber(pair[py::int_(0)]) || !IsNumber(pair[py::int_(1)]))
+            throw wrong();
+        const auto [at, v] = pair.cast<std::pair<double, double>>();
+        if (!(at >= 0.0 && at <= 1.0))
+            throw py::value_error(call + ": a place along the curve is a fraction in [0, 1], got " + NumberText(at));
+        law.emplace_back(at, SizeArg(v, "tension", call));
+    }
+    if (law.size() < 2)
+        throw py::value_error(call + ": a curve's tension is a number or two or more (fraction, tension) pairs");
+    std::sort(law.begin(), law.end());
+    return law;
+}
+
+inline void CheckRevolution(double angle, double angle2, const std::string &call) {
+    if (!(angle >= 0.0) || !(angle2 >= 0.0) || !(angle + angle2 > 0.0 && angle + angle2 <= 360.0))
+        throw py::value_error(call + ": angle = " + NumberText(angle) + ", angle2 = " + NumberText(angle2) + ", each at least 0 and "
+                              "together in (0, 360] degrees");
+}
 
 inline void CheckJoinTol(OptDouble tol, const std::string &call) {
     if (tol && !(std::isfinite(*tol) && *tol >= 0.0))

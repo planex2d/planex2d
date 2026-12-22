@@ -38,18 +38,28 @@ def arc_points(arc, tol=None):
     sx, sy = arc.start.x - c.x, arc.start.y - c.y
     sweep = math.radians(arc.sweep)
     if tol is not None and arc.radius > tol:
-        step = 2.0 * math.acos(1.0 - tol / arc.radius)
+        # the angle whose sagitta is tol; as 2 acos(1 - tol / radius) it is 0 for a far center
+        step = 4.0 * math.asin(math.sqrt(0.5 * tol / arc.radius))
         n = max(1, math.ceil(abs(sweep) / step))
     else:
         n = max(2, math.ceil(abs(sweep) / (2 * math.pi) * ARC_POINTS_PER_CIRCLE))
+    # as Arc::PointAt: less than a quarter turn from the start, since about a far center the points round at its distance
+    near = abs(sweep) < 0.5 * math.pi
+    ox, oy = (arc.start.x, arc.start.y) if near else (c.x, c.y)
     pts = []
     for k in range(n + 1):
         t = sweep * k / n
-        cs, sn = math.cos(t), math.sin(t)
-        pts.append((c.x + sx * cs - sy * sn, c.y + sx * sn + sy * cs))
+        sn = math.sin(t)
+        cs = -2.0 * math.sin(0.5 * t) ** 2 if near else math.cos(t)
+        pts.append((ox + sx * cs - sy * sn, oy + sx * sn + sy * cs))
     pts[0] = xy(arc.start)
     pts[-1] = xy(arc.end)
     return pts
+
+
+def sagitta(arc):
+    """the largest distance of an arc below half a turn from its chord"""
+    return 2.0 * arc.radius * math.sin(0.25 * math.radians(arc.sweep)) ** 2
 
 
 def points(edge, tol=None):

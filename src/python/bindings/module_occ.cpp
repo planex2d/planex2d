@@ -6,6 +6,7 @@
 #include "bindingviews.hpp"
 #include "bindingargs.hpp"
 #include "bindingsketchargs.hpp"
+#include "planex/brep/part3d.hpp"
 #ifdef PLANEX_CONSTRAINTS
 #include "planex/constraint_sketch/constraintsketch.hpp"
 #endif
@@ -33,6 +34,9 @@ void ShadowCore(py::module_ &m, const py::module_ &core) {
     Shadow<sketch::Kind>(m, core, "Constraint");
     Shadow<SketchPen>(m, core, "SketchPen");
     Shadow<Sketch>(m, core, "QuickSketch");
+    Shadow<Shape3d>(m, core, "_Shape3d");
+    py::module_ own = m.def_submodule("_px3own");
+    Shadow<Part3d>(own, core.attr("_px3own").cast<py::module_>(), "Shape");
 #ifdef PLANEX_CONSTRAINTS
     Shadow<ConstraintSketch>(m, core, "Sketch");
 #endif
@@ -74,6 +78,7 @@ PYBIND11_MODULE(_planex_occ, m) {
     BindAssembly(core);
 #endif
     BindOCC(core);
+    BindBrepImport(core);
     BindSketchOCC(core);
     BindSection(core);
 }

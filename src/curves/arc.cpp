@@ -21,6 +21,24 @@ namespace planex2d {
         }
     }
 
+    // an arc of less than a quarter turn has its extreme from its start: center + v rounds at the center's distance,
+    // and radius - c of a point (c, o) of the circle is o^2 / (radius + c) for c > 0
+    BBox Arc::Box() const {
+        BBox box = BBox::Of(start, end);
+        const Vertex rho = start - center;
+        const auto beyond = [&](double c, double o) { return c > 0.0 ? o * o / (radius + c) : radius - c; };
+        const bool isFar = sweep < 0.5 * std::numbers::pi;
+        if (Covers({radius, 0.0}))
+            box.Grow(isFar ? start + Vertex{beyond(rho.x, rho.y), -rho.y} : center + Vertex{radius, 0.0});
+        if (Covers({-radius, 0.0}))
+            box.Grow(isFar ? start + Vertex{-beyond(-rho.x, rho.y), -rho.y} : center + Vertex{-radius, 0.0});
+        if (Covers({0.0, radius}))
+            box.Grow(isFar ? start + Vertex{-rho.x, beyond(rho.y, rho.x)} : center + Vertex{0.0, radius});
+        if (Covers({0.0, -radius}))
+            box.Grow(isFar ? start + Vertex{-rho.x, -beyond(-rho.y, rho.x)} : center + Vertex{0.0, -radius});
+        return box;
+    }
+
     std::optional<Arc> Arc::Joined(const Arc &b, const Vertex &v) const {
         const double tol = Tol(std::max(LengthScale(), b.LengthScale()));
         if (fromSpline || b.fromSpline || Norm(center - b.center) > tol || std::abs(radius - b.radius) > tol)

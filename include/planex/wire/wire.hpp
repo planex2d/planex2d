@@ -116,6 +116,8 @@ namespace planex2d {
             Ends ChainEnds(const Chains &c, const Chain &ch, size_t b, size_t e) const;
             static constexpr size_t none = (size_t)-1;
             size_t VertexIds(std::vector<size_t> &id) const;
+            template <class F, class Side>
+            std::vector<Loop> CyclesLeaving(F leaving, Side isRightOf) const;
             struct ChainRule {
                 std::optional<double> maxLength;
                 double maxAngle = 0.0, ignore = 0.0;
@@ -291,13 +293,17 @@ namespace planex2d {
             // along the chain
             std::vector<char> Traversal() const;
             std::vector<Loop> FaceCycles() const;
+            // fit: how far the splines may lie off the curves they stand for
+            std::vector<Loop> ExactFaceCycles(double fit) const;
             std::vector<NestedLoop> Nesting() const;
             double Area() const;
             // per edge: true if it must run the other way so that its face lies on its left
             std::vector<char> FaceOrientation() const;
             // p must not lie on an edge
             bool Contains(const Vertex &p) const;
-            std::optional<Vertex> InteriorPoint() const;
+            std::optional<Vertex> InteriorPoint() const { return InteriorPoint({}); }
+            // avoided: open polylines (one point for a point) the point keeps off, by construction
+            std::optional<Vertex> InteriorPoint(const std::vector<std::vector<Vertex>> &avoided) const;
             // of a clean edge list
             FaceList Faces(const Properties &props = nullptr) const;
             // of a clean edge list

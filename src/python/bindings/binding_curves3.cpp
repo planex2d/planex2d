@@ -112,12 +112,12 @@ void BindCurves3(py::module_ &m) {
        py::arg("tension1"), py::arg("id"));
     m.def("_CurvatureAt", [](const py::object &edge, double fraction) { return Tuple3(CurvatureAt(EdgeArg(edge, "Connect"), fraction).XYZ()); },
           py::arg("edge"), py::arg("fraction"));
-    m.def("_CutCurve", [](const Shape3 &curve, const py::object &cutter, const std::string &id) {
+    m.def("_CutCurve", [](const Shape3 &curve, const py::object &cutter, const py::list &, const std::string &id) {
         return Shape3(CutCurve(curve.OCC(), CutterOf(cutter, curve.OCC(), "Split"), "Split"), id);
-    }, py::arg("curve"), py::arg("cutter"), py::arg("id"));
-    m.def("_TrimCurve", [](const Shape3 &curve, const py::object &cutter, const py::object &near, bool reverse, const std::string &id) {
+    }, py::arg("curve"), py::arg("cutter"), py::arg("through"), py::arg("id"));
+    m.def("_TrimCurve", [](const Shape3 &curve, const py::object &cutter, const py::list &, const py::object &near, bool reverse, const std::string &id) {
         return Shape3(TrimmedCurve(curve.OCC(), CutterOf(cutter, curve.OCC(), "Trim"), PointArg(near, "Trim"), reverse), id);
-    }, py::arg("curve"), py::arg("cutter"), py::arg("near"), py::arg("reverse"), py::arg("id"));
+    }, py::arg("curve"), py::arg("cutter"), py::arg("through"), py::arg("near"), py::arg("reverse"), py::arg("id"));
     m.def("_SectionCurve", [](const py::object &a, const py::object &b, const std::string &id) {
         const std::optional<TopoDS_Shape> sa = ShapesOf(a, "Intersection"), sb = ShapesOf(b, "Intersection");
         if (!sa && !sb)

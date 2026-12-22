@@ -11,7 +11,7 @@ from typing import Any
 from . import _planex as px
 from ._io import WriteBrep, WriteIges, WriteStep
 from ._measurements import attach_measures
-from ._select import Selection
+from ._select import Selection, size_hint
 
 _m = px._px3
 Shape = _m.Shape
@@ -41,21 +41,31 @@ def _selection(name: str, doc: str) -> property:
     return property(lambda self: Selection(getattr(self, name)), doc=doc)
 
 
-Shape.faces = _selection("_faces", "faces: Selection\n\nThe faces, each once, as views: a property set on them is "
-                                   "the part's. Selecting takes propagate= as in 2D: part.faces(top, "
-                                   "propagate=px.Tangent).")
-Shape.solids = _selection("_solids", "solids: Selection\n\nThe solids, each once, as views: a name set on one is the "
-                                     "part's (netgen's material).")
-Shape.edges = _selection("_edges", "edges: Selection\n\nThe edges, each once, as views.")
-Shape.vertices = _selection("_vertices", "vertices: Selection\n\nThe vertices, each once, as views.")
-SolidView.faces = _selection("_faces", "faces: Selection\n\nThe part's faces of this solid.")
-SolidView.edges = _selection("_edges", "edges: Selection\n\nThe part's edges of this solid.")
-SolidView.vertices = _selection("_vertices", "vertices: Selection\n\nThe part's vertices of this solid.")
-FaceView.edges = _selection("_edges", "edges: Selection\n\nThe shape's edges of this face.")
-FaceView.vertices = _selection("_vertices", "vertices: Selection\n\nThe shape's vertices of this face.")
-EdgeView.faces = _selection("_faces", "faces: Selection\n\nThe shape's faces that meet at this edge.")
-EdgeView.vertices = _selection("_vertices", "vertices: Selection\n\nThe edge's vertices.")
-VertexView.edges = _selection("_edges", "edges: Selection\n\nThe shape's edges that meet at this vertex.")
+# px3's classes on the own kernel, beside these until px3's calls move to them: the same attachments serve both
+_own = px._px3own
+OWN_TYPES = (_own.Shape, _own.SolidView, _own.FaceView, _own.EdgeView, _own.VertexView)
+
+
+def _kernel(part):
+    """the module of the kernel the part is on: the own for the own px3.Shape, else OCC's"""
+    return _own if isinstance(part, _own.Shape) else _m
+
+for _shape, _solid, _face, _edge, _vertex in (TYPES, OWN_TYPES):
+    _shape.faces = _selection("_faces", "faces: Selection\n\nThe faces, each once, as views: a property set on them is "
+                                        "the part's. Selecting takes propagate= as in 2D: part.faces(top, "
+                                        "propagate=px.Tangent).")
+    _shape.solids = _selection("_solids", "solids: Selection\n\nThe solids, each once, as views: a name set on one is the "
+                                          "part's (netgen's material).")
+    _shape.edges = _selection("_edges", "edges: Selection\n\nThe edges, each once, as views.")
+    _shape.vertices = _selection("_vertices", "vertices: Selection\n\nThe vertices, each once, as views.")
+    _solid.faces = _selection("_faces", "faces: Selection\n\nThe part's faces of this solid.")
+    _solid.edges = _selection("_edges", "edges: Selection\n\nThe part's edges of this solid.")
+    _solid.vertices = _selection("_vertices", "vertices: Selection\n\nThe part's vertices of this solid.")
+    _face.edges = _selection("_edges", "edges: Selection\n\nThe shape's edges of this face.")
+    _face.vertices = _selection("_vertices", "vertices: Selection\n\nThe shape's vertices of this face.")
+    _edge.faces = _selection("_faces", "faces: Selection\n\nThe shape's faces that meet at this edge.")
+    _edge.vertices = _selection("_vertices", "vertices: Selection\n\nThe edge's vertices.")
+    _vertex.edges = _selection("_edges", "edges: Selection\n\nThe shape's edges that meet at this vertex.")
 
 
 def _choose(self, *keys: Any, **options: Any) -> Selection:
@@ -69,7 +79,8 @@ def _choose(self, *keys: Any, **options: Any) -> Selection:
     return Selection([*self._solids, *self._faces, *self._edges, *self._vertices])(*keys, **options)
 
 
-Shape.__call__ = _choose
+for _shape in (Shape, _own.Shape):
+    _shape.__call__ = _choose
 
 
 def _chosen(part: Shape, what: Any) -> Any:
@@ -121,6 +132,8 @@ def _part_measure(self, name: Any = None, to: Any = None) -> dict:
         part.Measure("block.Face.1", to="block.Face.6")["distance"]
     """
     what = _chosen(self, self if name is None else name)
+    if isinstance(self, _own.Shape):
+        return _own._Measure(what, _chosen(self, to))
     return _m._Measure(what if isinstance(what, list) else _occ(what), _target3(_chosen(self, to)))
 
 
@@ -137,14 +150,19 @@ def _view_measure(self, to: Any = None) -> dict:
         part.faces.Max(px.z)[0].Measure()["area"]
         part.faces[0].Measure(to=part.faces[-1])["angle"]
     """
+    if isinstance(self, OWN_TYPES):
+        return _own._Measure(self, to)
     return _m._Measure(self, _target3(to))
 
 
-Shape.Measure = _part_measure
-for _cls in (SolidView, FaceView, EdgeView, VertexView):
-    _cls.Measure = _view_measure
-for _cls in TYPES:
+for _shape, *_views in (TYPES, OWN_TYPES):
+    _shape.Measure = _part_measure
+    for _cls in _views:
+        _cls.Measure = _view_measure
+for _cls in TYPES + OWN_TYPES:
     attach_measures(_cls)
+for _cls in OWN_TYPES:
+    _cls.__getattr__ = size_hint
 
 
 def _copy(self, *, id: str | None = None):
@@ -277,6 +295,8 @@ def Faces(faces: Any, /, tol: float | None = None, *, id: str | None = None) -> 
         px3.Faces(box.faces(top, propagate=px.Tangent))
         px3.Faces([*box.faces, *other.faces], tol=1e-6)
     """
+    if any(isinstance(f, _own.FaceView) for f in faces):
+        return _own._Faces(list(faces), tol, id)
     return _m._Faces([_occ(f) for f in faces] if isinstance(faces, list) else faces, tol, id)
 
 
@@ -297,6 +317,8 @@ def Wires(edges: Any, /, tol: float | None = None, *, id: str | None = None) -> 
     Examples:
         px3.Wires(box.faces.Max(px.z).edges)
     """
+    if any(isinstance(e, _own.EdgeView) for e in edges):
+        return _own._Wires(list(edges), tol, id)
     return _m._Wires(edges, tol, id)
 
 
@@ -320,6 +342,8 @@ def Join(parts: Any, /, tol: float | None = None, *, id: str | None = None) -> A
         px3.Join([cap, tube])
         px3.Join([cap, tube], tol=1e-5)
     """
+    if any(isinstance(p, _own.Shape) for p in parts):
+        return _own._Join(parts, tol, id)
     return _m._Join([_occ(p) for p in parts], tol, id)
 
 
@@ -405,7 +429,7 @@ def Compound(parts: Any, /, *, id: str | None = None) -> Any:
 
 def _part_arg(part, call):
     """a px3.Shape as it is, a px3.Part as its body; a planar planex object or netgen's shape as a px3.Shape"""
-    if isinstance(part, Shape):
+    if isinstance(part, (Shape, _own.Shape)):
         return part
     if hasattr(part, "_shape3"):
         return part._shape3
@@ -437,7 +461,7 @@ def _offsets(step, count, call, name):
 
 def _unit(direction, call, name):
     """a unit direction from (dx, dy, dz), a straight edge of a px3.Shape or a straight px.Wire"""
-    if isinstance(direction, (EdgeView, px.Wire)):
+    if isinstance(direction, (EdgeView, _own.EdgeView, px.Wire)):
         direction = _axis(direction, None, f"{call}({name})")[1]
     if not _is_point(direction):
         raise TypeError(f"{call}({name}): a direction (dx, dy, dz), a straight edge of a px3.Shape or a straight px.Wire")
@@ -522,7 +546,7 @@ def LinearPattern(part: Any, dir: Any, count: int, spacing: Any, /, dir2: Any = 
     copies = [part if (i, j) == (0, 0) else
               part._TranslatedInstance(f"{scope}.{i}" if dir2 is None else f"{scope}.{i}.{j}", tuple(a + b for a, b in zip(row, column)))
               for i, row in enumerate(rows) for j, column in enumerate(columns) if (i, j) not in left_out]
-    return _m._Unify(copies, True, None, scope) if unify else _m._Compound(copies, None, scope)
+    return _kernel(part)._Unify(copies, True, None, scope) if unify else _kernel(part)._Compound(copies, None, scope)
 
 
 def CircularPattern(part: Any, axis: Any, count: int, /, angle: Any = px.Auto, skip: Any = None,
@@ -568,7 +592,7 @@ def CircularPattern(part: Any, axis: Any, count: int, /, angle: Any = px.Auto, s
     scope = _scope(id, call)
     copies = [part if i == 0 else part._RotatedInstance(f"{scope}.{i}", point, direction, a)
               for i, a in enumerate(turns) if (i, 0) not in left_out]
-    return _m._Unify(copies, True, None, scope) if unify else _m._Compound(copies, None, scope)
+    return _kernel(part)._Unify(copies, True, None, scope) if unify else _kernel(part)._Compound(copies, None, scope)
 
 
 def Split(self, cutter: Any, /, *, id: str | None = None) -> list:
@@ -587,13 +611,15 @@ def Split(self, cutter: Any, /, *, id: str | None = None) -> list:
             under it; default the call's kind and a number, counted across the session (Split.1).
 
     Returns:
-        a list of px3.Shape, also for a piece in one plane; this part is not changed.
+        a list of px3.Shape, also for a piece in one plane, in the order of the pieces' bounding box centres (x, then y,
+        then z; a B-spline, fillet or offset face counts with the box of its edges); this part is not changed. A face
+        split into pieces numbers them in the same order (Box.1.Face.6.1, Box.1.Face.6.2).
 
     Examples:
-        top, bottom = part.Split(px.Plane(px.XY, (0, 0, 5)))
+        bottom, top = part.Split(px.Plane(px.XY, (0, 0, 5)))
         pieces = part.Split(skin)
     """
-    return list(_m._Split(self, _occ(cutter), id))
+    return list(_kernel(self)._Split(self, cutter if _kernel(self) is _own else _occ(cutter), id))
 
 
 def Trim(self, cutter: Any, *, keep_closest_to: Any = None, remove_closest_to: Any = None, keep_largest: bool = False,
@@ -608,8 +634,9 @@ def Trim(self, cutter: Any, *, keep_closest_to: Any = None, remove_closest_to: A
         cutter: a plane (px.Plane, px.XY, ...) or a flat face (of a part, netgen's, or a px.Face), which cuts along its
             whole plane; a surface part, a curved face or netgen's shape, which cuts where it reaches; curves lying on
             the part's faces (px3.Develop, px3.Projection), which split those faces.
-        keep_closest_to: keeps the piece whose center is closest to this point (x, y, z).
-        remove_closest_to: removes the piece closest to this point and keeps the others.
+        keep_closest_to: keeps the piece whose bounding box centre is closest to this point (x, y, z); a B-spline,
+            fillet or offset face counts with the box of its edges.
+        remove_closest_to: removes the piece whose bounding box centre is closest to this point and keeps the others.
         keep_largest: keeps the piece of the largest volume (area for a surface, length for a curve).
         keep_smallest: keeps the piece of the smallest volume, area or length.
         keep_left: keeps the pieces on the side the cutter's normal points to (a plane's normal, a face's outward normal).
@@ -629,8 +656,8 @@ def Trim(self, cutter: Any, *, keep_closest_to: Any = None, remove_closest_to: A
         part.Trim(px.Plane(px.XY, (0, 0, 5)), keep_left=True)
         part.Trim(skin, keep_closest_to=(0, 0, 10))
     """
-    return _m._Trim(self, _occ(cutter), keep_closest_to, remove_closest_to, keep_largest, keep_smallest, keep_left,
-                    keep_right, id)
+    return _kernel(self)._Trim(self, cutter if _kernel(self) is _own else _occ(cutter), keep_closest_to, remove_closest_to,
+                               keep_largest, keep_smallest, keep_left, keep_right, id)
 
 
 def Imprinted(self, curves: Any, /, *, id: str | None = None) -> Any:
@@ -654,7 +681,7 @@ def Imprinted(self, curves: Any, /, *, id: str | None = None) -> Any:
     Examples:
         labelled = can.Imprinted(px3.Develop(label, can.faces(kind="cylinder")[0]))
     """
-    return _m._Imprint(self, _occ(curves), id)
+    return _kernel(self)._Imprint(self, curves if _kernel(self) is _own else _occ(curves), id)
 
 
 def Imprint(part: Any, curves: Any, /, *, id: str | None = None) -> Any:
@@ -675,9 +702,10 @@ def Imprint(part: Any, curves: Any, /, *, id: str | None = None) -> Any:
     return part.Imprinted(curves, id=id)
 
 
-Shape.Split = Split
-Shape.Trim = Trim
-Shape.Imprinted = Imprinted
+for _shape in (Shape, _own.Shape):
+    _shape.Split = Split
+    _shape.Trim = Trim
+    _shape.Imprinted = Imprinted
 
 
 def RemoveFaces(part: Any, faces: Any, /, keep: Any = None, *, id: str | None = None) -> Any:
@@ -710,7 +738,7 @@ def RemoveFaces(part: Any, faces: Any, /, keep: Any = None, *, id: str | None = 
 def _faces_of(part, group):
     """a group as the part's faces: a face, a selection, an id or a name, or a list of them"""
     faces = []
-    for g in [group] if isinstance(group, (str, FaceView)) else group:
+    for g in [group] if isinstance(group, (str, FaceView, _own.FaceView)) else group:
         if not isinstance(g, str):
             faces.append(g)
         elif any(f.name == g for f in part.faces):
@@ -747,8 +775,10 @@ def MergeFaces(part: Any, groups: Any = None, /, *, id: str | None = None) -> An
         px3.MergeFaces(part, part.faces(kind="cylinder"))
     """
     if groups is not None:
-        one = isinstance(groups, (str, FaceView, Selection)) or not any(isinstance(g, (list, tuple, Selection)) for g in groups)
+        one = isinstance(groups, (str, FaceView, _own.FaceView, Selection)) or not any(isinstance(g, (list, tuple, Selection)) for g in groups)
         groups = [_faces_of(part, g) for g in ([groups] if one else groups)]
+    if isinstance(part, _own.Shape):
+        return _own._MergeFaces(part, groups, id)
     return _m._MergeFaces(part, groups, id)
 
 
@@ -852,8 +882,13 @@ def Develop(obj: Any, face: Any, /, *flags: Any, origin: Any = None, vertices: b
     """
     if len(flags) > 1 or any(f not in _MODES for f in flags):
         raise TypeError("Develop: one flag of px3.DevelopH, px3.DevelopV, px3.DevelopHV, px3.DevelopVH")
+    face = _one_face(face, "Develop")
+    if isinstance(face, _own.FaceView):
+        if flags or vertices:
+            raise NotImplementedError("px3.Develop with a flag or vertices=True is not on px3's own kernel yet")
+        return _own._Develop(_own_wires(obj, "Develop"), face, None if origin is None else tuple(origin), id)
     edges, plane = _planar(obj, "Develop", vertices)
-    return _m._Develop(edges, plane, _one_face(face, "Develop"), _MODES[flags[0]] if flags else "", origin, id)
+    return _m._Develop(edges, plane, face, _MODES[flags[0]] if flags else "", origin, id)
 
 
 def Projection(obj: Any, face: Any, /, direction: Any = None, nearest: bool = True, vertices: bool = False, *, id: str | None = None) -> Any:
@@ -880,10 +915,36 @@ def Projection(obj: Any, face: Any, /, direction: Any = None, nearest: bool = Tr
         px3.Projection(sketch, pipe.faces(kind="cylinder"))
         px3.Projection(sketch, pipe.faces(kind="cylinder"), direction=px3.Normal)
     """
+    face = _one_face(face, "Projection")
+    if isinstance(face, _own.FaceView):
+        return _own_projection(obj, face, direction, nearest, vertices, id)
     edges, plane = _planar(obj, "Projection", vertices)
     normals = direction is Normal
-    return _m._Projection(edges, plane, _one_face(face, "Projection"), None if normals else direction, normals,
-                          nearest, id)
+    return _m._Projection(edges, plane, face, None if normals else direction, normals, nearest, id)
+
+
+def _own_projection(obj, face, direction, nearest, vertices, id):
+    """px3.Projection onto a face of an own part: the object's planex wires projected on the own kernel"""
+    if direction is Normal:
+        raise NotImplementedError("px3.Projection along the face's normals (px3.Normal) is not on px3's own kernel yet; give "
+                                  "direction=(x, y, z) or none (the object plane's normal)")
+    if vertices:
+        raise NotImplementedError("px3.Projection(vertices=True) is not on px3's own kernel yet")
+    return _own._Projection(_own_wires(obj, "Projection"), face, None if direction is None else tuple(direction), bool(nearest), id)
+
+
+def _own_wires(obj, call):
+    """a planar object's planex wires, for the own Develop and Projection; faces raise"""
+    if isinstance(obj, px.EdgeView):
+        obj = obj.Wire()
+    if isinstance(obj, px.Face) or (isinstance(obj, px.Shape) and len(obj.faces)):
+        done = {"Develop": "developed", "Projection": "projected"}[call]
+        raise TypeError(f"{call}: faces are not {done}; pass their outlines as wires")
+    if isinstance(obj, px.Wire):
+        return [obj]
+    if hasattr(obj, "Wires"):
+        return list(obj.Wires())
+    raise TypeError(f"{call}: {obj!r} is no wire, edge, sketch or Shape of wires")
 
 
 
@@ -904,13 +965,16 @@ def _axis(axis, profile, call):
             raise ValueError(f"{call}(axis): the selection has {len(axis)} elements; an axis is one straight edge")
         axis = axis[0]
     if isinstance(axis, type(pl.H)) and axis in (pl.H, pl.V):
+        if not hasattr(profile, "ToXYZ"):
+            raise TypeError(f"{call}(axis): px.H and px.V are the profile's plane's, and edges have none of their own; give a line or a "
+                            "point and a direction")
         origin = profile.ToXYZ((0, 0))
         return origin, _direction(origin, profile.ToXYZ((1, 0) if axis == pl.H else (0, 1)))
     if isinstance(axis, str):
         if not isinstance(profile, (pl.Sketch, pl.QuickSketch)):
             raise TypeError(f"{call}(axis): an id names a line of a sketch, and the profile is no sketch; give the line itself")
         axis = profile(axis).Wire()
-    if isinstance(axis, EdgeView):
+    if isinstance(axis, (EdgeView, _own.EdgeView)):
         if axis.kind != "line":
             raise ValueError(f"{call}(axis): the edge is a {axis.kind}, not a straight line")
         return axis.start, _direction(axis.start, axis.end)
@@ -926,7 +990,9 @@ def _axis(axis, profile, call):
 
 
 def _has_faces(profile):
-    return isinstance(profile, px.Face) or (isinstance(profile, px.Shape) and len(profile.faces) > 0)
+    if isinstance(profile, (_own.Shape, Selection)):
+        return len(profile.faces if isinstance(profile, _own.Shape) else [f for f in profile if isinstance(f, _own.FaceView)]) > 0
+    return isinstance(profile, (px.Face, _own.FaceView)) or (isinstance(profile, px.Shape) and len(profile.faces) > 0)
 
 
 def Revolve(profile: Any, axis: Any, angle: float = 360, angle2: float = 0, solid: bool = True, *, id: str | None = None) -> Any:
@@ -939,7 +1005,8 @@ def Revolve(profile: Any, axis: Any, angle: float = 360, angle2: float = 0, soli
     Its faces are listed and numbered under its scope: start cap, the sides in the profile's edge order, end cap.
 
     Args:
-        profile: a planar profile: a Face, a Shape with faces, a Sketch or QuickSketch, or a flat px3.Shape, face or
+        profile: edges of a px3.Shape end to end, in any order (closed and flat for a solid; for a surface also in no
+            plane), or a planar profile: a Face, a Shape with faces, a Sketch or QuickSketch, or a flat px3.Shape, face or
             selection of one face (read exactly, as its ToPX() reads it); with solid=False also a Wire.
         axis: a line (a sketch's line id, px.H or px.V of the profile's plane, a straight px.Wire, a straight edge of a
             px3.Shape) or a point and a direction ((x, y, z), (dx, dy, dz)).
@@ -954,18 +1021,46 @@ def Revolve(profile: Any, axis: Any, angle: float = 360, angle2: float = 0, soli
     Raises:
         TypeError: profile or axis has another form.
         ValueError: a negative angle, angles together outside (0, 360], an axis direction of zero length, a curved axis
-            edge, or a profile on both sides of an axis in its plane.
+            edge, an axis along the profile's normal (the profile would turn within its own plane), or a profile on
+            both sides of the line where it would turn along its own plane (the axis itself where the axis lies in it).
 
     Examples:
         px3.Revolve(sketch, px.V)
         px3.Revolve(face, ((0, 0, 0), (0, 1, 0)), 90, 45)
         px3.Revolve(sketch, px.V, solid=False)
     """
-    profile = _m._Profile(profile, "Revolve")
+    return _revolve(_m, profile, axis, angle, angle2, solid, id=id)
+
+
+def _revolve(kernel, profile, axis, angle=360, angle2=0, solid=True, *, id=None):
+    """px3.Revolve on the kernel's module"""
+    profile = _profile(kernel, profile, solid, "Revolve")
     point, direction = _axis(axis, profile, "Revolve")
     if solid or _has_faces(profile):
-        return _m._Revolve(profile, point, direction, angle, angle2, id)
-    return _m._RevolvedSurface(profile.ToOCCWires(), point, direction, angle, angle2, id)
+        return kernel._Revolve(profile, point, direction, angle, angle2, id)
+    return kernel._RevolvedSurface(_occ_wires(profile) if kernel is _m else profile, point, direction, angle, angle2, id)
+
+
+def _occ_wires(profile):
+    return profile.ToOCCWires() if hasattr(profile, "ToOCCWires") else [profile.ToOCCShape()]
+
+
+def _profile(kernel, profile, solid, call):
+    """a revolve's or sweep's profile as planex shapes; edges of px3 shapes as one chain: closed and flat for a solid"""
+    views = (EdgeView, _own.EdgeView)
+    edges = [profile] if isinstance(profile, views) else profile if isinstance(profile, (list, tuple, Selection)) else ()
+    if not len(edges) or not all(isinstance(e, views) for e in edges):
+        return _m._Profile(profile, call)
+    if kernel is not _m:
+        return kernel._EdgesProfile(list(edges), solid, call)
+    wire = _chained(list(edges)) if len(edges) > 1 else _m._Wires(edges[0])
+    if not solid:
+        return wire
+    ends = [tuple(_m._PointAlong(e, t)[0]) for e in edges for t in (0.0, 1.0)]
+    tol = _chain_tol([(ends[k], ends[k + 1]) for k in range(0, len(ends), 2)], None)
+    if any(sum(math.dist(p, q) <= tol for q in ends) % 2 for p in ends):
+        raise ValueError(f"{call}(profile): the edges do not close; give a closed chain, or solid=False")
+    return _m._Profile(wire, call)
 
 
 def RevolvedCut(target: Any, profile: Any, axis: Any, angle: float = 360, angle2: float = 0, *, id: str | None = None) -> Shape:
@@ -975,7 +1070,8 @@ def RevolvedCut(target: Any, profile: Any, axis: Any, angle: float = 360, angle2
 
     Args:
         target: a px3.Shape or netgen's OCC solid.
-        profile: a closed planar profile: a Face, a Shape with faces, a Sketch or QuickSketch, or a flat px3.Shape,
+        profile: a closed flat chain of edges of a px3.Shape, or a closed planar profile: a Face, a Shape with faces, a
+            Sketch or QuickSketch, or a flat px3.Shape,
             face or selection of one face (read exactly, as its ToPX() reads it).
         axis: a line or a point and a direction, as px3.Revolve takes it.
         angle: degrees one way about the axis, right-handed about its direction.
@@ -990,9 +1086,9 @@ def RevolvedCut(target: Any, profile: Any, axis: Any, angle: float = 360, angle2
     Examples:
         px3.RevolvedCut(shaft, ring_sketch, px.V)
     """
-    profile = _m._Profile(profile, "RevolvedCut")
+    profile = _profile(_kernel(target), profile, True, "RevolvedCut")
     point, direction = _axis(axis, profile, "RevolvedCut")
-    return _m._RevolvedCut(target, profile, point, direction, angle, angle2, id)
+    return _kernel(target)._RevolvedCut(target, profile, point, direction, angle, angle2, id)
 
 
 
@@ -1024,7 +1120,7 @@ def Shell(part: Any, faces: Any, t: float, /, outside: float = 0.0, others: Any 
     """
     if others is not None:
         others = [(f[0] if isinstance(f, Selection) and len(f) == 1 else f, w) for f, w in others]
-    return _m._Shell(part, [] if faces is None else faces, t, outside, others, corners, id)
+    return _kernel(part)._Shell(part, [] if faces is None else faces, t, outside, others, corners, id)
 
 
 def Thickness(part: Any, faces: Any, t: float, /, corners: Any = px.Sharp, *, id: str | None = None) -> Shape:
@@ -1045,7 +1141,7 @@ def Thickness(part: Any, faces: Any, t: float, /, corners: Any = px.Sharp, *, id
     Examples:
         px3.Thickness(box, box.faces.Max(px.z), 2)
     """
-    return _m._Thickness(part, faces, t, corners, id)
+    return _kernel(part)._Thickness(part, faces, t, corners, id)
 
 
 def Draft(part: Any, faces: Any, angle: float, neutral: Any, /, direction: Any = None, *, id: str | None = None) -> Shape:
@@ -1103,9 +1199,13 @@ def _chained(edges):
     return _m._Wires(edges, tol)
 
 
-def _curve(x):
-    """a spine or guide as netgen's wire: a planex wire or sketch, a px3 part's edges joined, or netgen's own"""
+def _curve(x, kernel=_m):
+    """a spine or guide as netgen's wire: a planex wire or sketch, a px3 part's edges joined, or netgen's own; on the
+    own kernel as given"""
     import planex as pl
+
+    if kernel is not _m:
+        return x
 
     if isinstance(x, (pl.Wire, pl.Sketch, pl.QuickSketch)):
         return x.ToOCCWire()
@@ -1116,14 +1216,14 @@ def _curve(x):
     return x
 
 
-def _sweep_options(spine, direction, surface, fixed, angle, move_to_path, guides, corners):
+def _sweep_options(kernel, spine, direction, surface, fixed, angle, move_to_path, guides, corners):
     if isinstance(surface, Selection):
         surface = surface[0] if len(surface) == 1 else _m._Faces(surface)
     if isinstance(guides, (list, tuple)):
-        guides = [_curve(g) for g in guides]
+        guides = [_curve(g, kernel) for g in guides]
     elif guides is not None:
-        guides = _curve(guides)
-    return (_curve(spine), direction, surface, fixed, angle, move_to_path, guides, corners)
+        guides = _curve(guides, kernel)
+    return (_curve(spine, kernel), direction, surface, fixed, angle, move_to_path, guides, corners)
 
 
 def Sweep(profile: Any, spine: Any, /, solid: bool = True, direction: Any = None, surface: Any = None, angle: Any = None,
@@ -1139,7 +1239,8 @@ def Sweep(profile: Any, spine: Any, /, solid: bool = True, direction: Any = None
     Its faces are listed and numbered under its scope: start cap, the sides in the profile's edge order, end cap.
 
     Args:
-        profile: a planar profile: a Face, a Shape with faces, a Sketch or QuickSketch, or a flat px3.Shape, face or
+        profile: edges of a px3.Shape end to end, in any order (closed and flat for a solid; for a surface also in no
+            plane), or a planar profile: a Face, a Shape with faces, a Sketch or QuickSketch, or a flat px3.Shape, face or
             selection of one face (read exactly, as its ToPX() reads it); with solid=False also a Wire.
         spine: one chain: a px.Wire, a sketch, edges of a px3.Shape, or netgen's wire.
         solid: True makes a sketch's closed regions its faces first and gives a solid; False sweeps its wires into a
@@ -1147,31 +1248,45 @@ def Sweep(profile: Any, spine: Any, /, solid: bool = True, direction: Any = None
         direction: the pull direction (x, y, z).
         surface: the reference surface, a face of a px3.Shape or a part, on which the spine lies.
         angle: with surface=, the profile's angle to the surface in degrees, a number or (fraction, degrees) pairs along
-            the spine, smooth in between.
+            the spine's length, a monotone cubic through them (between two pairs never past their angles); before the
+            first and after the last pair the angle of that pair.
         fixed: True keeps every section parallel to the profile.
         move_to_path: True moves the profile's plane origin onto the spine's start, its plane turned square to the
             spine there.
-        guides: a guide curve the profile keeps touching, which turns it about the spine (it does not scale it); for
-            two or more, px3.MultiSections with guides=.
+        guides: one guide curve (a px.Wire or part curves) that the profile's point at the guide's start keeps to: the
+            profile turns with the spine's frame and moves in its own plane so that this point lies on the guide at
+            every station (it is not scaled; the stations are halved until the profile's point is within 5e-8 of the guide's
+            exact crossing of the profile's plane); the guide's start must lie on the profile's edge. For two or more,
+            px3.MultiSections with guides=.
             OCC approximates a guided sweep (about 1 % in volume on a simple rod).
-        corners: px.Sharp (mitred, the default) or px.Round, where the spine turns sharply.
+        corners: px.Sharp (mitred, the default) or px.Round, where the spine turns sharply: Sharp meets the legs in the
+            corner's bisector plane (a curved piece keeps its surface up to the corner and is extended along its end
+            tangent); Round revolves the profile's part on the outer side of the corner about the corner's axis (a
+            spine of lines and a polygon profile).
 
         id: the scope of its solids', faces', edges' and vertices' ids (id.Face.1, ...); default the call's
             kind and a number, counted across the session (Sweep.1).
     Raises:
         TypeError: profile, spine, surface or a guide has another form, corners neither px.Sharp nor px.Round.
         ValueError: two of direction=, surface=, fixed= at once; angle= without surface=; guides= with them; two or more
-            guides; a spine off the reference surface; OCC cannot sweep or close the profile.
+            guides; a guide that does not start on the profile or crosses the profile's plane other than once; a
+            spine off the reference surface; OCC cannot sweep or close the profile.
 
     Examples:
         px3.Sweep(circle_face, path)
         px3.Sweep(sketch, path, solid=False, direction=(1, 0, 0))
     """
-    profile = _m._Profile(profile, "Sweep")
-    options = _sweep_options(spine, direction, surface, fixed, angle, move_to_path, guides, corners)
+    return _sweep(_m, profile, spine, solid, direction, surface, angle, fixed, move_to_path, guides, corners, id=id)
+
+
+def _sweep(kernel, profile, spine, solid=True, direction=None, surface=None, angle=None, fixed=False, move_to_path=False,
+           guides=None, corners=px.Sharp, *, id=None):
+    """px3.Sweep on the kernel's module"""
+    profile = _profile(kernel, profile, solid, "Sweep")
+    options = _sweep_options(kernel, spine, direction, surface, fixed, angle, move_to_path, guides, corners)
     if solid or _has_faces(profile):
-        return _m._Sweep(profile, *options, id)
-    return _m._SweptSurface(profile.ToOCCWires(), *options, id)
+        return kernel._Sweep(profile, *options, id)
+    return kernel._SweptSurface(_occ_wires(profile) if kernel is _m else profile, *options, id)
 
 
 def SweptCut(target: Any, profile: Any, spine: Any, /, direction: Any = None, surface: Any = None, angle: Any = None,
@@ -1183,7 +1298,8 @@ def SweptCut(target: Any, profile: Any, spine: Any, /, direction: Any = None, su
 
     Args:
         target: a px3.Shape or netgen's OCC solid.
-        profile: a closed planar profile: a Face, a Shape with faces, a Sketch or QuickSketch, or a flat px3.Shape,
+        profile: a closed flat chain of edges of a px3.Shape, or a closed planar profile: a Face, a Shape with faces, a
+            Sketch or QuickSketch, or a flat px3.Shape,
             face or selection of one face (read exactly, as its ToPX() reads it).
         spine: one chain, as px3.Sweep's.
         direction: as px3.Sweep's.
@@ -1203,14 +1319,20 @@ def SweptCut(target: Any, profile: Any, spine: Any, /, direction: Any = None, su
     Examples:
         px3.SweptCut(block, circle_face, path)
     """
-    return _m._SweptCut(target, _m._Profile(profile, "SweptCut"), *_sweep_options(spine, direction, surface, fixed, angle, move_to_path, guides, corners), id)
+    kernel = _kernel(target)
+    return kernel._SweptCut(target, _profile(kernel, profile, True, "SweptCut"),
+                            *_sweep_options(kernel, spine, direction, surface, fixed, angle, move_to_path, guides, corners), id)
 
 
-def _section(x, solid):
-    """a section as netgen's face, wire or vertex"""
+def _section(x, solid, kernel=_m):
+    """a section as netgen's face, wire or vertex; on the own kernel as given, a sketch its curve"""
     import numbers
 
     import planex as pl
+
+    if kernel is not _m:
+        return x.Wire() if isinstance(x, (pl.Sketch, pl.QuickSketch)) else x
+
     from netgen import occ
 
     if isinstance(x, (tuple, list)) and len(x) == 3 and all(isinstance(c, numbers.Real) for c in x):
@@ -1255,7 +1377,8 @@ def MultiSections(sections: Any, /, solid: bool = False, ruled: bool = False, co
         TypeError: a section, the spine or a guide has another form; coupling of another kind.
         ValueError: fewer than two sections; a point between sections; faces and wires mixed; holes or vertex counts
             that differ; a start off its section or on an open one; reverse= not one flag per section; ruled= with
-            spine=; one guide; guides with ruled=, spine=, coupling=, starts=, reverse= or a point section; a guide that misses a section; guides with OpenCASCADE 7;
+            spine=; one guide; guides with ruled=, spine=, coupling=, starts= or reverse=, or with a point section on
+            OpenCASCADE; a guide that misses a section or a point; guides with OpenCASCADE 7;
             OCC cannot loft.
         RuntimeError: the skin through the guides misses a section or a guide beyond the tolerance.
 
@@ -1263,9 +1386,15 @@ def MultiSections(sections: Any, /, solid: bool = False, ruled: bool = False, co
         px3.MultiSections([bottom, top], solid=True)
         px3.MultiSections([bottom, top], ruled=True, coupling=px3.Vertices)
     """
+    return _multi_sections(_m, sections, solid, ruled, coupling, starts, reverse, spine, guides, id=id)
+
+
+def _multi_sections(kernel, sections, solid=False, ruled=False, coupling=px.Auto, starts=None, reverse=None, spine=None,
+                    guides=None, *, id=None):
+    """px3.MultiSections on the kernel's module"""
     if coupling is not px.Auto and coupling not in (Ratio, Vertices):
         raise TypeError(f"MultiSections(coupling=): px.Auto, px3.Ratio or px3.Vertices, not {coupling!r}")
-    shapes = [_section(x, solid) for x in sections]
+    shapes = [_section(x, solid, kernel) for x in sections]
     if starts is None:
         starts = [None] * len(shapes)
     elif len(starts) != len(shapes):
@@ -1276,12 +1405,11 @@ def MultiSections(sections: Any, /, solid: bool = False, ruled: bool = False, co
         raise ValueError(f"MultiSections(reverse=): True or False per section, {len(shapes)}, got {reverse!r}")
     kind = {Ratio: "ratio", Vertices: "vertices"}.get(coupling, "auto")
     if isinstance(guides, (list, tuple)):
-        guides = [_curve(g) for g in guides]
+        guides = [_curve(g, kernel) for g in guides]
     elif guides is not None:
-        guides = _curve(guides)
-    result = _m._MultiSections(shapes, [None if p is None else tuple(p) for p in starts], list(reverse), ruled, kind,
-                               None if spine is None else _curve(spine), guides, id)
-    return result
+        guides = _curve(guides, kernel)
+    return kernel._MultiSections(shapes, [None if p is None else tuple(p) for p in starts], list(reverse), ruled, kind,
+                                 None if spine is None else _curve(spine, kernel), guides, id, *((solid,) if kernel is not _m else ()))
 
 
 def _is_point(x):
@@ -1323,6 +1451,35 @@ def _piece(x):
     return (_piece_curve(x),)
 
 
+def _is_own_curve(x):
+    """an edge of an own px3 part, or edges of one (a list or a selection)"""
+    if isinstance(x, _own.EdgeView):
+        return True
+    return isinstance(x, (list, tuple, Selection)) and len(x) > 0 and all(isinstance(e, _own.EdgeView) for e in x)
+
+
+def _own_curve(x):
+    return list(x) if isinstance(x, Selection) else x
+
+
+def _own_piece(x):
+    """a boundary piece on the own kernel: a curve, (curve, face) or (curve, face, continuity); a selection of edges a list"""
+    if isinstance(x, tuple) and not _is_own_curve(x):
+        return (_own_curve(x[0]),) + x[1:]
+    return _own_curve(x)
+
+
+def _own_through(through, is_points):
+    """the passing points (is_points) or the passing curves of a fill's through= on the own kernel"""
+    if through is None:
+        return []
+    out = []
+    for x in [through] if _is_point(through) or not isinstance(through, list) else through:
+        if _is_point(x) == is_points:
+            out.append(_own_curve(x))
+    return out
+
+
 def Face(boundary: Any, /, surface: Any = None, through: Any = None, tol: float | None = None, *, id: str | None = None) -> Any:
     """A face from its boundary: planar, a piece of a given surface, or a fill (a filling surface) through a 3D boundary.
 
@@ -1356,6 +1513,10 @@ def Face(boundary: Any, /, surface: Any = None, through: Any = None, tol: float 
         px3.Face(rim)
         px3.Face([(e, px.Tangent) for e in skin.edges.Max(px.z)])
     """
+    items = boundary if isinstance(boundary, list) else [boundary]
+    if any(_is_own_curve(x[0] if isinstance(x, tuple) else x) or (isinstance(x, tuple) and len(x) > 1 and isinstance(x[1], _own.FaceView))
+           for x in items):
+        return _own._Face([_own_piece(x) for x in items], surface, _own_through(through, True), _own_through(through, False), tol, id)
     surface = _occ(surface)
     points, curves = [], []
     if through is not None:
@@ -1364,7 +1525,6 @@ def Face(boundary: Any, /, surface: Any = None, through: Any = None, tol: float 
                 points.append(x)
             else:
                 curves.append(_piece_curve(x))
-    items = boundary if isinstance(boundary, list) else [boundary]
     return _m._Face([_piece(x) for x in items], surface, points, curves, tol, id)
 
 
@@ -1384,6 +1544,8 @@ def CloseSurface(surface: Any, /, *, id: str | None = None) -> Shape:
     Examples:
         px3.CloseSurface(px3.Revolve(outline, px.V, solid=False))
     """
+    if isinstance(surface, _own.Shape):
+        return _own._CloseSurface(surface, id)
     return _m._CloseSurface(_occ(surface), id)
 
 
@@ -1408,6 +1570,8 @@ def ThickSurface(surface: Any, t: float, t2: float = 0.0, /, corners: Any = px.S
         px3.ThickSurface(skin, 2)
         px3.ThickSurface(skin, 1, 1)
     """
+    if isinstance(surface, _own.Shape):
+        return _own._ThickSurface(surface, t, t2, corners, id)
     return _m._ThickSurface(_occ(surface), t, t2, corners, id)
 
 
@@ -1420,13 +1584,24 @@ def Blend(first: Any, second: Any, /, tensions: Any = 1, trim: Any = False, bord
     faces as a fill is (see px3.Face). Where a curve has a corner the blend has a crease: a face per smooth stretch, each
     meeting its curves exactly.
 
+    On B-spline and offset faces the angle to the face is proven along the curve (at most 1e-4 rad) at the face point that
+    meets the curve within 5e-8; the proof passes a knot of the face at the last bits of its parameter, where the patches'
+    polynomials differ by rounding only. A fillet's rolling-ball face is refused as a face to blend to.
+
+    With px.Curvature on a plane, cylinder, sphere, cone, torus or B-spline face the normal curvature of the blend's cross
+    curve at the curve is proven to differ from the face's by at most 1e-4 of the larger of the face's normal curvature
+    there and 1 / the blend's length (the spans of the curve are halved up to nine times until it is proven). On a B-spline
+    face the proof is made on the face point that meets the curve within 5e-8 (as for the tangent plane; the normal's turn
+    over that gap is not added). An offset face is refused with px.Curvature: blend to it with px.Tangent.
+
     Args:
         first: a curve, (curve, face) or (curve, face, continuity), as a piece of px3.Face's boundary; one chain; the face
             may be several faces (a selection or a list), each edge of the curve then leaving the face it bounds; with
             px.Coincident the blend only meets the curve, as without a face.
         second: the same for the other curve.
         tensions: how far each face's direction reaches into the blend, 1 the 2D Connect's: a number for both curves or a
-            pair (first, second), each a number or (fraction, tension) pairs along its curve, smooth in between.
+            pair (first, second), each a number or (fraction, tension) pairs along any curve, by fractions of its
+            length, smooth in between (round a closed curve through its start).
         trim: True cuts each face along its curve and returns it joined with the blend; a pair per curve.
         borders: True makes the blend's side edges tangent to the faces' borders at the curves' ends, the direction
             turning into the square one over half the curve; a pair per curve, each True, False or (start, end).
@@ -1452,6 +1627,10 @@ def Blend(first: Any, second: Any, /, tensions: Any = 1, trim: Any = False, bord
     if coupling is not px.Auto and coupling not in (Ratio, Vertices):
         raise TypeError(f"Blend(coupling=): px.Auto, px3.Ratio or px3.Vertices, not {coupling!r}")
     kind = {Ratio: "ratio", Vertices: "vertices"}.get(coupling, "auto")
+    # an own part's curves: the own kernel, as px3.Face picks it by its pieces
+    if any(_is_own_curve(x[0] if isinstance(x, tuple) else x) for x in (first, second)):
+        own = [_own_piece(x) if isinstance(x, tuple) else (_own_curve(x),) for x in (first, second)]
+        return _own._Blend(own[0], own[1], tensions, trim, borders, kind, starts, reverse, tol, id)
     return _m._Blend(_piece(first), _piece(second), tensions, trim, borders, kind, starts, reverse, tol, id)
 
 
@@ -1514,8 +1693,8 @@ def Hole(target: Any, sketch: Any, d: Any = None, length: float | None = None, d
             diameters.append(size)
     if not centers:
         raise ValueError("Hole(sketch): no holes: the sketch has no circles, and d= names no points")
-    return _m._Hole(target, centers, diameters, tuple(plane.normal), dir, reverse, length, until, offset, point_angle, counterbore,
-                    countersink, id)
+    return _kernel(target)._Hole(target, centers, diameters, tuple(plane.normal), dir, reverse, length, until, offset, point_angle,
+                                 counterbore, countersink, id)
 
 def StackedPrisms(sections: Any, /, names: Any = None, region: Any = None, heights: Any = None, *, id: str | None = None,
                   **options: Any) -> Shape:

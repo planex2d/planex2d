@@ -28,7 +28,6 @@
 #include <GeomConvert.hxx>
 #include <GeomLib.hxx>
 #include <Geom_BoundedCurve.hxx>
-#include <Geom_BSplineCurve.hxx>
 #include <Geom_TrimmedCurve.hxx>
 #include <IntCurvesFace_ShapeIntersector.hxx>
 #include <Precision.hxx>
@@ -36,9 +35,6 @@
 #include <TopExp.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopTools_ListOfShape.hxx>
-#include <TColStd_Array1OfInteger.hxx>
-#include <TColStd_Array1OfReal.hxx>
-#include <TColgp_Array1OfPnt.hxx>
 #include <TopoDS.hxx>
 #include <gp_Ax2.hxx>
 #include <gp_Circ.hxx>
@@ -50,6 +46,7 @@
 #include "planex/integrations/netgenocc/booleans.hpp"
 #include "planex/integrations/netgenocc/joined.hpp"
 #include "planex/integrations/netgenocc/occprops.hpp"
+#include "planex/integrations/netgenocc/occspline.hpp"
 
 namespace planex2d {
 
@@ -258,43 +255,11 @@ namespace planex2d {
         return wire.Wire();
     }
 
-    TopoDS_Edge SplineEdge(const Curve<double, Vector3> &c) {
-        std::vector<double> u;
-        std::vector<int> mult;
-        for (double k : c.knots) {
-            if (!u.empty() && k == u.back()) {
-                ++mult.back();
-            } else {
-                u.push_back(k);
-                mult.push_back(1);
-            }
-        }
-        TColgp_Array1OfPnt poles(1, (int)c.poles.size());
-        for (size_t i = 0; i < c.poles.size(); ++i)
-            poles.SetValue((int)i + 1, gp_Pnt(c.poles[i].x, c.poles[i].y, c.poles[i].z));
-        TColStd_Array1OfReal knots(1, (int)u.size());
-        TColStd_Array1OfInteger mults(1, (int)u.size());
-        for (size_t i = 0; i < u.size(); ++i) {
-            knots.SetValue((int)i + 1, u[i]);
-            mults.SetValue((int)i + 1, mult[i]);
-        }
-        return BRepBuilderAPI_MakeEdge(Handle(Geom_BSplineCurve)(new Geom_BSplineCurve(poles, knots, mults, (int)c.degree))).Edge();
-    }
+    TopoDS_Edge SplineEdge(const Curve<double, Vector3> &c) { return BRepBuilderAPI_MakeEdge(Handle(Geom_Curve)(OccCurveOf(c))).Edge(); }
 
-    // as the sketch's Spline: clamped scales the tangents as OCC does, whatever their length
     TopoDS_Edge SplineThrough(const std::vector<Vector3> &points, const std::map<size_t, Vector3> &tangents, bool periodic, double tol,
                               SplineStyle style, const std::map<size_t, TangentSetting<double>> &settings) {
-        CheckSpline(points, tangents, periodic, tol, settings);
-        std::vector<size_t> at;
-        std::vector<Vector3> given;
-        std::vector<TangentSetting<double>> set;
-        for (const auto &[i, v] : tangents) {
-            at.push_back(i);
-            given.push_back(style == SplineStyle::Clamped ? v : Normalized(v));
-            const auto s = settings.find(i);
-            set.push_back(s == settings.end() ? TangentSetting<double>{} : s->second);
-        }
-        return SplineEdge(Interpolate<double, Vector3>(points, at, given, periodic, style, set));
+        return SplineEdge(InterpolatedCurve(points, tangents, periodic, tol, style, settings));
     }
 
     TopoDS_Edge ConnectEdge(const CurvePoint &from, const gp_Vec &k0, const CurvePoint &to, const gp_Vec &k1, bool curvature, double tension0,

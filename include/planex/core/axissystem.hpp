@@ -58,6 +58,7 @@ namespace planex2d {
             const Vector3 &XDirection() const { return xDirection; }
             const Vector3 &YDirection() const { return yDirection; }
             const Vector3 &Normal() const { return normal; }
+            Vector3 InPlaneDirection(double radians) const { return xDirection * std::cos(radians) + yDirection * std::sin(radians); }
 
             Vector3 ToXYZ(const Vertex &uv) const { return origin + xDirection * uv.x + yDirection * uv.y; }
             Vertex ToHV(const Vector3 &p) const {

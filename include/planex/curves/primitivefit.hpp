@@ -48,32 +48,40 @@ namespace planex2d {
             d = std::min(d, e[i].Distance(q));
         return d;
     }
-    // 16 samples, then a ternary search for the maximum between the neighbours of the largest sample; the 40 steps
-    // shrink that bracket to 1e-7 of the sample spacing
+    // 16 samples, then a golden-section search for the maximum between the neighbours of the largest sample (x: the
+    // best so far, between them); the 34 steps shrink that bracket to 1e-7 of the sample spacing
     template <class C>
-    double FitError(const C &c, const std::vector<PrimitiveEdge> &e, double ua, double ub) {
+    bool IsFitWithin(const C &c, const std::vector<PrimitiveEdge> &e, double ua, double ub, double atol) {
         const int n = 16;
         double h = (ub - ua) / n;
         double err = 0.0;
         int kmax = 1;
         for (int k = 1; k < n; ++k) {
             double dk = SplineDistance(c, e, ua + h * k);
+            if (dk > atol)
+                return false;
             if (dk > err) {
                 err = dk;
                 kmax = k;
             }
         }
-        double lo = ua + h * (kmax - 1), hi = ua + h * (kmax + 1);
-        for (int it = 0; it < 40; ++it) {
-            double m1 = lo + (hi - lo) / 3.0, m2 = hi - (hi - lo) / 3.0;
-            double d1 = SplineDistance(c, e, m1), d2 = SplineDistance(c, e, m2);
-            err = std::max(err, std::max(d1, d2));
-            if (d1 < d2)
-                lo = m1;
-            else
-                hi = m2;
+        double lo = ua + h * (kmax - 1), hi = ua + h * (kmax + 1), x = ua + h * kmax;
+        // 1 - 1 / the golden ratio: the smaller part of a section
+        const double part = 0.3819660112501051;
+        for (int it = 0; it < 34; ++it) {
+            const bool isAhead = std::abs(hi - x) > std::abs(x - lo);
+            const double y = isAhead ? x + part * (hi - x) : x - part * (x - lo);
+            const double dy = SplineDistance(c, e, y);
+            if (dy > atol)
+                return false;
+            if (dy > err) {
+                (isAhead ? lo : hi) = x;
+                x = y;
+                err = dy;
+            } else
+                (isAhead ? hi : lo) = y;
         }
-        return err;
+        return true;
     }
     template <class C>
     void FitPrimitiveEdges(const C &c, double ua, double ub, const Vertex &pa, const Vertex &pb, double atol,
@@ -81,9 +89,8 @@ namespace planex2d {
         if (Norm(pb - pa) <= Tol(std::max(NormInf(pa), NormInf(pb))))
             return;
         std::vector<PrimitiveEdge> e = Biarc(pa, CurveTangent(c, ua, ub, pa, pb), pb, CurveTangent(c, ub, ua, pb, pa), atol);
-        double err = FitError(c, e, ua, ub);
         // depth limit: 2^30 pieces per interval is far beyond any useful tolerance
-        if (err <= atol || depth >= 30) {
+        if (depth >= 30 || IsFitWithin(c, e, ua, ub, atol)) {
             out.insert(out.end(), e.begin(), e.end());
             if (e.size() == 2)
                 us.push_back(c.Project(e[0].End(), ua, ub));

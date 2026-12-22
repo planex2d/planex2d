@@ -14,7 +14,7 @@ from xml.sax.saxutils import quoteattr
 import numpy as np
 
 from . import _planex as px
-from ._geom import edge_views, oriented, parts, read_name, scale as size_of
+from ._geom import edge_views, oriented, parts, read_name, sagitta, scale as size_of
 from ._sketches import sketch_types
 from ._units import inch, m, mm
 from ._auto import Auto, is_auto
@@ -78,7 +78,9 @@ class _Path:
     def edge(self, e, rev):
         """the commands from the near end of the edge to its far end"""
         far = e.start if rev else e.end
-        if isinstance(e, px.LineEdge):
+        # a reader finds an arc's center from its ends and radius, so its points round at the radius' size: an arc
+        # flatter than that is written as its chord
+        if isinstance(e, px.LineEdge) or isinstance(e, px.ArcEdge) and sagitta(e) <= e.radius * 2.0 ** -52:
             return "L " + self.pt(far.x, far.y)
         # circles and arcs in pieces of at most 90 degrees: a reader finds an arc's center from its ends and radius, which
         # near 180 degrees turns the radius' last digit into an error of 1e-8

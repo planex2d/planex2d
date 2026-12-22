@@ -395,7 +395,7 @@ namespace planex2d {
 
     template <class S, class P>
     static Curve<S, P> InterpolateQuintic(const std::vector<P> &points, const std::vector<size_t> &tangentAt, const std::vector<P> &tangents,
-                                          const std::vector<TangentSetting<S>> &settings, bool closed);
+                                          const std::vector<TangentSetting<S>> &settings, bool closed, const std::vector<S> &params);
 
     // the unit normal a curvature radius bends along: in the plane left of the tangent; in space toward where the spline
     // without the radius bends there, which a straight point does not have
@@ -411,7 +411,7 @@ namespace planex2d {
             std::vector<TangentSetting<S>> plain = settings;
             for (TangentSetting<S> &s : plain)
                 s.curvature.reset();
-            const Curve<S, P> without = InterpolateQuintic<S>(points, tangentAt, tangents, plain, closed);
+            const Curve<S, P> without = InterpolateQuintic<S>(points, tangentAt, tangents, plain, closed, params);
             for (size_t i = 0; i < n; ++i) {
                 if (!setting[i].curvature)
                     continue;
@@ -432,10 +432,10 @@ namespace planex2d {
 
     template <class S, class P>
     static Curve<S, P> InterpolateQuintic(const std::vector<P> &points, const std::vector<size_t> &tangentAt, const std::vector<P> &tangents,
-                                          const std::vector<TangentSetting<S>> &settings, bool closed) {
+                                          const std::vector<TangentSetting<S>> &settings, bool closed, const std::vector<S> &params) {
         const size_t n = points.size();
         QuinticSystem<S, P> q;
-        q.params = PointParams<S>(points, closed);
+        q.params = params;
         const size_t last = q.params.size() - 1;
         std::vector<char> given(n, 0);
         std::vector<P> direction(n, points[0] * S(0.0));
@@ -449,7 +449,7 @@ namespace planex2d {
         std::vector<S> speed(n, S(0.0));
         if (!tangentAt.empty()) {
             const Curve<S, P> natural =
-                InterpolateQuintic<S>(points, std::vector<size_t>{}, std::vector<P>{}, std::vector<TangentSetting<S>>{}, closed);
+                InterpolateQuintic<S>(points, std::vector<size_t>{}, std::vector<P>{}, std::vector<TangentSetting<S>>{}, closed, q.params);
             for (size_t i = 0; i < n; ++i)
                 if (given[i])
                     speed[i] = setting[i].tension * Norm(natural.At(q.params[!closed && i == n - 1 ? last : i], 1));
@@ -497,7 +497,7 @@ namespace planex2d {
             if (t >= m)
                 throw std::invalid_argument("Spline: a tangent at a point it does not have");
         if (style == SplineStyle::Quintic)
-            return InterpolateQuintic<S>(points, tangentAt, tangents, settings, closed);
+            return InterpolateQuintic<S>(points, tangentAt, tangents, settings, closed, PointParams<S>(points, closed));
         for (const TangentSetting<S> &s : settings)
             if (s.curvature)
                 throw std::invalid_argument("Spline: a curvature radius needs style 'quintic'");
@@ -564,6 +564,62 @@ namespace planex2d {
         return f;
     }
 
+    template <class P>
+    Curve<double, P> InterpolatedCurve(const std::vector<P> &pts, const std::map<size_t, P> &tangents, bool periodic, double tol,
+                                       SplineStyle style, const std::map<size_t, TangentSetting<double>> &settings) {
+        CheckSpline(pts, tangents, periodic, tol, settings);
+        std::vector<size_t> at;
+        std::vector<P> given;
+        std::vector<TangentSetting<double>> set;
+        for (const auto &[i, v] : tangents) {
+            at.push_back(i);
+            given.push_back(style == SplineStyle::Clamped ? v : Normalized(v));
+            const auto s = settings.find(i);
+            set.push_back(s == settings.end() ? TangentSetting<double>{} : s->second);
+        }
+        return Interpolate<double, P>(pts, at, given, periodic, style, set);
+    }
+
+    // each piece in Bezier form (knots of multiplicity 7): its inner poles from its ends' derivatives over its length h
+    template <class P>
+    Curve<double, P> SepticHermiteOf(const std::vector<P> &points, const std::vector<double> &params, const std::vector<P> &d1, const std::vector<P> &d2,
+                                     const std::vector<P> &d3) {
+        Curve<double, P> f;
+        f.degree = 7;
+        f.params = params;
+        f.knots.assign(8, params.front());
+        f.poles.push_back(points.front());
+        for (size_t i = 0; i + 1 < points.size(); ++i) {
+            const double h = params[i + 1] - params[i], h2 = h * h, h3 = h2 * h;
+            const P &a = points[i], &b = points[i + 1];
+            f.poles.push_back(a + d1[i] * (h / 7.0));
+            f.poles.push_back(a + d1[i] * (2.0 * h / 7.0) + d2[i] * (h2 / 42.0));
+            f.poles.push_back(a + d1[i] * (3.0 * h / 7.0) + d2[i] * (h2 / 14.0) + d3[i] * (h3 / 210.0));
+            f.poles.push_back(b - d1[i + 1] * (3.0 * h / 7.0) + d2[i + 1] * (h2 / 14.0) - d3[i + 1] * (h3 / 210.0));
+            f.poles.push_back(b - d1[i + 1] * (2.0 * h / 7.0) + d2[i + 1] * (h2 / 42.0));
+            f.poles.push_back(b - d1[i + 1] * (h / 7.0));
+            f.poles.push_back(b);
+            f.knots.insert(f.knots.end(), i + 2 < points.size() ? 7 : 8, params[i + 1]);
+        }
+        return f;
+    }
+
+    Curve<double, Vertex> SepticHermite(const std::vector<Vertex> &points, const std::vector<double> &params, const std::vector<Vertex> &d1,
+                                        const std::vector<Vertex> &d2, const std::vector<Vertex> &d3) {
+        return SepticHermiteOf(points, params, d1, d2, d3);
+    }
+
+    Curve<double, Vector3> SepticHermite(const std::vector<Vector3> &points, const std::vector<double> &params, const std::vector<Vector3> &d1,
+                                         const std::vector<Vector3> &d2, const std::vector<Vector3> &d3) {
+        return SepticHermiteOf(points, params, d1, d2, d3);
+    }
+
+    template Curve<double, Vertex> InterpolatedCurve<Vertex>(const std::vector<Vertex> &pts, const std::map<size_t, Vertex> &tangents,
+                                                             bool periodic, double tol, SplineStyle style,
+                                                             const std::map<size_t, TangentSetting<double>> &settings);
+    template Curve<double, Vector3> InterpolatedCurve<Vector3>(const std::vector<Vector3> &pts, const std::map<size_t, Vector3> &tangents,
+                                                               bool periodic, double tol, SplineStyle style,
+                                                               const std::map<size_t, TangentSetting<double>> &settings);
     template bool SolveDense<double, Vertex>(std::vector<std::vector<double>> a, std::vector<Vertex> &b);
     template bool SolveDense<double, Vector3>(std::vector<std::vector<double>> a, std::vector<Vector3> &b);
     template Curve<double, Vector3> Interpolate<double, Vector3>(const std::vector<Vector3> &points, const std::vector<size_t> &tangentAt,

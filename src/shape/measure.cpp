@@ -188,7 +188,7 @@ namespace planex2d {
         for (uint32_t k : nearby) {
             const Edge &e = edges[k];
             const Arc *a = std::get_if<Arc>(&e);
-            if (BoxGap(BoxOf(e), p) <= t && (!a || a->OnCarrier(p, t)) && NearestOnEdge(e, p).d <= t)
+            if (BoxGap(ReachOf(e), p) <= t && (!a || a->OnCarrier(p, t)) && NearestOnEdge(e, p).d <= t)
                 return true;
         }
         return false;
@@ -204,7 +204,7 @@ namespace planex2d {
             nearby.clear();
             grid.InBox(BBox::Of(p, p).Grown(r), nearby);
             for (uint32_t k : nearby)
-                if (BoxGap(BoxOf(edges[k]), p) <= n.d) {
+                if (BoxGap(ReachOf(edges[k]), p) <= n.d) {
                     const Nearest m = NearestOnEdge(edges[k], p);
                     if (m.d < n.d || (m.d == n.d && k < first)) {
                         n = m;

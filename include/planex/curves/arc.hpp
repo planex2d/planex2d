@@ -38,6 +38,11 @@ namespace planex2d {
                 sweep = Param(end);
             }
             void Recenter(double moved, double rounding);
+            // |p - center|^2 - radius^2 from the start: through the center the two cancel at the center's distance
+            double Power(const Vertex &p) const {
+                const Vertex w = p - start;
+                return Dot(w, w) + 2.0 * Dot(w, start - center);
+            }
             bool Covers(const Vertex &v) const {
                 Vertex a = start - center;
                 Vertex b = end - center;
@@ -67,13 +72,7 @@ namespace planex2d {
                 return ccw == o.ccw && center.IsClose(o.center, tol) && std::abs(radius - o.radius) <= tol && end.IsClose(o.start, tol) &&
                        o.end.IsClose(start, tol);
             }
-            BBox Box() const {
-                BBox box = BBox::Of(start, end);
-                for (const Vertex &v : {Vertex{radius, 0.0}, Vertex{-radius, 0.0}, Vertex{0.0, radius}, Vertex{0.0, -radius}})
-                    if (Covers(v))
-                        box.Grow(center + v);
-                return box;
-            }
+            BBox Box() const;
             // a piece on the same center keeps the radius: a crossing near tangency moves by about radius / half the lens
             // times a change in it, so the pieces of one circle must decide with its radius bit for bit
             template <bool recomputeCenter = false>
@@ -139,15 +138,17 @@ namespace planex2d {
                 const Vertex u = Normalized(p - center) * radius;
                 return {center + u, center - u};
             }
+            // on an arc of less than a quarter turn from its start, as PointAt: through a far center the point rounds at
+            // the center's distance
             Vertex NearestPoint(const Vertex &p) const {
                 const Vertex q = p - center;
                 if (const double l = Norm(q); l > 0.0 && IsInSweep(p))
-                    return center + q * (radius / l);
+                    return sweep < 0.5 * std::numbers::pi ? PointAt(Param(p)) : center + q * (radius / l);
                 return Norm(p - start) <= Norm(p - end) ? start : end;
             }
             double Distance(const Vertex &q) const {
                 if (IsInSweep(q))
-                    return std::abs(Norm(q - center) - radius);
+                    return CarrierDistance(q);
                 return std::min(Norm(q - start), Norm(q - end));
             }
             double SignedArea(const Vertex &o) const {
@@ -168,23 +169,44 @@ namespace planex2d {
             }
             std::optional<Arc> Joined(const Arc &b, const Vertex &v) const;
             // radians from start along the arc, in [0, 2pi)
+            // the cross product with p - start: with p - center it cancels at the center's distance
             double Param(const Vertex &p) const {
                 Vertex a = start - center;
                 Vertex b = p - center;
-                double c = Cross(a, b);
+                double c = Cross(a, p - start);
                 double s = std::atan2(ccw ? c : -c, Dot(a, b));
                 return s < 0.0 ? s + 2.0 * std::numbers::pi : s;
             }
-            Vertex PointAt(double t) const { return Rotated(start, center, std::cos(t), ccw ? std::sin(t) : -std::sin(t)); }
+            // an arc of less than a quarter turn from its start: the turn of start - center added to the start, cos t - 1
+            // as -2 sin^2(t / 2), since turned about a far center the point rounds at the center's distance. A longer arc
+            // has its center within its own size and turns about it, which keeps the points at right angles exact (a half
+            // circle's middle from either end)
+            Vertex PointAt(double t) const {
+                if (sweep >= 0.5 * std::numbers::pi)
+                    return Rotated(start, center, std::cos(t), ccw ? std::sin(t) : -std::sin(t));
+                const Vertex a = start - center;
+                const double h = std::sin(0.5 * t), s = ccw ? std::sin(t) : -std::sin(t);
+                return start + Vertex{-a.y, a.x} * s - a * (2.0 * h * h);
+            }
             Vertex MidPoint() const { return PointAt(0.5 * sweep); }
-            double LengthScale() const { return NormInf(center) + radius; }
-            double CarrierDistance(const Vertex &p) const { return std::abs(Norm(p - center) - radius); }
+            // of an arc below half a turn
+            double Sagitta() const {
+                const double h = std::sin(0.25 * sweep);
+                return 2.0 * radius * h * h;
+            }
+            // of an arc below half a turn: where the tangents at its two ends meet
+            Vertex TangentCorner() const {
+                const Vertex chord = end - start;
+                const double h = 0.5 * std::tan(0.5 * sweep);
+                return start + chord * 0.5 + Vertex{chord.y, -chord.x} * (ccw ? h : -h);
+            }
+            // the size of the arc's own coordinates: of less than a quarter turn from its start and length (its center lies
+            // far outside it), else from the center, which lies within the arc's own size
+            double LengthScale() const { return sweep < 0.5 * std::numbers::pi ? NormInf(start) + radius * sweep : NormInf(center) + radius; }
+            double CarrierDistance(const Vertex &p) const { return std::abs(Power(p)) / (Norm(p - center) + radius); }
             bool OnCarrier(const Vertex &p, double tol) const {
-                Vertex r = p - center;
-                double d2 = Dot(r, r);
-                double hi = radius + tol;
-                double lo = radius - tol;
-                return d2 <= hi * hi && (lo <= 0.0 || d2 >= lo * lo);
+                const double power = Power(p);
+                return power <= tol * (2.0 * radius + tol) && (tol >= radius || power >= -tol * (2.0 * radius - tol));
             }
             Location Locate(const Vertex &p, double tol) const {
                 if (p.IsClose(start, tol))
@@ -193,7 +215,13 @@ namespace planex2d {
                     return Location::AtEnd;
                 return OnCarrier(p, tol) && IsInSweep(p) ? Location::Inside : Location::Off;
             }
-            bool IsInSweep(const Vertex &p) const { return Covers(p - center); }
+            // as Covers, each cross product from its own end: with p - center it cancels at the center's distance
+            bool IsInSweep(const Vertex &p) const {
+                const Vertex a = start - center, b = end - center;
+                const double ca = ccw ? Cross(a, p - start) : Cross(p - start, a);
+                const double cb = ccw ? Cross(p - end, b) : Cross(b, p - end);
+                return sweep <= std::numbers::pi ? ca >= 0.0 && cb >= 0.0 : ca >= 0.0 || cb >= 0.0;
+            }
             bool IsInside(const Vertex &p) const {
                 double s = LengthScale();
                 double q = NormInf(p);

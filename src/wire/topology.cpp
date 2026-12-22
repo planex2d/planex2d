@@ -5,14 +5,50 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <optional>
 #include <tuple>
 
 namespace planex2d {
 
+    namespace {
+        // a spline by its exact curve at its end: its first or last arc leaves a vertex made on the exact curve at the
+        // fit's angle to it (~1e-5 rad), which orders two edges leaving nearly along each other either way round
+        Departure ExactLeaving(const Edge &e, bool atstart) {
+            const Spline *s = std::get_if<Spline>(&e);
+            if (!s)
+                return Leaving(e, atstart);
+            const double u = atstart ? s->StartParam() : s->EndParam(), sign = atstart ? 1.0 : -1.0;
+            return {s->ExactDirectionAt(u) * sign, s->ExactCurvatureAt(u) * sign, Tol(s->LengthScale()) / s->Length(), Tol(s->LengthScale()) / (s->Length() * s->Length())};
+        }
+    }
+
+    namespace {
+        // whether the midpoint of edge p lies on the right of edge q leaving its vertex (from its start where isFromStart),
+        // at the foot of the midpoint on q's exact curve
+        bool IsRightOf(const Edge &p, const Edge &q, bool isFromStart) {
+            const Vertex m = MidPointOf(p);
+            const Spline *s = std::get_if<Spline>(&q);
+            const Vertex foot = s ? s->ExactNearestPoint(m) : NearestPointOf(q, m);
+            const Vertex t = s ? s->ExactTangent(m) : std::visit([&](const auto &x) { return x.Tangent(foot); }, q);
+            return Cross(t * (isFromStart ? 1.0 : -1.0), m - foot) < 0.0;
+        }
+
+        // the same with p's point half the shorter one's length from the vertex: its foot lies on q, however short q is
+        bool RunsRightOf(const Edge &p, bool isPFromStart, const Edge &q, bool isQFromStart) {
+            const double share = 0.5 * std::min(1.0, LengthOf(q) / LengthOf(p));
+            const Vertex m = ExactPointAtFraction(p, isPFromStart ? share : 1.0 - share);
+            const Spline *s = std::get_if<Spline>(&q);
+            const Vertex foot = s ? s->ExactNearestPoint(m) : NearestPointOf(q, m);
+            const Vertex t = s ? s->ExactTangent(m) : std::visit([&](const auto &x) { return x.Tangent(foot); }, q);
+            return Cross(t * (isQFromStart ? 1.0 : -1.0), m - foot) < 0.0;
+        }
+    }
+
     // the cycles of an arrangement in which every edge bounds a face on both sides: each half edge (edge, true:
     // start to end) once, the face on its left; at a vertex the walk turns into the edge next clockwise
-    std::vector<Loop> Wire::FaceCycles() const {
+    template <class F, class Side>
+    std::vector<Loop> Wire::CyclesLeaving(F leaving, Side isRightOf) const {
         std::vector<size_t> id;
         const size_t nv = VertexIds(id), nh = 2 * edges.size();
         struct Out {
@@ -23,12 +59,12 @@ namespace planex2d {
         std::vector<std::vector<Out>> around(nv);
         for (size_t i = 0; i < edges.size(); ++i)
             for (size_t s = 0; s < 2; ++s) {
-                const Departure d = Leaving(edges[i], s == 0);
+                const Departure d = leaving(edges[i], s == 0);
                 around[id[2 * i + s]].push_back({d, AngleOf(d), 2 * i + s});
             }
         std::vector<std::pair<size_t, size_t>> at(nh);
         for (size_t v = 0; v < nv; ++v) {
-            SortAround(around[v]);
+            SortAround(around[v], [&](const Out &p, const Out &q) { return isRightOf(edges[p.half / 2], p.half % 2 == 0, edges[q.half / 2], q.half % 2 == 0); });
             for (size_t k = 0; k < around[v].size(); ++k)
                 at[around[v][k].half] = {v, k};
         }
@@ -48,6 +84,27 @@ namespace planex2d {
             cycles.push_back(std::move(loop));
         }
         return cycles;
+    }
+
+    std::vector<Loop> Wire::FaceCycles() const {
+        return CyclesLeaving([](const Edge &e, bool atstart) { return Leaving(e, atstart); },
+                             [](const Edge &p, bool, const Edge &q, bool isQFromStart) { return IsRightOf(p, q, isQFromStart); });
+    }
+
+    // for an arrangement whose vertices lie on the splines' exact curves (a 3D face cut at points given in 3D); the
+    // vertices a 2D cut made lie on the splines' arcs, which FaceCycles orders consistently with that cut
+    // a spline's direction at its end known within its fit alone: directions apart by no more are one, ordered by the side the edges run on
+    std::vector<Loop> Wire::ExactFaceCycles(double fit) const {
+        return CyclesLeaving(
+            [&](const Edge &e, bool atstart) {
+                Departure d = ExactLeaving(e, atstart);
+                if (const Spline *s = std::get_if<Spline>(&e)) {
+                    d.spread += s->DirectionSpread(atstart, fit);
+                    d.curvatureSpread = std::numeric_limits<double>::infinity();
+                }
+                return d;
+            },
+            RunsRightOf);
     }
 
     std::vector<NestedLoop> Wire::Nesting() const {
@@ -161,9 +218,14 @@ namespace planex2d {
     }
 
     // a point strictly inside the region: on the horizontal line through the widest gap between the heights of its
-    // vertices and arc extremes no crossing is a touch, there the middle of the widest stretch inside
-    std::optional<Vertex> Wire::InteriorPoint() const {
+    // vertices and arc extremes no crossing is a touch, there the middle of the widest stretch inside. An avoided
+    // polyline's points join the heights and its crossings count twice: the inside and outside pairing stays aligned and
+    // a stretch is split where it crosses
+    std::optional<Vertex> Wire::InteriorPoint(const std::vector<std::vector<Vertex>> &avoided) const {
         std::vector<double> heights;
+        for (const std::vector<Vertex> &line : avoided)
+            for (const Vertex &p : line)
+                heights.push_back(p.y);
         auto on = [](const Arc &a, const Vertex &p) { return a.Param(p) <= a.Sweep(); };
         for (const Edge &e : edges)
             std::visit([&](const auto &x) {
@@ -203,6 +265,10 @@ namespace planex2d {
                     }
                 });
             }, e);
+        for (const std::vector<Vertex> &line : avoided)
+            for (size_t k = 0; k + 1 < line.size(); ++k)
+                if (const Vertex &a = line[k], &b = line[k + 1]; (a.y < y) != (b.y < y))
+                    xs.insert(xs.end(), 2, a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y));
         std::sort(xs.begin(), xs.end());
         if (xs.size() < 2)
             return std::nullopt;

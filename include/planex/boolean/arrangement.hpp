@@ -20,6 +20,7 @@ namespace planex2d {
     }
 
     std::vector<HalfEdges> ArrangementFaces(const Wire &w);
+    std::vector<HalfEdges> ArrangementFaces(const Wire &w, const std::vector<Loop> &cycles);
 
     std::vector<size_t> SideFaces(const std::vector<HalfEdges> &faces, size_t edges);
 

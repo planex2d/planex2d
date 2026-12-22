@@ -32,17 +32,23 @@ namespace planex2d {
 
     namespace {
 
-        // a profile on both sides of an axis in its plane would give a solid that cuts through itself; a profile with no
-        // plane of its own (a straight wire) is not checked
+        // a profile point turns along the profile's plane where (r - p).(n x a) = 0: a profile on both sides of that line
+        // (the axis itself where the axis lies in the plane) would give a solid that cuts through itself, and an axis along
+        // the plane's normal turns the whole profile within its plane; a profile with no plane of its own (a straight wire)
+        // is not checked
         void CheckBesideAxis(const TopoDS_Shape &profile, const gp_Ax1 &axis, const std::string &call) {
             BRepLib_FindSurface found(profile, Precision::Confusion(), true);
             if (!found.Found())
                 return;
             const gp_Pln plane = Handle(Geom_Plane)::DownCast(found.Surface())->Pln();
             const gp_Dir n = plane.Axis().Direction();
-            if (std::abs(n.Dot(axis.Direction())) > 1e-9 || plane.Distance(axis.Location()) > Precision::Confusion())
-                return;
-            const gp_Vec side = gp_Vec(n).Crossed(gp_Vec(axis.Direction()));
+            const gp_Vec turning = gp_Vec(n).Crossed(gp_Vec(axis.Direction()));
+            // px3's 1e-9 on the cosine, as for an axis in the plane
+            if (turning.Magnitude() <= 1e-9)
+                throw std::invalid_argument(call + "(axis): the axis runs along the profile's normal, so the profile would turn within its own "
+                                                   "plane; give an axis in the profile's plane or beside it");
+            const bool isInPlane = std::abs(n.Dot(axis.Direction())) <= 1e-9 && plane.Distance(axis.Location()) <= Precision::Confusion();
+            const gp_Vec side = turning.Normalized();
             double lo = std::numeric_limits<double>::infinity(), hi = -lo;
             for (TopExp_Explorer e(profile, TopAbs_EDGE); e.More(); e.Next()) {
                 const BRepAdaptor_Curve c(TopoDS::Edge(e.Current()));
@@ -54,8 +60,10 @@ namespace planex2d {
             }
             const double tol = 1e-9 * std::max(1.0, hi - lo);
             if (lo < -tol && hi > tol)
-                throw std::invalid_argument(call + "(axis): the profile lies on both sides of the axis, so the solid would cut through "
-                                                   "itself; give an axis along the profile's edge or beside it");
+                throw std::invalid_argument(isInPlane ? call + "(axis): the profile lies on both sides of the axis, so the solid would cut through "
+                                                               "itself; give an axis along the profile's edge or beside it"
+                                                      : call + "(axis): the profile lies on both sides of the line where it would turn along its own "
+                                                               "plane, so the solid would cut through itself; give an axis beside the profile");
         }
 
         TopoDS_Solid Revolved(const TopoDS_Face &face, const gp_Ax1 &axis, double angle, double angle2, const std::string &call) {

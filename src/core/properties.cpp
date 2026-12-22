@@ -36,6 +36,7 @@ namespace planex2d {
         KeepFirst(p.partition, second->partition);
         KeepFirst(p.quad_dominated, second->quad_dominated);
         KeepFirst(p.id, second->id);
+        KeepFirst(p.edge3d, second->edge3d);
         KeepBetter(p.maxh, second->maxh, std::less<>());
         KeepBetter(p.minh, second->minh, std::less<>());
         KeepBetter(p.hpref, second->hpref, std::greater<>());

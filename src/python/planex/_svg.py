@@ -13,7 +13,7 @@ from . import _dimensions as dims
 from . import _planex as px
 from ._sketches import Sketch, sketch_types
 from ._compound import Compound
-from ._geom import edge_views, oriented, parts, scale
+from ._geom import edge_views, oriented, parts, sagitta, scale
 from ._caller import warn
 
 if TYPE_CHECKING:
@@ -32,13 +32,18 @@ def _pt(v):
     return f"{_fmt(v.x)} {_fmt(0.0 - v.y)}"
 
 
+def _flat(arc):
+    """an arc that the ten digits written cannot tell from its chord"""
+    return sagitta(arc) <= 1e-10 * max(abs(arc.start.x), abs(arc.start.y), abs(arc.end.x), abs(arc.end.y))
+
+
 def _segment(edge, rev):
     """path commands from the near to the far end of the edge; y is mirrored, so a ccw arc has sweep flag 0"""
     if isinstance(edge, (px.SplineEdge, px.CircleEdge)):
         pieces = edge.approximation
         return " ".join(_segment(p, rev) for p in (reversed(pieces) if rev else pieces))
     far = edge.start if rev else edge.end
-    if isinstance(edge, px.LineEdge):
+    if isinstance(edge, px.LineEdge) or _flat(edge):
         return "L " + _pt(far)
     r = _fmt(edge.radius)
     arc = f"A {r} {r} 0 0 {1 if edge.ccw == rev else 0} "

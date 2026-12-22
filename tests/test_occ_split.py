@@ -19,7 +19,7 @@ NAMES = """
 import json
 import planex as px
 names = {"px": [n for n in dir(px) if n not in ("_planex_occ", "_occbuild", "_part")],
-         "_planex": [n for n in dir(px._planex) if n != "_px3"]}
+         "_planex": [n for n in dir(px._planex) if n != "_px3" and (not n.startswith("_") or n in px._occ.FUNCTIONS)]}
 for cls in px._occ.METHODS:
     if hasattr(px._planex, cls):
         names[cls] = dir(getattr(px._planex, cls))
@@ -41,6 +41,7 @@ def test_the_occ_module_adds_its_functions_to_the_core_module_and_its_methods_to
             assert type(vars(getattr(px._planex, cls))[name]).__name__ == "instancemethod", (cls, name)
 
 
+# the core module's public names and the OCC module's own functions (`_occ.FUNCTIONS`); its test hooks have no stand-ins
 @pytest.mark.occ
 @pytest.mark.subprocess
 def test_without_the_occ_module_planex_has_the_same_names():

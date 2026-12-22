@@ -11,8 +11,7 @@ namespace planex2d {
 
     // the bounded faces of an arrangement whose edges meet only at shared endpoints and never end loose: a counterclockwise
     // cycle each, with the clockwise cycles of the parts inside it as holes
-    std::vector<HalfEdges> ArrangementFaces(const Wire &w) {
-        std::vector<Loop> cycles = w.FaceCycles();
+    std::vector<HalfEdges> ArrangementFaces(const Wire &w, const std::vector<Loop> &cycles) {
         const size_t n = cycles.size();
         DisjointSets part(n);
         std::vector<size_t> cycleOf(2 * w.Size());
@@ -51,6 +50,10 @@ namespace planex2d {
                     faces[faceOf[best]].push_back(h);
         }
         return faces;
+    }
+
+    std::vector<HalfEdges> ArrangementFaces(const Wire &w) {
+        return ArrangementFaces(w, w.FaceCycles());
     }
 
     // per edge i the face on its left (2 i) and on its right (2 i + 1), faces.size() for none

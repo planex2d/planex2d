@@ -21,6 +21,10 @@ namespace planex2d {
     template <class S>
     std::vector<std::vector<S>> BasisDerivatives(const std::vector<S> &t, size_t p, size_t span, const S &u, size_t kmax);
 
+    // BasisDerivatives' rows in the calling thread's own tables, no copy: they hold until the thread's next call
+    template <class S>
+    const std::vector<std::vector<S>> &BasisRows(const std::vector<S> &t, size_t p, size_t span, const S &u, size_t kmax);
+
     template <class S, class P>
     void InsertKnot(std::vector<S> &t, std::vector<P> &q, size_t p, const S &u);
 
@@ -58,6 +62,7 @@ namespace planex2d {
         }
         S Project(const P &p, std::optional<S> guess = std::nullopt) const;
         S Project(const P &p, const S &ua, const S &ub) const;
+        S ProjectFrom(const P &p, S u, const S &ua, const S &ub) const;
         Curve Reversed() const;
         Curve Segment(S a, S b) const;
         Curve Shifted(const S &d) const {
@@ -69,6 +74,8 @@ namespace planex2d {
             return r;
         }
         Curve Joined(const Curve &next) const;
+        // knots of full multiplicity at its ends
+        Curve Elevated(size_t by) const;
     };
 
     std::vector<double> UniformKnots(size_t n, size_t p, bool periodic);

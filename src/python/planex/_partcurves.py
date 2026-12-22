@@ -15,6 +15,9 @@ from ._select import Selection
 
 _m = px._px3
 _WORDS = ("start", "end", "mid", "center")
+_EDGE_VIEWS = (_part.EdgeView, _part._own.EdgeView)
+_FACE_VIEWS = (_part.FaceView, _part._own.FaceView)
+_VERTEX_VIEWS = (_part.VertexView, _part._own.VertexView)
 
 
 def _is_number(v):
@@ -27,6 +30,12 @@ def _plus(a, b, s=1.0):
 
 def _distance(a, b):
     return math.dist(a, b)
+
+
+def _reflected(plane, p):
+    """the point p mirrored in the px.Plane plane"""
+    d = 2.0 * sum((p[k] - plane.origin[k]) * plane.normal[k] for k in range(3))
+    return tuple(p[k] - d * plane.normal[k] for k in range(3))
 
 
 class _NormalOf:
@@ -51,12 +60,24 @@ class _Curves:
     def copy(self):
         return _Curves(self.items, self.groups, self.through)
 
+    def mirrored(self, plane, owner):
+        """the curves mirrored in the px.Plane plane, their ids kept and the part owner's: each a mirrored copy, the
+        points a spline runs through reflected"""
+        items = {}
+        for id, shape in self.items.items():
+            items[id] = shape.Copy()
+            items[id].Mirror(plane)
+            items[id]._SetOwnId(owner)
+        through = {id: [_reflected(plane, p) for p in points] for id, points in self.through.items()}
+        return _Curves(items, self.groups, through)
+
 
 class _Run:
     """what a curve feature reads when it runs: the part's curves and body before it"""
 
     def __init__(self, part, curves, body, call):
         self.part, self.curves, self.body, self.call = part, curves.copy(), body, call
+        self.k = part._calls._m
 
     def add(self, id, shape):
         shape._SetOwnId(self.part.id)
@@ -77,7 +98,7 @@ class _Run:
 
     def edges(self, key):
         """the edges of a curve, a group, a piece or the body by id, view or selection"""
-        if isinstance(key, _part.EdgeView):
+        if isinstance(key, _EDGE_VIEWS):
             return [key]
         if isinstance(key, Selection):
             return [e for x in key for e in self.edges(x)]
@@ -94,7 +115,7 @@ class _Run:
         return found
 
     def faces(self, key):
-        if isinstance(key, _part.FaceView):
+        if isinstance(key, _FACE_VIEWS):
             return [key]
         if isinstance(key, Selection):
             return [f for x in key for f in self.faces(x)]
@@ -110,7 +131,7 @@ class _Run:
             return tuple(float(c) for c in p)
         if isinstance(p, Selection) and len(p) == 1:
             p = p[0]
-        if isinstance(p, _part.VertexView):
+        if isinstance(p, _VERTEX_VIEWS):
             return p.p
         if not isinstance(p, str):
             raise TypeError(f"{self.call}: {p!r} is no point; give (x, y, z), a point's id or a vertex")
@@ -137,29 +158,29 @@ class _Run:
             return points[k]
         edges = self.edges(base)
         if word == "start":
-            return tuple(_m._PointAlong(edges[0], 0.0)[0])
+            return tuple(self.k._PointAlong(edges[0], 0.0)[0])
         if word == "end":
-            return tuple(_m._PointAlong(edges[-1], 1.0)[0])
+            return tuple(self.k._PointAlong(edges[-1], 1.0)[0])
         if word == "mid":
             return self.along(edges, 0.5)[0]
-        center = _m._CenterOf(edges[0]) if len(edges) == 1 else None
+        center = self.k._CenterOf(edges[0]) if len(edges) == 1 else None
         if center is None:
             raise ValueError(f"{self.call}: {base} is not round; .center is an arc's or circle's center")
         return tuple(center)
 
     def along(self, edges, fraction):
         """the point and tangent a fraction of the length along a chain of edges"""
-        lengths = [_m._Measure(e, None)["length"] for e in edges]
+        lengths = [self.k._Measure(e, None)["length"] for e in edges]
         left = fraction * sum(lengths)
         for e, length in zip(edges, lengths):
             if left <= length or e is edges[-1]:
-                at = _m._PointAlong(e, min(max(left / length, 0.0), 1.0))
+                at = self.k._PointAlong(e, min(max(left / length, 0.0), 1.0))
                 return tuple(at[0]), tuple(at[1])
             left -= length
 
     def nearest(self, edges, p):
         """the point and tangent of the chain nearest p"""
-        best = min((_m._NearestOn(e, p) for e in edges), key=lambda at: _distance(at[0], p))
+        best = min((self.k._NearestOn(e, p) for e in edges), key=lambda at: _distance(at[0], p))
         return tuple(best[0]), tuple(best[1])
 
     def direction(self, d, at, name):
@@ -171,27 +192,27 @@ class _Run:
             faces = self.faces(d.face)
             if len(faces) != 1:
                 raise ValueError(f"{self.call}: px3.Normal takes one face, {d.face!r} chooses {len(faces)}")
-            return tuple(_m._NormalNear(faces[0], at))
+            return tuple(self.k._NormalNear(faces[0], at))
         edges = self.edges(d)
-        if len(edges) == 1 and _m._IsStraight(edges[0]):
-            return tuple(_m._PointAlong(edges[0], 0.0)[1])
+        if len(edges) == 1 and self.k._IsStraight(edges[0]):
+            return tuple(self.k._PointAlong(edges[0], 0.0)[1])
         return self.nearest(edges, at)[1]
 
     def straight(self, d, name):
         edges = self.edges(d) if not _part._is_point(d) else []
-        if len(edges) != 1 or not _m._IsStraight(edges[0]):
+        if len(edges) != 1 or not self.k._IsStraight(edges[0]):
             raise ValueError(f"{self.call}: {name}={d!r} is no line or straight edge")
-        return tuple(_m._PointAlong(edges[0], 0.0)[1])
+        return tuple(self.k._PointAlong(edges[0], 0.0)[1])
 
     def plane_normal(self, x, at, name):
         """the normal of a plane, or of a face at the point nearest at; a line has none"""
-        if isinstance(x, (str, _part.FaceView, Selection)):
+        if isinstance(x, (str, *_FACE_VIEWS, Selection)):
             try:
                 faces = self.faces(x)
             except ValueError:
                 faces = []
             if len(faces) == 1:
-                return tuple(_m._NormalNear(faces[0], at))
+                return tuple(self.k._NormalNear(faces[0], at))
             raise ValueError(f"{self.call}: {name}={x!r} is no face or plane; a line has no one normal")
         return tuple(px.Plane(x).normal)
 
@@ -209,7 +230,7 @@ class _Run:
             if self.body is None:
                 raise ValueError(f"{self.call}: {self.part.id} has no body yet")
             return self.body
-        if _part._is_point(x) or isinstance(x, _part.VertexView):
+        if _part._is_point(x) or isinstance(x, _VERTEX_VIEWS):
             return self.point(x)
         if isinstance(x, str):
             try:
@@ -228,7 +249,7 @@ class _Run:
 
     def targets(self, until):
         """what a line ends at: faces by id or view, a plane, a shape or part"""
-        if isinstance(until, (str, _part.FaceView, Selection)):
+        if isinstance(until, (str, *_FACE_VIEWS, Selection)):
             return self.faces(until)
         if hasattr(until, "_shape3"):
             return [until._shape3]
@@ -251,7 +272,7 @@ def _vertex(run, id, a, values, at):
         p = _plus(start, tuple(end[k] - start[k] for k in range(3)), ratio)
     else:
         raise TypeError("Vertex: a point; a point and dx, dy, dz; two points and a ratio; or a curve with at=")
-    run.add(id, _m._CurveVertex(p, id))
+    run.add(id, run.k._CurveVertex(p, id))
 
 
 def _line(run, id, a, values, length, dir, parallel, perpendicular, tangent, through, length2, reverse, until):
@@ -272,7 +293,7 @@ def _line(run, id, a, values, length, dir, parallel, perpendicular, tangent, thr
             end = _plus(start, values)
         else:
             raise TypeError("Line: two points; a point and dx, dy, dz; or a point, a length and a direction")
-        run.add(id, _m._CurveLine(start, end, id))
+        run.add(id, run.k._CurveLine(start, end, id))
         return
     (name, value), = given.items()
     if name == "dir":
@@ -296,7 +317,7 @@ def _line(run, id, a, values, length, dir, parallel, perpendicular, tangent, thr
     if until is not None:
         if values or length is not None:
             raise TypeError("Line: a length or until=, not both")
-        hits = [h for t in run.targets(until) if (h := _m._FirstHit(start, d, t)) is not None]
+        hits = [h for t in run.targets(until) if (h := run.k._FirstHit(start, d, t)) is not None]
         if not hits:
             raise ValueError(f"Line: the line from {start} along {d} meets until= nowhere")
         end = min(hits, key=lambda h: _distance(h, start))
@@ -308,7 +329,7 @@ def _line(run, id, a, values, length, dir, parallel, perpendicular, tangent, thr
         end = _plus(start, d, float(length))
     if length2:
         start = _plus(start, d, -float(length2))
-    run.add(id, _m._CurveLine(start, end, id))
+    run.add(id, run.k._CurveLine(start, end, id))
 
 
 def _arc(run, id, a, b, r, through, center, tangent, normal, reverse):
@@ -322,15 +343,15 @@ def _arc(run, id, a, b, r, through, center, tangent, normal, reverse):
     if reverse and form in ("through", "tangent"):
         raise TypeError(f"Arc: reverse= goes with center= or a radius; {form}= fixes the arc")
     if form == "through":
-        shape = _m._ArcThrough(start, run.point(through), end, id)
+        shape = run.k._ArcThrough(start, run.point(through), end, id)
     elif form == "center":
-        shape = _m._ArcAround(start, end, run.point(center), bool(reverse), id)
+        shape = run.k._ArcAround(start, end, run.point(center), bool(reverse), id)
     elif form == "tangent":
-        shape = _m._ArcLeaving(start, run.direction(tangent, start, "tangent"), end, id)
+        shape = run.k._ArcLeaving(start, run.direction(tangent, start, "tangent"), end, id)
     else:
         if normal is None:
             raise ValueError("Arc: a radius needs normal=, the normal of the arc's plane")
-        shape = _m._ArcOfRadius(start, end, float(r), run.direction(normal, start, "normal"), bool(reverse), id)
+        shape = run.k._ArcOfRadius(start, end, float(r), run.direction(normal, start, "normal"), bool(reverse), id)
     run.add(id, shape)
 
 
@@ -345,7 +366,7 @@ def _polyline(run, id, points, closed, radii):
         rounded = {int(i): float(r) for i, r in radii.items()}
     else:
         raise TypeError("Polyline: radii= is one radius for every corner or {point index: radius}")
-    run.add(id, _m._PolylineCurve(at, bool(closed), rounded, id))
+    run.add(id, run.k._PolylineCurve(at, bool(closed), rounded, id))
 
 
 def _along_run(points, i, closed):
@@ -368,7 +389,7 @@ def _spline(run, id, points, periodic, tol, tangents, style, tensions, curvature
         d = run.direction(t, at[i], "tangents")
         way = _along_run(at, i, periodic)
         directions[i] = tuple(-c for c in d) if sum(d[k] * way[k] for k in range(3)) < 0 else d
-    shape = _m._SplineCurve(at, bool(periodic), float(tol), directions, style, tensions, curvature_radii, id)
+    shape = run.k._SplineCurve(at, bool(periodic), float(tol), directions, style, tensions, curvature_radii, id)
     run.curves.through[id] = at
     run.add(id, shape)
 
@@ -377,8 +398,8 @@ def _end(run, key, word):
     """a curve's point at its start or end, the direction leaving the curve there and its curvature vector"""
     edges = run.edges(key)
     e, fraction, sign = (edges[-1], 1.0, 1.0) if word == "end" else (edges[0], 0.0, -1.0)
-    p, t = _m._PointAlong(e, fraction)
-    return tuple(p), tuple(sign * c for c in t), tuple(_m._CurvatureAt(e, fraction))
+    p, t = run.k._PointAlong(e, fraction)
+    return tuple(p), tuple(sign * c for c in t), tuple(run.k._CurvatureAt(e, fraction))
 
 
 def _ends(run, x):
@@ -405,12 +426,12 @@ def _connect(run, id, a, b, continuity, reverse, tensions):
     if _distance(p0, p1) <= 1e-9:
         raise ValueError(f"Connect: the ends meet already at {p0}")
     if continuity == px.Coincident:
-        run.add(id, _m._CurveLine(p0, p1, id))
+        run.add(id, run.k._CurveLine(p0, p1, id))
         return
     if continuity != px.Tangent and continuity != px.Curvature:
         raise ValueError("Connect: continuity is px.Coincident, px.Tangent or px.Curvature")
     tension0, tension1 = (tensions, tensions) if _is_number(tensions) else tensions
-    run.add(id, _m._ConnectCurve(p0, t0, k0, p1, tuple(-c for c in t1), k1, continuity == px.Curvature, float(tension0),
+    run.add(id, run.k._ConnectCurve(p0, t0, k0, p1, tuple(-c for c in t1), k1, continuity == px.Curvature, float(tension0),
                                  float(tension1), id))
 
 
@@ -421,14 +442,14 @@ def _join(run, id, curves, tol):
     ends = []
     for k in keys:
         edges = run.edges(k)
-        ends.append((tuple(_m._PointAlong(edges[0], 0.0)[0]), tuple(_m._PointAlong(edges[-1], 1.0)[0])))
+        ends.append((tuple(run.k._PointAlong(edges[0], 0.0)[0]), tuple(run.k._PointAlong(edges[-1], 1.0)[0])))
     _part._check_chain(ends, keys, _part._chain_tol(ends, tol), "Join")
     run.curves.groups[id] = keys
 
 
 def _split(run, id, curve, cutter):
     top = run.top(curve)
-    run.add(top, _m._CutCurve(run.curves.items[top], run.operand(cutter), top))
+    run.add(top, run.k._CutCurve(run.curves.items[top], run.operand(cutter), run.curves.through.get(top, []), top))
 
 
 def _trim_curve(run, id, a, b, reverse):
@@ -437,17 +458,67 @@ def _trim_curve(run, id, a, b, reverse):
                         "what cuts it")
     curve, near = a
     top = run.top(curve)
-    run.add(top, _m._TrimCurve(run.curves.items[top], run.operand(b), run.point(near), bool(reverse), top))
+    run.add(top, run.k._TrimCurve(run.curves.items[top], run.operand(b), run.curves.through.get(top, []), run.point(near), bool(reverse), top))
+    if top in run.curves.through:
+        run.curves.through[top] = _kept_through(run, top)
+
+
+def _kept_through(run, top, key=None):
+    """what a trimmed spline, or the piece key of a split one, runs through: its ends, and between them the old through
+    points it still passes (to the last bits of their size)"""
+    edges = run.edges(key or top)
+    ends = [tuple(run.k._PointAlong(edges[0], 0.0)[0]), tuple(run.k._PointAlong(edges[-1], 1.0)[0])]
+    kept = []
+    for q in run.curves.through[top]:
+        tol = 1e-13 * max(1.0, *(abs(c) for c in q))
+        if _distance(run.nearest(edges, q)[0], q) <= tol and all(_distance(q, e) > tol for e in ends):
+            kept.append(q)
+    return [ends[0], *kept, ends[1]]
+
+
+def _through_on(run, key):
+    """what a curve runs through: its own through points, or for a piece of a split curve (Spline.1.2) those of the curve
+    it was cut from that lie on the piece"""
+    through = run.curves.through
+    top = key
+    while top not in through and "." in top:
+        top = top.rpartition(".")[0]
+    if top not in through:
+        return []
+    return through[top] if top == key else _kept_through(run, top, key)
 
 
 def _intersection(run, id, a, b):
-    run.add(id, _m._SectionCurve(run.operand(a), run.operand(b), id))
+    run.add(id, run.k._SectionCurve(run.operand(a), run.operand(b), id))
+
+
+def _combine(run, id, a, b, directions):
+    if not hasattr(run.k, "_CombineCurve"):
+        raise NotImplementedError("px3.Part.Combine is made on px3's own kernel only")
+    pair = (None, None) if directions is None else tuple(directions)
+    if len(pair) != 2:
+        raise TypeError("Combine(directions=): a pair, one direction per curve, each (x, y, z), a line or None")
+
+    def view(x):
+        return x if isinstance(x, px.Wire) or hasattr(x, "_axes") else list(run.edges(x))
+
+    given = [None if d is None else tuple(run.direction(d, (0.0, 0.0, 0.0), "directions")) for d in pair]
+    run.add(id, run.k._CombineCurve(view(a), view(b), given, id))
 
 
 def _projection(run, id, curve, face, direction, nearest):
     faces = run.faces(face)
     if len(faces) != 1:
         raise ValueError(f"Projection: {face!r} chooses {len(faces)} faces; it takes one face")
+    # the own kernel: along a direction given
+    if hasattr(run.k, "_ProjectCurve"):
+        if direction is _part.Normal:
+            raise NotImplementedError("px3.Part.Projection along the face's normals (px3.Normal) is not on px3's own kernel yet; give "
+                                      "direction=(x, y, z) or none (the curve plane's normal)")
+        top = run.top(curve)
+        d = None if direction is None else tuple(run.direction(direction, (0.0, 0.0, 0.0), "direction"))
+        run.add(id, run.k._ProjectCurve(run.curves.items[top], faces[0], d, bool(nearest), id))
+        return
     shape = _m._Wires(run.edges(curve), None, "PartProjection")
     if direction is _part.Normal:
         made = _m._Projection(shape, px.XY, faces[0], None, True, bool(nearest), id)
@@ -467,17 +538,17 @@ def _fillet_curves(run, id, at, r, continuity):
     for k, corner in enumerate(corners):
         p = run.point(corner)
         found = [(top, e) for top, shape in run.curves.items.items() for e in shape.edges
-                 if min(_distance(_m._PointAlong(e, f)[0], p) for f in (0.0, 1.0)) <= 1e-7]
+                 if min(_distance(run.k._PointAlong(e, f)[0], p) for f in (0.0, 1.0)) <= 1e-7]
         if len(found) != 2:
             raise ValueError(f"Fillet: {len(found)} curve ends at {p}; a corner is where two curves meet")
         (ta, ea), (tb, eb) = found
         arc_id = id if len(corners) == 1 else f"{id}.{k + 1}"
-        arc, na, nb = _m._FilletCorner(ea, eb, p, float(r), continuity == px.Curvature, arc_id)
+        arc, na, nb = run.k._FilletCorner(ea, eb, p, float(r), continuity == px.Curvature, arc_id)
         if ta == tb:
-            run.add(ta, _m._ReplaceEdges(run.curves.items[ta], [ea, eb], [na, nb], ta))
+            run.add(ta, run.k._ReplaceEdges(run.curves.items[ta], [ea, eb], [na, nb], ta))
         else:
-            run.add(ta, _m._ReplaceEdges(run.curves.items[ta], [ea], [na], ta))
-            run.add(tb, _m._ReplaceEdges(run.curves.items[tb], [eb], [nb], tb))
+            run.add(ta, run.k._ReplaceEdges(run.curves.items[ta], [ea], [na], ta))
+            run.add(tb, run.k._ReplaceEdges(run.curves.items[tb], [eb], [nb], tb))
         run.add(arc_id, arc)
 
 
@@ -496,13 +567,16 @@ def _extend(run, id, a, b, continuity):
         if _is_number(b):
             raise ValueError("Extend: a length needs the end it is added at, e.g. 'Line.1.end'")
         target = run.operand(b)
+        if run.k is not _m and not isinstance(target, px.Plane):
+            raise NotImplementedError("px3.Part.Extend until a shape, without the end it is added at, is not on px3's own kernel yet; "
+                                      "give the end, e.g. 'Line.1.end'")
         edges = run.edges(a)
-        ends = [tuple(_m._PointAlong(edges[0], 0.0)[0]), tuple(_m._PointAlong(edges[-1], 1.0)[0])]
+        ends = [tuple(run.k._PointAlong(edges[0], 0.0)[0]), tuple(run.k._PointAlong(edges[-1], 1.0)[0])]
         distance = [_distance_to(target, e) for e in ends]
         base, word = a, ("end" if distance[1] <= distance[0] else "start")
     top = run.top(base)
     by = float(b) if _is_number(b) else run.operand(b)
-    run.add(top, _m._ExtendCurve(run.curves.items[top], word == "end", by, continuity == px.Curvature, top))
+    run.add(top, run.k._ExtendCurve(run.curves.items[top], word == "end", by, continuity == px.Curvature, top))
 
 
 def _names_corner(part, at):
@@ -750,6 +824,29 @@ class CurveMembers:
         """
         return self._add_step("Intersection", self.Intersection, dict(a=a, b=b), _intersection, "curve", id)
 
+    def Combine(self, a: Any, b: Any, /, directions: Any = None, *, id: str | None = None) -> Any:
+        """The curve of the part that looks like a from one side and like b from another: two flat drawings, one curve
+        in space; numbered Combine.1.
+
+        Where the two views give several separate curves all of them are kept, with a warning.
+
+        Args:
+            a: a curve by id or view, a planex Wire or a sketch with one curve. The result runs along it.
+            b: the same, seen from another side.
+            directions: None sees each curve square to its own plane; else a pair, each (x, y, z), a line, or None. A
+                straight curve of the part, or one in no plane, needs its own.
+            id: the curve's id, default Combine and the next number.
+
+        Raises:
+            ValueError: parallel directions; views that do not meet or meet in a point; views that both run level at one
+                height, where the curve between is not determined.
+
+        Examples:
+            part.Combine(px.Wire([px.Spline([(0, 0), (5, 2), (10, 0)])]),
+                         px.Wire([px.Line((0, 0), (10, 4), plane=px.XZ)]))
+        """
+        return self._add_step("Combine", self.Combine, dict(a=a, b=b, directions=directions), _combine, "curve", id)
+
     def Projection(self, curve: Any, face: Any, /, direction: Any = None, nearest: bool = True, *,
                    id: str | None = None) -> Any:
         """A curve of the part projected onto a face, as px3.Projection; numbered Projection.1.
@@ -774,8 +871,9 @@ class CurveMembers:
         """Makes one of the part's curves longer at an end, by a length or until it meets a face, plane or curve; the
         curve keeps its id.
 
-        px.Curvature keeps the end's curvature (a line along its line, an arc along its circle), px.Tangent goes on
-        straight along the end's tangent.
+        px.Curvature keeps the end's curvature: a line along its line, an arc along its circle, any other curve along
+        the circle that fits its end. px.Tangent goes on straight along the end's tangent. A curve on a curved face (an
+        Intersection of two faces) stays on that face's surface, on one of the two faces.
 
         Args:
             a: the curve's end ("Spline.1.end"), or the curve, whose end nearer b moves.
@@ -784,7 +882,8 @@ class CurveMembers:
             id: the feature's id, default Extend and the next number.
 
         Raises:
-            ValueError: a length without a named end or not above 0; a target it meets nowhere; an arc that would close.
+            ValueError: a length without a named end or not above 0; a target it meets nowhere; an arc that would close;
+                a curve that would leave its face's surface.
 
         Examples:
             part.Line((0, 0, 20), (10, 0, 20)).Extend("Line.1.end", 20)

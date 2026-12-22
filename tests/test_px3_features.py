@@ -284,6 +284,10 @@ def test_a_revolve_turns_the_profile_about_its_axis():
 def test_a_revolve_raises_for_a_crossing_profile_and_wrong_axes():
     with pytest.raises(ValueError, match=r"^Revolve\(axis\): the profile lies on both sides of the axis"):
         px3.Revolve(px.Move((-1, 0)).Rectangle(2, 5).Face(), px.V)
+    with pytest.raises(ValueError, match=r"^Revolve\(axis\): the axis runs along the profile's normal, so the profile would turn within its own plane"):
+        px3.Revolve(ring(), ((0, 0, 0), (0, 0, 1)))
+    with pytest.raises(ValueError, match=r"^Revolve\(axis\): the profile lies on both sides of the line where it would turn along its own plane"):
+        px3.Revolve(px.Move((-1, 0)).Rectangle(2, 5).Face(), ((0, 0, 1), (0, 1, 1)))
     with pytest.raises(ValueError, match=r"^Revolve: angle = 0, angle2 = 0, each at least 0 and together in \(0, 360\] degrees"):
         px3.Revolve(ring(), px.V, 0)
     rim = next(e for e in px3.Cylinder((0, 0, 0), 1, 1).edges if e.kind == "circle")

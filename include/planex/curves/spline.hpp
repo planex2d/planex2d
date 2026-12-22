@@ -44,6 +44,8 @@ namespace planex2d {
             size_t first = 0;
             size_t last = 0;
             BBox box;
+            // the piece's own polynomial, made with the piece (every point evaluation reads it)
+            std::shared_ptr<const Curve<double, Vertex>> segment;
 
             template <class P, class E>
             void Transform(P point, E edge) {
@@ -55,7 +57,7 @@ namespace planex2d {
                 for (auto &e : d->approx)
                     std::visit(edge, e);
                 data = std::move(d);
-                UpdateBox();
+                Update();
             }
             static void SplitPiece(SplineData &d, size_t k, const Vertex &x) {
                 PrimitiveEdge rest = d.approx[k];
@@ -74,15 +76,22 @@ namespace planex2d {
             static size_t InsertVertex(SplineData &d, size_t first, size_t &last, const Vertex &x, double tol);
             Spline(std::shared_ptr<const SplineData> data, size_t first, size_t last, const Properties &props)
                 : data(std::move(data)), first(first), last(last), props(props) {
-                UpdateBox();
+                Update();
             }
-            void UpdateBox() {
+            void Update() {
                 box = BBox{};
                 for (const PrimitiveEdge &e : Approximation())
                     box.Grow(BoxOf(e));
+                Curve<double, Vertex> c = data->curve.Segment(data->params[first], data->params[last]);
+                c.poles.front() = Start();
+                c.poles.back() = End();
+                segment = std::make_shared<const Curve<double, Vertex>>(std::move(c));
             }
             static std::vector<Spline> Pieces(const Curve<double, Vertex> &c, const std::vector<double> &u,
                                               const std::vector<Vertex> &nodes, double atol);
+            template <class C>
+            static std::vector<Spline> PiecesAlong(const Curve<double, Vertex> &c, const C &fitted, const std::vector<double> &u,
+                                                   const std::vector<Vertex> &nodes, double atol);
             Spline Rebased(const Vertex &x, double tol) const {
                 if (x.IsClose(Start(), tol))
                     return *this;
@@ -93,8 +102,6 @@ namespace planex2d {
             }
             static Spline Rebased(const SplineData &d, size_t j, const Properties &props);
             std::vector<Spline> SplitOpen(const SplitPoints &pts, double callerTol) const;
-            static Curve<double, Vertex> Interpolated(const std::vector<Vertex> &pts, const std::map<size_t, Vertex> &tangents, bool periodic,
-                                                      double tol, SplineStyle style, const std::map<size_t, TangentSetting<double>> &settings = {});
             bool IsOffChord(const Vertex &a, const Vertex &b, double u, double tol) const {
                 const Vertex p = data->curve.At(u), d = b - a;
                 const double l = Norm(d);
@@ -130,12 +137,7 @@ namespace planex2d {
             Properties props;
             Ends ends;
 
-            Curve<double, Vertex> Segment() const {
-                Curve<double, Vertex> c = data->curve.Segment(data->params[first], data->params[last]);
-                c.poles.front() = Start();
-                c.poles.back() = End();
-                return c;
-            }
+            const Curve<double, Vertex> &Segment() const { return *segment; }
 
             static std::vector<Spline> Through(const std::vector<Vertex> &pts, bool periodic, double tol,
                                                const std::map<size_t, Vertex> &tangents, SplineStyle style = config::state->spline_style,
@@ -150,6 +152,8 @@ namespace planex2d {
             }
 
             static std::vector<Spline> FromCurve(const Curve<double, Vertex> &c);
+            static std::vector<Spline> FromSepticPieces(const Curve<double, Vertex> &c, const std::vector<double> &u,
+                                                        const std::vector<Vertex> &nodes);
 
             const Vertex &Start() const { return data->approx[first].Start(); }
             const Vertex &End() const { return data->approx[last - 1].End(); }
@@ -237,6 +241,17 @@ namespace planex2d {
             double StartParam() const { return data->params[first]; }
             double EndParam() const { return data->params[last]; }
             double ExactCurvatureAt(double u) const { return data->curve.Curvature(u); }
+            // how far its direction at an end may lie off that of a curve it follows within fit: Markov's bound 2 n^2 fit / h on the slope of a
+            // polynomial of degree n no larger than fit on its span, h long
+            double DirectionSpread(bool atStart, double fit) const {
+                const Curve<double, Vertex> &c = data->curve;
+                const double from = atStart ? StartParam() : EndParam();
+                double to = atStart ? EndParam() : StartParam();
+                for (const double k : c.knots)
+                    if (atStart ? k > from && k < to : k < from && k > to)
+                        to = k;
+                return 2.0 * (double)(c.degree * c.degree) * fit / Norm(c.At(to) - c.At(from));
+            }
             // closed to Start() and End() by lines, so that the stretches of one loop add up
             double ExactSignedArea(const Vertex &o) const {
                 const auto [a, b] = ExactEnds();
@@ -245,6 +260,11 @@ namespace planex2d {
                 return 0.5 * s;
             }
             double LengthFraction(const Vertex &p) const;
+            // linear in the curve's parameter
+            Vertex ExactPointAtFraction(double t) const {
+                const Curve<double, Vertex> &s = Segment();
+                return s.At(s.First() + t * (s.Last() - s.First()));
+            }
             Vertex PointAtFraction(double t) const {
                 const auto [k, f] = PieceAtFraction(t);
                 return data->approx[first + k].PointAtFraction(f);
@@ -335,6 +355,11 @@ namespace planex2d {
                     cuts.Add(0.0, r.PointAtFraction(0.5));
                 return r.SplitOpen(cuts, callerTol);
             }
+            // the pieces between the exact curve's points at the parameters (distinct, each inside the spline), its own
+            // ends kept, a closed one's too. A point lies up to the approximation's tolerance off the approximation: the
+            // piece that holds its parameter is cut there and both halves end on it; an inner vertex of the approximation
+            // that near takes its place
+            std::vector<Spline> ExactSplit(std::vector<double> at) const;
             std::array<Spline, 2> Halves() const {
                 const size_t n = data->approx.size();
                 size_t m = n / 2;
@@ -362,7 +387,7 @@ namespace planex2d {
                 std::visit([&](auto &x) { x.template Trim<recomputeCenter>(a, x.End()); }, d->approx[first]);
                 std::visit([&](auto &x) { x.template Trim<recomputeCenter>(x.Start(), b); }, d->approx[last - 1]);
                 data = std::move(d);
-                UpdateBox();
+                Update();
             }
             std::vector<Vertex> Sample(double tol) const {
                 std::vector<Vertex> out{Start()};

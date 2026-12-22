@@ -3,6 +3,9 @@
 
 #include "planex/curves/spline.hpp"
 
+#include "planex/curves/septicpieces.hpp"
+
+#include <cstdlib>
 #include <stdexcept>
 
 namespace planex2d {
@@ -23,15 +26,17 @@ namespace planex2d {
         throw std::runtime_error("split point not on spline");
     }
 
-    std::vector<Spline> Spline::Pieces(const Curve<double, Vertex> &c, const std::vector<double> &u,
-                                       const std::vector<Vertex> &nodes, double atol) {
+    // fitted: c itself, or c in a form the fit measures faster
+    template <class C>
+    std::vector<Spline> Spline::PiecesAlong(const Curve<double, Vertex> &c, const C &fitted, const std::vector<double> &u,
+                                            const std::vector<Vertex> &nodes, double atol) {
         auto d = std::make_shared<SplineData>();
         d->curve = c;
         d->params.push_back(u.front());
         for (size_t i = 0; i < u.size(); ++i) {
             d->nodes.emplace_back(u[i], nodes[i]);
             if (i + 1 < u.size())
-                FitPrimitiveEdges(c, u[i], u[i + 1], nodes[i], nodes[i + 1], atol, d->approx, d->params, 0);
+                FitPrimitiveEdges(fitted, u[i], u[i + 1], nodes[i], nodes[i + 1], atol, d->approx, d->params, 0);
         }
         if (d->approx.empty())
             throw std::invalid_argument("degenerate spline: zero length");
@@ -40,27 +45,23 @@ namespace planex2d {
         return {Spline(d, 0, d->approx.size(), {})};
     }
 
-    // clamped scales the tangents as OCC does, whatever their length
-    Curve<double, Vertex> Spline::Interpolated(const std::vector<Vertex> &pts, const std::map<size_t, Vertex> &tangents, bool periodic,
-                                               double tol, SplineStyle style, const std::map<size_t, TangentSetting<double>> &settings) {
-        CheckSpline(pts, tangents, periodic, tol, settings);
-        std::vector<size_t> at;
-        std::vector<Vertex> given;
-        std::vector<TangentSetting<double>> set;
-        for (const auto &[i, v] : tangents) {
-            at.push_back(i);
-            given.push_back(style == SplineStyle::Clamped ? v : Normalized(v));
-            const auto s = settings.find(i);
-            set.push_back(s == settings.end() ? TangentSetting<double>{} : s->second);
-        }
-        return Interpolate(pts, at, given, periodic, style, set);
+    std::vector<Spline> Spline::Pieces(const Curve<double, Vertex> &c, const std::vector<double> &u,
+                                       const std::vector<Vertex> &nodes, double atol) {
+        return PiecesAlong(c, c, u, nodes, atol);
+    }
+
+    // c: septic Hermite pieces (`SepticHermite`); the same lines and arcs as `FromNodes` gives but where a try lies
+    // within rounding of the tolerance
+    std::vector<Spline> Spline::FromSepticPieces(const Curve<double, Vertex> &c, const std::vector<double> &u,
+                                                 const std::vector<Vertex> &nodes) {
+        return PiecesAlong(c, SepticPieces(c), u, nodes, ApproximationTol(nodes));
     }
 
     std::vector<Spline> Spline::Through(const std::vector<Vertex> &pts, bool periodic, double tol, const std::map<size_t, Vertex> &tangents,
                                         SplineStyle style, const std::map<size_t, TangentSetting<double>> &settings) {
         static Timer t("planex Spline Through");
         Region reg(t);
-        const Curve<double, Vertex> c = Interpolated(pts, tangents, periodic, tol, style, settings);
+        const Curve<double, Vertex> c = InterpolatedCurve(pts, tangents, periodic, tol, style, settings);
         std::vector<Vertex> nodes = pts;
         if (periodic)
             nodes.push_back(pts.front());
@@ -127,6 +128,46 @@ namespace planex2d {
         return pieces;
     }
 
+    std::vector<Spline> Spline::ExactSplit(std::vector<double> at) const {
+        static Timer t("planex Spline ExactSplit");
+        Region reg(t);
+        auto d = std::make_shared<SplineData>(*data);
+        const double atol = ApproximationTol();
+        std::sort(at.begin(), at.end());
+        std::vector<size_t> cuts{first};
+        size_t end = last;
+        size_t k = first;
+        for (const double u : at) {
+            if (!(u > d->params[first] && u < d->params[end]))
+                throw std::invalid_argument("Spline::ExactSplit: a parameter is not inside the spline");
+            while (d->params[k + 1] <= u)
+                ++k;
+            const Vertex x = d->curve.At(u);
+            // an arc's own Trim keeps its center, for a point on it; x is not: both pieces at it are centered anew
+            const auto endAt = [&](size_t i) { std::visit([&](auto &e) { e.template Trim<true>(e.Start(), x); }, d->approx[i]); };
+            const auto startAt = [&](size_t i) { std::visit([&](auto &e) { e.template Trim<true>(x, e.End()); }, d->approx[i]); };
+            size_t v = k + 1;
+            if (k > cuts.back() && x.IsClose(d->approx[k].Start(), atol))
+                v = k;
+            else if (!(k + 1 < end && x.IsClose(d->approx[k].End(), atol))) {
+                const PrimitiveEdge rest = d->approx[k];
+                d->approx.insert(d->approx.begin() + (long)k + 1, rest);
+                d->params.insert(d->params.begin() + (long)k + 1, u);
+                ++end;
+            }
+            endAt(v - 1);
+            startAt(v);
+            d->params[v] = u;
+            cuts.push_back(v);
+        }
+        cuts.push_back(end);
+        std::vector<Spline> pieces;
+        for (size_t i = 0; i + 1 < cuts.size(); ++i)
+            pieces.push_back(Spline(d, cuts[i], cuts[i + 1], props));
+        KeepOuterEnds(pieces, ends);
+        return pieces;
+    }
+
     std::pair<size_t, double> Spline::PieceAtFraction(double t) const {
         std::span<const PrimitiveEdge> approx = Approximation();
         double rest = t * Length();
@@ -172,6 +213,11 @@ namespace planex2d {
             nodes.push_back(c.At(u.back()));
             all.Grow(nodes.back());
         }
+        // a clamped curve ends at its end poles: the pole, not the evaluation there (off by a rounding), is the end node
+        if (c.knots.front() == c.knots[c.degree])
+            nodes.front() = c.poles.front();
+        if (c.knots.back() == c.knots[c.poles.size()])
+            nodes.back() = c.poles.back();
         // ends apart by rounding only (a closed curve converted or projected) make a closed curve
         if (nodes.front() != nodes.back() && nodes.front().IsClose(nodes.back(), Tol(all.NormInf())))
             nodes.back() = nodes.front();

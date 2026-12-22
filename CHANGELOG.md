@@ -539,6 +539,9 @@
   (planex2d-occ with planex2d-webgpu), which draws them too (`px.Plot3d(face)` becomes `px3.Plot3d(face)`).
 
 ### Fixed
+- `part.Mirrored(...)` of a `px3.Part` follows the part: after `Update()` with changed parameters the image is made again
+  from the rebuilt part (it stayed at the old shape). A part that takes its own image, `part.Add(part.Mirrored(...))`,
+  rebuilds as the image of the body before that step. An image that cannot be made again keeps its shape, with a warning.
 - A planex face with an edge inside it (a line ending in the face, kept by `px.Glue`) passes OpenCASCADE's check once
   in 3D: the edge is internal in a forward wire, as OpenCASCADE's own Booleans leave one (was an internal wire).
 - `px3.StackedPrisms`: a wall on a circle whose cap edge was split elsewhere could get that edge's curve on the wall a

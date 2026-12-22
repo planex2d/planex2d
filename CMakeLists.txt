@@ -155,7 +155,7 @@ function(planex_cpu_flags name)
 endfunction()
 
 file(GLOB planex_sources CONFIGURE_DEPENDS src/core/*.cpp src/curves/*.cpp src/wire/*.cpp src/shape/*.cpp src/boolean/*.cpp
-     src/offset/*.cpp src/io/*.cpp src/sketch/*.cpp)
+     src/offset/*.cpp src/io/*.cpp src/sketch/*.cpp src/brep/*.cpp src/brep/ssi/*.cpp)
 if(PLANEX_CONSTRAINTS)
     file(GLOB planex_constraint_sources CONFIGURE_DEPENDS src/constraint_sketch/*.cpp src/assembly/*.cpp)
 else()
@@ -170,6 +170,8 @@ planex_flags(planex2d)
 planex_cpu_flags(planex2d)
 target_include_directories(planex2d PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
                                            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+# ngcore's SIMD headers (THIRD_PARTY_NOTICES.md), compiled under planex2d's own name in the sources that use them
+target_include_directories(planex2d SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/external_dependencies/ngcore_simd)
 if(PLANEX_THREADS)
     target_include_directories(planex2d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/external_dependencies/taskflow)
     target_compile_definitions(planex2d PUBLIC PLANEX_THREADS)
@@ -283,7 +285,10 @@ if(PLANEX_PYTHON AND PLANEX_CORE)
         src/python/bindings/binding_plane.cpp
         src/python/bindings/binding_sketch.cpp
         src/python/bindings/binding_identify.cpp
-        src/python/bindings/binding_step.cpp)
+        src/python/bindings/binding_step.cpp
+        src/python/bindings/binding_brep.cpp
+        src/python/bindings/binding_px3own.cpp
+        src/python/bindings/bindingshape3d.cpp)
     if(PLANEX_CONSTRAINTS)
         target_sources(_planex PRIVATE src/python/bindings/binding_solver.cpp src/python/bindings/binding_constraintsketch.cpp)
     endif()
@@ -307,7 +312,9 @@ if(PLANEX_PYTHON AND PLANEX_WITH_OCC)
         src/python/bindings/binding_px3.cpp
         src/python/bindings/binding_curves3.cpp
         src/python/bindings/binding_sketch_occ.cpp
-        src/python/bindings/binding_section.cpp)
+        src/python/bindings/binding_section.cpp
+        src/python/bindings/binding_brepimport.cpp
+        src/python/bindings/bindingshape3d.cpp)
     if(PLANEX_CONSTRAINTS)
         target_sources(_planex_occ PRIVATE src/python/bindings/binding_assembly.cpp)
     endif()

@@ -75,12 +75,6 @@ std::optional<TopoDS_Shape> OCCShapeOf(const py::handle &h) {
     return std::nullopt;
 }
 
-double SizeArg(double v, const char *what, const std::string &call) {
-    if (!(v > 0.0) || !std::isfinite(v))
-        throw py::value_error(call + ": " + what + " = " + NumberText(v) + ", a size is positive and finite");
-    return v;
-}
-
 bool IsOCCShapeLike(const py::handle &h) {
     return py::isinstance<TopoDS_Shape>(h) || py::isinstance<Shape3>(h) || py::isinstance<SolidView3>(h) || py::isinstance<FaceView3>(h) ||
            py::isinstance<EdgeView3>(h) || py::isinstance<VertexView3>(h) || py::hasattr(h, "_shape3");
@@ -346,9 +340,7 @@ std::vector<const FaceView3 *> FacesArg(const Shape3 &part, const py::handle &fa
 }
 
 GeomAbs_JoinType CornersArg(const py::handle &corners, const std::string &call) {
-    if (!IsA<OffsetForm>(corners) || (corners.cast<OffsetForm>() != OffsetForm::Sharp && corners.cast<OffsetForm>() != OffsetForm::Round))
-        throw py::type_error(call + "(corners=): px.Sharp or px.Round");
-    return corners.cast<OffsetForm>() == OffsetForm::Sharp ? GeomAbs_Intersection : GeomAbs_Arc;
+    return Px3CornersArg(corners, call) == OffsetCorner::Sharp ? GeomAbs_Intersection : GeomAbs_Arc;
 }
 
 const Shape3 &PartArg(const py::handle &part, const std::string &call) {
@@ -865,23 +857,27 @@ void BindRoundings(py::class_<Shape3> &part) {
                                    "    ValueError: an edge of another part, a radius not positive, a point on no chain, a chain without "
                                    "a radius, chains OCC cannot round (named), or a rounding that reaches a feature beside a curved "
                                    "face or runs past the faces beside it.\n\n";
-    part.def("Fillet", [](const py::object &self, const py::object &edges, const py::object &r, const py::object &id) {
+    part.def("Fillet", [](const py::object &self, const py::object &edges, const py::object &r, const py::object &id, bool curvature) {
+        if (curvature)
+            throw py::type_error("Fillet: continuity = px.Curvature on a body's edges is built on the own kernel only; px3 on OCC rounds with px.Tangent");
         Shape3 &s = self.cast<Shape3 &>();
         const std::string scope = ScopeOf(id, "Fillet");
         s.Replace(FilletOf(s, edges, r, scope));
         s.Number(scope);
         return self;
-    }, py::arg("edges"), py::arg("r"), py::pos_only(), py::kw_only(), py::arg("id") = py::none(),
+    }, py::arg("edges"), py::arg("r"), py::pos_only(), py::kw_only(), py::arg("id") = py::none(), py::arg("curvature") = false,
              Doc("Fillet(edges: EdgeView | Selection | list[EdgeView], r: float | list[tuple[Point3 | VertexView, float]], /, *, id: str | None = None) "
                  "-> px3.Shape\n\n"
                  "A fillet: rounds the edges in place; views taken before go stale.\n\n" + roundOrder + filletArgs +
                  "Examples:\n"
                  "    part.Fillet(part.edges.Max(px.z), 1)\n"
                  "    part.Fillet(edge, [((0, 0, 5), 1), ((10, 0, 5), 3)])"));
-    part.def("Filleted", [](const py::object &self, const py::object &edges, const py::object &r, const py::object &id) {
+    part.def("Filleted", [](const py::object &self, const py::object &edges, const py::object &r, const py::object &id, bool curvature) {
+        if (curvature)
+            throw py::type_error("Fillet: continuity = px.Curvature on a body's edges is built on the own kernel only; px3 on OCC rounds with px.Tangent");
         const std::string scope = ScopeOf(id, "Fillet");
         return Shape3(FilletOf(self.cast<const Shape3 &>(), edges, r, scope), scope);
-    }, py::arg("edges"), py::arg("r"), py::pos_only(), py::kw_only(), py::arg("id") = py::none(),
+    }, py::arg("edges"), py::arg("r"), py::pos_only(), py::kw_only(), py::arg("id") = py::none(), py::arg("curvature") = false,
              Doc("Filleted(edges: EdgeView | Selection | list[EdgeView], r: float | list[tuple[Point3 | VertexView, float]], /, *, id: str | None = None) "
                  "-> px3.Shape\n\n"
                  "A fillet: a copy with the edges rounded; the part stays as it is.\n\n" + roundOrder + filletArgs +

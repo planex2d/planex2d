@@ -5,15 +5,17 @@
 the body it made, and the part rebuilds from the first feature whose inputs changed."""
 from __future__ import annotations
 
+import functools
 import inspect
 import itertools
 import math
 import re
+import weakref
 from typing import Any, NamedTuple
 
 from . import _planex as px
 from . import _part
-from ._partcurves import CurveMembers, _Curves, _Run, _fillet_curves, _names_corner, _trim_curve
+from ._partcurves import CurveMembers, _FACE_VIEWS, _Curves, _Run, _fillet_curves, _names_corner, _through_on, _trim_curve
 from ._select import Selection
 from ._auto import Auto
 from ._caller import warn
@@ -26,7 +28,7 @@ _SKETCHES = ("profile", "spine", "sketch")
 _FACES = ("faces", "keep")
 _FACE = ("neutral", "face", "until")
 _EDGES = ("edges",)
-_CHAINS = ("spine", "guides")
+_CHAINS = ("spine", "guides", "sections")
 _KINDS = ("solids", "faces", "edges", "vertices")
 # the properties a part keeps on its body's elements through rebuilds, by kind
 _KEPT = {"solids": ("name", "col", "maxh", "minh", "hpref", "layer"),
@@ -74,6 +76,23 @@ def _mentions(v, name):
     if isinstance(v, dict):
         v = list(v.values())
     return isinstance(v, (list, tuple)) and any(_mentions(x, name) for x in v)
+
+
+def _mirror_plane(args, call):
+    """Mirror's arguments, a px.Plane, px.XZ, a flat face or a point and a normal, as the px.Plane they give"""
+    if len(args) == 2:
+        return px.Plane(*args)
+    if len(args) != 1:
+        raise TypeError(f"{call}: a plane (px.Plane, px.XY, a flat face of a part) or point, normal")
+    if isinstance(args[0], _FACE_VIEWS):
+        try:
+            flat = args[0]._reference["primitive"] == "plane"
+        except NotImplementedError:  # the own kernel's reference exists for planar faces only
+            flat = False
+        if not flat:
+            raise ValueError(f"{call}(plane): the face is not flat; give a plane or a flat face")
+        return _frame(args[0])
+    return px.Plane(args[0])
 
 
 def _frame(face):
@@ -127,6 +146,7 @@ class Part(CurveMembers):
     """
 
     _rebuilds_with_parameters = True
+    _calls = _part
 
     def __init__(self, *, id: str | None = None) -> None:
         if id is not None:
@@ -146,6 +166,8 @@ class Part(CurveMembers):
         self._kept_all = {}
         self._made_kept = {}
         self._curves = _Curves()
+        self._images = []
+        self._mirrored = None
 
     @property
     def id(self) -> str:
@@ -316,12 +338,12 @@ class Part(CurveMembers):
         """the inputs by name: sketches by id as the sketch, faces and edges as the ids they resolve to now"""
         args = {}
         for name, v in given.items():
-            if name in _CHAINS and self._names_curves(v):
+            if name == "sections":
+                v = [x if self._names_curves(x) else self._sketch_of(x) for x in v]
+            elif self._names_chains(name, v):
                 pass
             elif name in _SKETCHES:
                 v = self._sketch_of(v)
-            elif name == "sections":
-                v = [self._sketch_of(s) for s in v]
             elif name in _EDGES or name in _FACES or name in _FACE:
                 linked = isinstance(v, str) or hasattr(v, "_local") or hasattr(v, "_items") or (
                     isinstance(v, (list, tuple)) and v and (isinstance(v[0], str) or hasattr(v[0], "_local")))
@@ -336,13 +358,33 @@ class Part(CurveMembers):
             return bool(_Run(self, self._curves if curves is None else curves, None, "").views(v))
         return isinstance(v, (list, tuple)) and bool(v) and all(self._names_curves(x, curves) for x in v)
 
-    def _chain_of(self, name, v, curves, body, call):
-        """a spine's or guide's curve ids as the edges they name now; guides a list of chains"""
+    def _names_chains(self, name, v, curves=None):
+        """whether the input name takes the part's curves by id: a spine, guides, or sections some of which are"""
+        if name == "sections":
+            return any(self._names_curves(x, curves) for x in v)
+        return name in _CHAINS and self._names_curves(v, curves)
+
+    def _through_of(self, x, run, only=None):
+        """the points a section's or guide's curves run through between each curve's ends, where a guide may cross a section:
+        those in only"""
+        keys = [x] if isinstance(x, str) else [k for k in x if isinstance(k, str)] if isinstance(x, (list, tuple)) else []
+        points = [p for key in keys for p in list(_through_on(run, self._local(key)))[1:-1]]
+        return points if only is None else [p for p in points if p in only]
+
+    def _chain_of(self, name, v, curves, body, call, guides=None):
+        """a spine's, guide's or section's curve ids as the edges they name now; guides and sections lists of chains,
+        a section that names no curve as it is, a section cut only at the points a guide of the part runs through"""
         run = _Run(self, curves, body, call)
 
         def edges(keys):
             return [e for k in ([keys] if isinstance(keys, str) else keys) for e in run.edges(k)]
-        return [edges(x) for x in v] if name == "guides" and isinstance(v, (list, tuple)) else edges(v)
+        if name == "sections":
+            ids = [i for g in (guides or []) for i in ([g] if isinstance(g, str) else g if isinstance(g, (list, tuple)) else [])]
+            through = {p for i in ids if isinstance(i, str) for p in _through_on(run, self._local(i))}
+            return [(edges(x), self._through_of(x, run, through)) if self._names_curves(x, curves) else x for x in v]
+        if name == "guides" and isinstance(v, (list, tuple)):
+            return [(edges(x), self._through_of(x, run)) if self._names_curves(x, curves) else x for x in v]
+        return edges(v)
 
     def _found(self, select, i):
         """the elements of an id the part stored; under the own id that replaced it since, if one did"""
@@ -473,14 +515,14 @@ class Part(CurveMembers):
         try:
             target = body.Copy() if st.mode == "change" else body
             a = {name: self._views(st, v, target, name) if isinstance(v, _Ids) else
-                 self._chain_of(name, v, curves, body, st.kind) if name in _CHAINS and self._names_curves(v, curves) else v
+                 self._chain_of(name, v, curves, body, st.kind, st.args.get("guides")) if self._names_chains(name, v, curves) else v
                  for name, v in st.args.items()}
             positional = [a[n] for n in a if n not in st.keywords]
             keywords = {n: a[n] for n in st.keywords}
             if st.mode == "add":
                 made = st.call(*positional, id=scope, **keywords)
                 if body is not None:
-                    made = _part.Unify([body, made], id=scope)
+                    made = self._calls.Unify([body, made], id=scope)
             else:
                 made = st.call(target, *positional, id=scope, **keywords)
         finally:
@@ -488,6 +530,49 @@ class Part(CurveMembers):
         made._RenameScope(scope, st.local)
         made._SetOwnId(self.id)
         return made
+
+    def _run_mirror(self, st, body, curves):
+        """the body and curves after a mirror feature: copies of the part's own, or of another part's for its image,
+        mirrored in the plane, the ids kept"""
+        plane, other = st.args["plane"], st.args.get("other")
+        if other is not None:
+            body, curves = self._mirrored or (other._shape, other._curves)
+        px._PauseIds()
+        try:
+            if body is not None:
+                body = body.Copy()
+                body.Mirror(plane)
+                body._SetOwnId(self.id)
+            return body, curves.mirrored(plane, self.id)
+        finally:
+            px._ResumeIds()
+
+    def _is_image_of(self, part):
+        return any(st.mode == "mirror" and st.args.get("other") is part for st in self._steps)
+
+    def _follow(self, body, curves):
+        """an image made again from its part's body and curves as they are now"""
+        self._mirrored = (body, curves)
+        try:
+            self._rebuild(0)
+        finally:
+            self._mirrored = None
+
+    def _images_in(self, st):
+        """the part's own images a feature takes: h.Add(h.Mirrored(px.XY))"""
+        return [x for v in st.args.values() for x in (v if isinstance(v, (list, tuple)) else [v]) if isinstance(x, Part) and x._is_image_of(self)]
+
+    def _images_follow(self):
+        """the images no feature of the part takes, made again after its rebuild; one that cannot be keeps its old shape, with a warning"""
+        taken = {id(x) for st in self._steps for x in self._images_in(st)}
+        self._images = [r for r in self._images if r() is not None]
+        for image in [r() for r in self._images]:
+            if image is None or id(image) in taken or not image._is_image_of(self):
+                continue
+            try:
+                image._rebuild(0)
+            except Exception as e:
+                warn(f"{image.id}, the image of {self.id}, stays at the shape before the rebuild: {e}", px.PlanexWarning)
 
     def _run_curve(self, st, body, curves):
         """the curves after a curve feature, made from the curves and the body before it"""
@@ -558,6 +643,7 @@ class Part(CurveMembers):
         following = [sk for sk in self.sketches if any(owner == self.id for _, owner, _ in sk._projections)]
         kept = [sk.Copy() for sk in following]
         users = [self._first_user(sk) for sk in following]
+        images = [(x, x._shape, x._curves, x._changes, [(st.body, st.curves, st.read) for st in x._steps]) for st in self._steps[start:] for x in self._images_in(st)]
         try:
             body = self._body_before(start)
             curves = self._steps[start - 1].curves if start > 0 else _Curves()
@@ -565,8 +651,13 @@ class Part(CurveMembers):
                 st = self._steps[k]
                 if body is not None:
                     self._reproject([sk for sk, u in zip(following, users) if u == k], body)
+                # an image of the part among its own features: of the body before this one
+                for image in self._images_in(st) if st.active else []:
+                    image._follow(body, curves)
                 if st.active and st.mode == "curve":
                     curves = self._run_curve(st, body, curves)
+                elif st.active and st.mode == "mirror":
+                    body, curves = self._run_mirror(st, body, curves)
                 elif st.active:
                     body = self._run(st, body, curves)
                 self._own_ids_onto(st, body)
@@ -581,6 +672,10 @@ class Part(CurveMembers):
         except Exception:
             for st, (b, c, r) in zip(self._steps, saved):
                 st.body, st.curves, st.read = b, c, r
+            for image, shape, own, changes, steps in images:
+                image._shape, image._curves, image._changes = shape, own, changes
+                for st, (b, c, r) in zip(image._steps, steps):
+                    st.body, st.curves, st.read = b, c, r
             for sk in self._supports:
                 sk._SetPlane(planes[id(sk)])
             for sk, copy in zip(following, kept):
@@ -590,6 +685,7 @@ class Part(CurveMembers):
         self._curves = self._steps[-1].curves if self._steps else _Curves()
         self._remember_made()
         self._changes += 1
+        self._images_follow()
 
     def _first_changed(self):
         for k, st in enumerate(self._steps):
@@ -667,7 +763,7 @@ class Part(CurveMembers):
         """
         given = dict(profile=profile, length=length, length2=length2, dir=dir, reverse=reverse, until=until, offset=offset,
                      draft=draft, face=face)
-        return self._add_step("Pad", self.Pad, given, _part.Pad, "add", id)
+        return self._add_step("Pad", self.Pad, given, self._calls.Pad, "add", id)
 
     def Revolve(self, profile: Any, axis: Any, /, angle: float = 360, angle2: float = 0, solid: bool = True, *,
                 id: str | None = None) -> Part:
@@ -677,7 +773,7 @@ class Part(CurveMembers):
             part.Revolve(sk, px.V, 360)
         """
         given = dict(profile=profile, axis=axis, angle=angle, angle2=angle2, solid=solid)
-        return self._add_step("Revolve", self.Revolve, given, _part.Revolve, "add", id)
+        return self._add_step("Revolve", self.Revolve, given, self._calls.Revolve, "add", id)
 
     def Sweep(self, profile: Any, spine: Any, /, solid: bool = True, direction: Any = None, surface: Any = None,
               angle: Any = None, fixed: bool = False, move_to_path: bool = False, guides: Any = None, corners: Any = px.Sharp,
@@ -689,7 +785,7 @@ class Part(CurveMembers):
         """
         given = dict(profile=profile, spine=spine, solid=solid, direction=direction, surface=surface, angle=angle,
                      fixed=fixed, move_to_path=move_to_path, guides=guides, corners=corners)
-        return self._add_step("Sweep", self.Sweep, given, _part.Sweep, "add", id)
+        return self._add_step("Sweep", self.Sweep, given, self._calls.Sweep, "add", id)
 
     def MultiSections(self, sections: Any, /, solid: bool = True, ruled: bool = False, coupling: Any = Auto,
                       starts: Any = None, reverse: Any = None, spine: Any = None, guides: Any = None, *,
@@ -702,7 +798,7 @@ class Part(CurveMembers):
         """
         given = dict(sections=list(sections), solid=solid, ruled=ruled, coupling=coupling, starts=starts, reverse=reverse,
                      spine=spine, guides=guides)
-        return self._add_step("MultiSections", self.MultiSections, given, _part.MultiSections, "add", id)
+        return self._add_step("MultiSections", self.MultiSections, given, self._calls.MultiSections, "add", id)
 
     def Add(self, other: Any, /, *, id: str | None = None) -> Part:
         """Another body (a part or a shape) united with this one, read anew at each rebuild.
@@ -711,8 +807,49 @@ class Part(CurveMembers):
             part.Add(boss)
         """
         def add(other, id):
-            return _part._part_arg(other, "Add").Copy()
+            return self._calls._part_arg(other, "Add").Copy()
         return self._add_step("Add", self.Add, dict(other=other), add, "add", id)
+
+    def Mirror(self, *plane: Any) -> Part:
+        """Mirrors the part in place in a plane, its body and its curves; every id stays. A feature of the part, so a
+        later Update keeps the mirroring.
+
+        Args:
+            plane: a px.Plane (px.XY, px.XZ, ...), a flat face of a part, or a point and a normal, (x, y, z) and
+                (dx, dy, dz).
+
+        Raises:
+            TypeError: an argument of another form.
+            ValueError: a curved face, a normal of zero length.
+
+        Examples:
+            part.Mirror(px.Plane(px.XZ))
+            part.Mirror((0, 0, 0), (0, 1, 0))
+        """
+        return self._add_step("Mirror", self.Mirror, dict(plane=_mirror_plane(plane, "Mirror")), None, "mirror", None)
+
+    def Mirrored(self, *plane: Any, id: str | None = None) -> Part:
+        """The mirror image of the part in a plane, alone: a new part with the mirrored body and curves, read anew at
+        each rebuild of this part; this part is not changed. Added to the part itself, it is the image of the body before that feature.
+
+        The part and its image as one body is px3.Unify([part, part.Mirrored(plane)]).
+
+        Args:
+            plane: a px.Plane (px.XY, px.XZ, ...), a flat face of a part, or a point and a normal, (x, y, z) and
+                (dx, dy, dz).
+            id: the image's id, default Part and the next number; the ids in it are the part's, behind the image's.
+
+        Raises:
+            TypeError: an argument of another form.
+            ValueError: a curved face, a normal of zero length.
+
+        Examples:
+            part.Mirrored(px.Plane(px.XZ))
+            whole = px3.Unify([part, part.Mirrored(px.XZ)])
+        """
+        image = type(self)(id=id)
+        self._images.append(weakref.ref(image))
+        return image._add_step("Mirrored", self.Mirrored, dict(plane=_mirror_plane(plane, "Mirrored"), other=self), None, "mirror", None)
 
     def Pocket(self, profile: Any, /, length: float | None = None, length2: float = 0.0, dir: Any = Auto, reverse: bool = False,
                until: Any = None, offset: float = 0.0, draft: float = 0.0, face: Any = None, *, id: str | None = None) -> Part:
@@ -724,7 +861,7 @@ class Part(CurveMembers):
         """
         given = dict(profile=profile, length=length, length2=length2, dir=dir, reverse=reverse, until=until, offset=offset,
                      draft=draft, face=face)
-        return self._add_step("Pocket", self.Pocket, given, _part.Pocket, "cut", id)
+        return self._add_step("Pocket", self.Pocket, given, self._calls.Pocket, "cut", id)
 
     def Hole(self, sketch: Any, /, d: Any = None, length: float | None = None, dir: Any = Auto, reverse: bool = False,
              until: Any = None, offset: float = 0.0, point_angle: float | None = None, counterbore: Any = None,
@@ -766,7 +903,7 @@ class Part(CurveMembers):
             part.Remove(px3.Cylinder((5, 5, -1), 2, 12))
         """
         def remove(body, other, id):
-            return _part.Subtract([body, other], id=id)
+            return self._calls.Subtract([body, other], id=id)
         return self._add_step("Remove", self.Remove, dict(other=other), remove, "cut", id)
 
     def Intersect(self, other: Any, /, *, id: str | None = None) -> Part:
@@ -776,7 +913,7 @@ class Part(CurveMembers):
             part.Intersect(envelope)
         """
         def intersect(body, other, id):
-            return _part.Intersect([body, other], id=id)
+            return self._calls.Intersect([body, other], id=id)
         return self._add_step("Intersect", self.Intersect, dict(other=other), intersect, "cut", id)
 
     def Fillet(self, edges: Any, r: Any, continuity: Any = None, /, *, id: str | None = None) -> Part:
@@ -789,27 +926,33 @@ class Part(CurveMembers):
         Args:
             edges: the body's edges; or the corners, points where two curves meet ("Line.1.end", a Vertex, (x, y, z)).
             r: the radius.
-            continuity: at corners px.Tangent (default) or px.Curvature.
+            continuity: px.Tangent (default) or px.Curvature. At corners as above. On the body's edges (the own kernel;
+                px3 on OCC raises for px.Curvature) the circular fillet, or with px.Curvature a quintic section meeting
+                each face with its normal curvature (G2), between the same contact lines as the circular fillet: it passes
+                closer to the edge (0.33 r instead of 0.41 r at a right angle). Built for an edge, or a chain of edges between
+                the same two faces, whose fillet face is a plane-plane, plane-cylinder or coaxial (torus) section.
             id: the feature's id, default Fillet and the next number.
 
         Raises:
-            TypeError: corners and edges in one call; continuity= with the body's edges.
+            TypeError: corners and edges in one call; a continuity that is neither px.Tangent nor px.Curvature.
             ValueError: not two curves at a corner; a radius that does not fit; px.Tangent where the curves leave the
-                corner's plane.
+                corner's plane; with px.Curvature on edges: a corner of rounded edges, a tangent chain across faces, a face
+                of another kind, each named.
 
         Examples:
             part.Fillet("Pad.1.Edge.4", 1)
             part.Fillet(part.edges.Max(px.z), 0.5)
-            part.Line((0, 0, 20), (20, 0, 20)).Line("Line.1.end", 0, 20, 10).Fillet("Line.1.end", 5)
+            part.Line((0, 0, 20), (20, 0, 20)).Line("Line.1.end", 0, 20, 10).Fillet("Line.1.end", 5, px.Curvature)
         """
         if _names_corner(self, edges):
             given = dict(at=edges, r=r, continuity=px.Tangent if continuity is None else continuity)
             return self._add_step("Fillet", self.Fillet, given, _fillet_curves, "curve", id)
-        if continuity is not None:
-            raise TypeError("Fillet: continuity= goes with corners between the part's curves")
+        if continuity is not None and continuity != px.Tangent and continuity != px.Curvature:
+            raise TypeError("Fillet: continuity is px.Tangent or px.Curvature")
+        curvature = continuity == px.Curvature
 
         def fillet(body, edges, r, id):
-            return body.Fillet(edges, r, id=id)
+            return body.Fillet(edges, r, id=id, curvature=True) if curvature else body.Fillet(edges, r, id=id)
         return self._add_step("Fillet", self.Fillet, dict(edges=edges, r=r), fillet, "change", id)
 
     def Chamfer(self, edges: Any, d: float, /, d2: float | None = None, angle: float | None = None, reverse: bool = False, *,
@@ -870,8 +1013,8 @@ class Part(CurveMembers):
         Args:
             cutter: what cuts the body; or (curve, point), the curve and a point on the piece to take away.
             b: with a curve, what cuts it: a point, a curve or edge, a face, a plane, or the part (its body).
-            keep_closest_to: the body's pieces nearest this point stay, as px3.Shape.Trim.
-            remove_closest_to: the body's pieces nearest this point go.
+            keep_closest_to: the body's piece whose bounding box centre is nearest this point stays, as px3.Shape.Trim.
+            remove_closest_to: the body's piece whose bounding box centre is nearest this point goes.
             keep_largest: the body's largest piece stays.
             keep_smallest: the body's smallest piece stays.
             keep_left: the pieces on the side the cutter's normal points to stay.
@@ -1205,3 +1348,51 @@ class Part(CurveMembers):
         """
         self._warn_changed("WriteIges")
         self._exported.WriteIges(path, *args, **kwargs)
+
+
+class _OwnCalls:
+    """px3.Part's calls on the own kernel"""
+    _m = px._px3own
+    Pad = staticmethod(px._px3own.Pad)
+    Pocket = staticmethod(px._px3own.Pocket)
+    Revolve = staticmethod(functools.partial(_part._revolve, px._px3own))
+    Sweep = staticmethod(functools.partial(_part._sweep, px._px3own))
+    MultiSections = staticmethod(functools.partial(_part._multi_sections, px._px3own))
+    @staticmethod
+    def _part_arg(part, call):
+        part = _part._part_arg(part, call)
+        if not isinstance(part, px._px3own.Shape):
+            raise NotImplementedError(f"px3.Part.{call} of anything but own px3 parts is not on px3's own kernel yet")
+        return part
+
+    @staticmethod
+    def Unify(parts, *, id=None):
+        return px._px3own._Unify(parts, True, id)
+
+    @staticmethod
+    def Subtract(parts, *, id=None):
+        return px._px3own._Subtract(parts, True, id)
+
+    @staticmethod
+    def Intersect(parts, *, id=None):
+        return px._px3own._Intersect(parts, True, id)
+
+
+class _OwnPart(Part):
+    """test hook: px3.Part with its body on the own kernel, until px3's calls move there"""
+
+    _calls = _OwnCalls
+    _not_own_yet = ("Draft", "RemoveFaces")
+
+    def _add_step(self, kind, member, given, call, mode, id):
+        if kind in self._not_own_yet:
+            raise NotImplementedError(f"px3.Part.{kind} is not on px3's own kernel yet")
+        return super()._add_step(kind, member, given, call, mode, id)
+
+    def _new_sketch(self, kind, plane, args, kwargs):
+        face = plane[0] if hasattr(plane, "_items") and len(plane) == 1 else plane
+        if isinstance(face, str) and self._shape is not None:
+            face = self._shape3.faces(face)[0]
+        if isinstance(face, px._px3own.FaceView):
+            face._axes
+        return super()._new_sketch(kind, plane, args, kwargs)

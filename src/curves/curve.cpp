@@ -35,11 +35,34 @@ namespace planex2d {
         return mid;
     }
 
-    // d[k][j]: the k-th derivative (k <= kmax) of the basis function span - p + j of degree p at u (The NURBS Book, A2.3)
     template <class S>
-    std::vector<std::vector<S>> BasisDerivatives(const std::vector<S> &t, size_t p, size_t span, const S &u, size_t kmax) {
-        std::vector<std::vector<S>> ndu(p + 1, std::vector<S>(p + 1, S(0.0))), a(2, std::vector<S>(p + 1, S(0.0)));
-        std::vector<S> left(p + 1, S(0.0)), right(p + 1, S(0.0));
+    struct BasisTables {
+        std::vector<std::vector<S>> ndu, a, d;
+        std::vector<S> left, right;
+
+        void Reset(size_t p, size_t kmax) {
+            ndu.resize(std::max(ndu.size(), p + 1));
+            a.resize(2);
+            d.resize(std::max(d.size(), kmax + 1));
+            for (size_t j = 0; j <= p; ++j)
+                ndu[j].assign(p + 1, S(0.0));
+            for (std::vector<S> &row : a)
+                row.assign(p + 1, S(0.0));
+            for (size_t k = 0; k <= kmax; ++k)
+                d[k].assign(p + 1, S(0.0));
+            left.assign(p + 1, S(0.0));
+            right.assign(p + 1, S(0.0));
+        }
+    };
+
+    // d[k][j]: the k-th derivative (k <= kmax) of the basis function span - p + j of degree p at u (The NURBS Book, A2.3).
+    // The tables are the calling thread's own and keep their memory between calls; the rows hold until its next call
+    template <class S>
+    const std::vector<std::vector<S>> &BasisRows(const std::vector<S> &t, size_t p, size_t span, const S &u, size_t kmax) {
+        thread_local BasisTables<S> tables;
+        tables.Reset(p, kmax);
+        std::vector<std::vector<S>> &ndu = tables.ndu, &a = tables.a, &d = tables.d;
+        std::vector<S> &left = tables.left, &right = tables.right;
         ndu[0][0] = S(1.0);
         for (size_t j = 1; j <= p; ++j) {
             left[j] = u - t[span + 1 - j];
@@ -53,7 +76,6 @@ namespace planex2d {
             }
             ndu[j][j] = saved;
         }
-        std::vector<std::vector<S>> d(kmax + 1, std::vector<S>(p + 1, S(0.0)));
         for (size_t j = 0; j <= p; ++j)
             d[0][j] = ndu[j][p];
         for (size_t r = 0; r <= p; ++r) {
@@ -88,6 +110,12 @@ namespace planex2d {
         return d;
     }
 
+    template <class S>
+    std::vector<std::vector<S>> BasisDerivatives(const std::vector<S> &t, size_t p, size_t span, const S &u, size_t kmax) {
+        const std::vector<std::vector<S>> &d = BasisRows(t, p, span, u, kmax);
+        return std::vector<std::vector<S>>(d.begin(), d.begin() + (std::ptrdiff_t)kmax + 1);
+    }
+
     // Boehm's knot insertion
     template <class S, class P>
     void InsertKnot(std::vector<S> &t, std::vector<P> &q, size_t p, const S &u) {
@@ -115,7 +143,7 @@ namespace planex2d {
     template <class S, class P>
     P Curve<S, P>::At(const S &u, size_t k) const {
         const size_t span = FindSpan(knots, degree, poles.size(), u);
-        const std::vector<std::vector<S>> d = BasisDerivatives(knots, degree, span, u, k);
+        const std::vector<std::vector<S>> &d = BasisRows(knots, degree, span, u, k);
         const size_t i0 = span - degree;
         if (weights.empty()) {
             P sum = poles[i0] * d[k][0];
@@ -190,9 +218,20 @@ namespace planex2d {
     S Curve<S, P>::Project(const P &p, const S &ua, const S &ub) const {
         const size_t n = 16;
         S u = ua;
-        for (size_t k = 1; k <= n; ++k)
-            if (const S t = ua + (ub - ua) * ((double)k / (double)n); Norm(At(t) - p) < Norm(At(u) - p))
+        S least = Norm(At(u) - p);
+        for (size_t k = 1; k <= n; ++k) {
+            const S t = ua + (ub - ua) * ((double)k / (double)n);
+            if (const S d = Norm(At(t) - p); d < least) {
                 u = t;
+                least = d;
+            }
+        }
+        return ProjectFrom(p, u, ua, ub);
+    }
+
+    // Newton steps from u, kept between ua and ub
+    template <class S, class P>
+    S Curve<S, P>::ProjectFrom(const P &p, S u, const S &ua, const S &ub) const {
         const S lo = std::min(ua, ub), hi = std::max(ua, ub);
         for (int i = 0; i < 30; ++i) {
             const P c = At(u) - p, d1 = At(u, 1), d2 = At(u, 2);
@@ -278,6 +317,115 @@ namespace planex2d {
             r.weights = weights;
             for (size_t i = 1; i < next.weights.size(); ++i)
                 r.weights.push_back(next.weights[i] * scale);
+        }
+        return r;
+    }
+
+    // The NURBS Book A5.9: each Bezier piece raised by the binomial coefficients, the knots taken out again as far as the
+    // piece's continuity allows; q the poles, or the weights, or the poles times the weights
+    template <class S, class Q>
+    std::pair<std::vector<S>, std::vector<Q>> ElevatedPoles(const std::vector<S> &t, const std::vector<Q> &q, size_t p, size_t by) {
+        const size_t m = q.size() + p, ph = p + by;
+        std::vector<std::vector<S>> bezier(ph + 1, std::vector<S>(p + 1, S(0.0)));
+        bezier[0][0] = bezier[ph][p] = S(1.0);
+        const auto binomial = [](size_t n, size_t k) {
+            double b = 1.0;
+            for (size_t i = 1; i <= k; ++i)
+                b = b * (double)(n + 1 - i) / (double)i;
+            return b;
+        };
+        for (size_t i = 1; i <= ph / 2; ++i)
+            for (size_t j = i > by ? i - by : 0; j <= std::min(p, i); ++j)
+                bezier[i][j] = S(binomial(p, j) * binomial(by, i - j) / binomial(ph, i));
+        for (size_t i = ph / 2 + 1; i < ph; ++i)
+            for (size_t j = i > by ? i - by : 0; j <= std::min(p, i); ++j)
+                bezier[i][j] = bezier[ph - i][p - j];
+        std::vector<S> knots(ph + 1, t[0]), alphas(p);
+        std::vector<Q> out{q[0]}, piece(q.begin(), q.begin() + (std::ptrdiff_t)p + 1), next(p), raised(ph + 1);
+        long r = -1;
+        size_t a = p, b = p + 1, kind = ph + 1, cind = 1;
+        S ua = t[0];
+        while (b < m) {
+            const size_t i0 = b;
+            while (b < m && t[b] == t[b + 1])
+                ++b;
+            const size_t mul = b - i0 + 1;
+            const S ub = t[b];
+            const long oldr = r;
+            r = (long)p - (long)mul;
+            const size_t lbz = oldr > 0 ? (size_t)(oldr + 2) / 2 : 1, rbz = r > 0 ? ph - (size_t)(r + 1) / 2 : ph;
+            if (r > 0) {
+                for (size_t k = p; k > mul; --k)
+                    alphas[k - mul - 1] = (ub - ua) / (t[a + k] - ua);
+                for (size_t j = 1; j <= (size_t)r; ++j) {
+                    const size_t s = mul + j;
+                    for (size_t k = p; k >= s; --k)
+                        piece[k] = piece[k] * alphas[k - s] + piece[k - 1] * (S(1.0) - alphas[k - s]);
+                    next[(size_t)r - j] = piece[p];
+                }
+            }
+            for (size_t i = lbz; i <= ph; ++i) {
+                const size_t j0 = i > by ? i - by : 0;
+                raised[i] = piece[j0] * bezier[i][j0];
+                for (size_t j = j0 + 1; j <= std::min(p, i); ++j)
+                    raised[i] = raised[i] + piece[j] * bezier[i][j];
+            }
+            if (oldr > 1) {
+                size_t first = kind - 2, last = kind;
+                const S den = ub - ua, bet = (ub - knots[kind - 1]) / den;
+                for (size_t tr = 1; tr < (size_t)oldr; ++tr) {
+                    size_t i = first, j = last;
+                    long kj = (long)j - (long)kind + 1;
+                    while (j - i > tr) {
+                        if (i < cind) {
+                            const S alf = (ub - knots[i]) / (ua - knots[i]);
+                            out[i] = out[i] * alf + out[i - 1] * (S(1.0) - alf);
+                        }
+                        if (j >= lbz) {
+                            const S gam = j - tr <= kind - ph + (size_t)oldr ? (ub - knots[j - tr]) / den : bet;
+                            raised[(size_t)kj] = raised[(size_t)kj] * gam + raised[(size_t)kj + 1] * (S(1.0) - gam);
+                        }
+                        ++i;
+                        --j;
+                        --kj;
+                    }
+                    --first;
+                    ++last;
+                }
+            }
+            if (a != p)
+                for (size_t i = 0; i < ph - (size_t)oldr; ++i, ++kind)
+                    knots.push_back(ua);
+            for (size_t j = lbz; j <= rbz; ++j, ++cind)
+                out.push_back(raised[j]);
+            if (b < m) {
+                for (size_t j = 0; j < (size_t)r; ++j)
+                    piece[j] = next[j];
+                for (size_t j = (size_t)r; j <= p; ++j)
+                    piece[j] = q[b - p + j];
+                a = b;
+                ++b;
+                ua = ub;
+            } else
+                knots.insert(knots.end(), ph + 1, ub);
+        }
+        return {std::move(knots), std::move(out)};
+    }
+
+    template <class S, class P>
+    Curve<S, P> Curve<S, P>::Elevated(size_t by) const {
+        Curve r;
+        r.degree = degree + by;
+        std::vector<P> q = poles;
+        for (size_t i = 0; i < weights.size(); ++i)
+            q[i] = q[i] * weights[i];
+        auto [t, raised] = ElevatedPoles(knots, q, degree, by);
+        r.knots = std::move(t);
+        r.poles = std::move(raised);
+        if (!weights.empty()) {
+            r.weights = ElevatedPoles(knots, weights, degree, by).second;
+            for (size_t i = 0; i < r.poles.size(); ++i)
+                r.poles[i] = r.poles[i] * (S(1.0) / r.weights[i]);
         }
         return r;
     }
@@ -404,16 +552,26 @@ namespace planex2d {
     template size_t FindSpan<double>(const std::vector<double> &t, size_t p, size_t n, const double &u);
     template std::vector<std::vector<double>> BasisDerivatives<double>(const std::vector<double> &t, size_t p,
                                                                        size_t span, const double &u, size_t kmax);
+    template const std::vector<std::vector<double>> &BasisRows<double>(const std::vector<double> &t, size_t p, size_t span,
+                                                                       const double &u, size_t kmax);
     template void InsertKnot<double, Vertex>(std::vector<double> &t, std::vector<Vertex> &q, size_t p, const double &u);
     template Vertex Curve<double, Vertex>::At(const double &u, size_t k) const;
     template void InsertKnot<double, Vector3>(std::vector<double> &t, std::vector<Vector3> &q, size_t p, const double &u);
     template Vector3 Curve<double, Vector3>::At(const double &u, size_t k) const;
+    template double Curve<double, Vector3>::Project(const Vector3 &p, const double &ua, const double &ub) const;
+    template double Curve<double, Vector3>::ProjectFrom(const Vector3 &p, double u, const double &ua, const double &ub) const;
     template Vertex Curve<double, Vertex>::Direction(const double &u) const;
     template double Curve<double, Vertex>::Project(const Vertex &p, std::optional<double> guess) const;
     template double Curve<double, Vertex>::Project(const Vertex &p, const double &ua, const double &ub) const;
+    template double Curve<double, Vertex>::ProjectFrom(const Vertex &p, double u, const double &ua, const double &ub) const;
     template Curve<double, Vertex> Curve<double, Vertex>::Reversed() const;
     template Curve<double, Vertex> Curve<double, Vertex>::Segment(double a, double b) const;
     template Curve<double, Vertex> Curve<double, Vertex>::Joined(const Curve &next) const;
+    template Curve<double, Vertex> Curve<double, Vertex>::Elevated(size_t by) const;
+    template Curve<double, Vector3> Curve<double, Vector3>::Segment(double a, double b) const;
+    template Curve<double, Vector3> Curve<double, Vector3>::Elevated(size_t by) const;
+    template Curve<double, Vector3> Curve<double, Vector3>::Reversed() const;
+    template Curve<double, Vector3> Curve<double, Vector3>::Joined(const Curve &next) const;
     template Curve<double, Vertex> PoleCurve<double, Vertex>(const std::vector<Vertex> &poles,
                                                              const std::vector<double> &knots, size_t p, bool periodic);
 

@@ -27,95 +27,150 @@ namespace planex2d {
         return c;
     }
 
-    // via the foot of the center (a quadratic in the line parameter loses precision with the line length), taken from
-    // the center: from a line's far start it rounds at the line's length, from the center at the arc's scale (exact
-    // where the line's direction is, as an axis-parallel line's)
+    namespace {
+
+        // a line and an arc's circle from the foot of the arc's start on the line: from the line's far start the
+        // crossings round at the line's length, through the center at the center's distance. They lie at
+        // foot + u t with t^2 + 2 along t + power = 0
+        struct LineAcrossCircle {
+            Vertex u, n, foot;
+            // side: the center's distance from the line along n; half2: the half chord squared, negative for a line apart
+            double along, side, power, half2, radius;
+
+            // the line along the unit direction that b's start lies e to the left of: e, not a point of the line, which
+            // would round at the coordinates' size
+            LineAcrossCircle(const Vertex &direction, double e, const Arc &b) : u(direction), n{-direction.y, direction.x}, radius(b.Radius()) {
+                const Vertex rho = b.Start() - b.Center();
+                foot = b.Start() - n * e;
+                along = Dot(rho, u);
+                side = Dot(rho, n) - e;
+                power = e * (e - 2.0 * Dot(rho, n));
+                half2 = along * along - power;
+            }
+            LineAcrossCircle(const Vertex &point, const Vertex &direction, const Arc &b)
+                : LineAcrossCircle(direction, Dot(b.Start() - point, Vertex{-direction.y, direction.x}), b) {}
+            LineAcrossCircle(const Line &a, const Arc &b) : LineAcrossCircle(a.Start(), (a.End() - a.Start()) / Norm(a.End() - a.Start()), b) {}
+            Vertex CenterFoot() const { return foot - u * along; }
+            // the line's distance from the circle, negative inside: |side| - radius cancels at the center's distance
+            double Gap() const { return -half2 / (std::abs(side) + radius); }
+            Vertex NearestOnCircle() const { return CenterFoot() - n * (std::copysign(1.0, side) * Gap()); }
+            // the root next to the foot as power over the far one: as -along +- the half chord it cancels at the
+            // center's distance
+            std::array<Vertex, 2> Crossings() const {
+                const double far = -(along + std::copysign(std::sqrt(half2), along));
+                const double near = power / far;
+                return {foot + u * std::min(far, near), foot + u * std::max(far, near)};
+            }
+        };
+
+        // two arcs' circles from the arcs' starts: through the centres their gaps round at the centres' distance. With
+        // pa = a's start - its centre, pb b's, e = b's start - a's and dc = b's centre - a's = e + pa - pb:
+        // dc.dc - ra^2 - rb^2 = e.e + 2 e.(dc - e) - 2 pa.pb, and of ra rb + pa.pb and ra rb - pa.pb the lesser is
+        // (pa x pb)^2 over the greater, pa x pb = pa x (e - dc)
+        struct CircleAcrossCircle {
+            // u: from a's centre to b's; dd: the centres' distance; difference: ra - rb
+            // outer: how far the circles lie apart, inner: how far one lies inside the other; negative: they cross
+            // radicalA, radicalB: from a's start and from b's along u to the line through the circles' crossings
+            Vertex u;
+            double dd, ra, rb, difference, outer, inner, radicalA, radicalB;
+
+            CircleAcrossCircle(const Arc &a, const Arc &b) : ra(a.Radius()), rb(b.Radius()) {
+                const Vertex pa = a.Start() - a.Center(), pb = b.Start() - b.Center(), e = b.Start() - a.Start(), dc = b.Center() - a.Center();
+                const Vertex w = dc - e;
+                dd = Norm(dc);
+                u = dc / dd;
+                // pa x pb as pa x w where both centres lie near: far ones then nearly align and their own cross product
+                // cancels; else e is lost in dc
+                const double x = std::max(NormInf(e), NormInf(dc)) < rb ? Cross(pa, w) : Cross(pa, pb);
+                const double s = Dot(pa, pb), big = ra * rb + std::abs(s), small = x * x / big;
+                const double local = Dot(e, e) + 2.0 * Dot(e, w), within = -(local + 2.0 * (s > 0.0 ? small : big));
+                difference = Dot(w, pa + pb) / (ra + rb);
+                outer = (local - 2.0 * (s > 0.0 ? big : small)) / (dd + ra + rb);
+                // inner from the starts rounds at their distance squared over dd + |difference| (circles nearly on each
+                // other), through the centres at the centres' own size: the one that rounds less
+                const double fromStarts = (2.0 * NormInf(e) * (NormInf(e) + 2.0 * NormInf(w)) + 2.0 * (s > 0.0 ? small : big)) / (dd + std::abs(difference));
+                inner = fromStarts <= NormInf(a.Center()) + NormInf(b.Center()) + NormInf(e) ? within / (dd + std::abs(difference)) : std::abs(difference) - dd;
+                radicalA = Dot(e, e - pb * 2.0) / (2.0 * dd);
+                radicalB = -Dot(e, e + pa * 2.0) / (2.0 * dd);
+            }
+            // the line of centres across the circle of an arc: [0] on the side away from u, [1] on u's
+            std::array<Vertex, 2> OnLineOfCentres(const Arc &arc) const { return LineAcrossCircle(arc.Center(), u, arc).Crossings(); }
+            // across the smaller circle: in the larger the line's half chord cancels at that circle's radius where the
+            // other is far smaller (the line nearly touches it)
+            LineAcrossCircle Radical(const Arc &a, const Arc &b) const {
+                const Vertex across{-u.y, u.x};
+                return ra <= rb ? LineAcrossCircle(across, radicalA, a) : LineAcrossCircle(across, radicalB, b);
+            }
+        };
+
+    }
+
     Points Candidates(const Line &a, const Arc &b, double tol) {
         Points c;
-        Vertex r = a.End() - a.Start();
-        Vertex u = r / Norm(r);
-        const Vertex n{-u.y, u.x};
-        Vertex sc = b.Center() - a.Start();
-        const double side = Dot(sc, n);
-        Vertex f = b.Center() - n * side;
-        double h = std::abs(side);
-        double R = b.Radius();
+        const LineAcrossCircle l(a, b);
         AddEndpointsOn(b, a, tol, c);
         AddEndpointsOn(a, b, tol, c);
         // tangency by distance: the half chord would split a double root into two points ~sqrt(eps) apart
-        if (std::abs(h - R) <= tol) {
+        if (std::abs(l.Gap()) <= tol) {
             if (c.Empty())
-                c.Add(f, tol);
+                c.Add(l.CenterFoot(), tol);
             return c;
         }
         if (c.Size() == 1) {
-            c.Add(f * 2.0 - c[0], tol);
-        } else if (c.Empty() && h < R) {
-            double half = std::sqrt((R - h) * (R + h));
-            c.Add(f - u * half, tol);
-            c.Add(f + u * half, tol);
+            c.Add(l.CenterFoot() * 2.0 - c[0], tol);
+        } else if (c.Empty() && l.half2 > 0.0) {
+            for (const Vertex &x : l.Crossings())
+                c.Add(x, tol);
         }
         return c;
     }
 
     Points Candidates(const Arc &a, const Arc &b, double tol) {
         Points c;
-        Vertex dc = b.Center() - a.Center();
-        double d = Norm(dc);
-        double ra = a.Radius();
-        double rb = b.Radius();
-        if (d <= tol) {
-            if (std::abs(ra - rb) <= tol)
+        const CircleAcrossCircle k(a, b);
+        if (k.dd <= tol) {
+            if (std::abs(k.difference) <= tol)
                 for (const Vertex &p : {b.Start(), b.End(), a.Start(), a.End()})
                     c.Add(p, tol);
             return c;
         }
-        Vertex u = dc / d;
         AddEndpointsOn(b, a, tol, c);
         AddEndpointsOn(a, b, tol, c);
-        double outer = std::abs(d - (ra + rb));
-        double inner = std::abs(d - std::abs(ra - rb));
-        // ra - l without cancellation, as in Decide
-        const double reach = d - ra;
-        const double depth = (rb - reach) * (rb + reach) / (2.0 * d);
-        double l = ra - depth;
-        double h2 = depth * (ra + l);
+        const double outer = std::abs(k.outer), inner = std::abs(k.inner);
+        const LineAcrossCircle radical = k.Radical(a, b);
+        const std::array<Vertex, 2> crossings = radical.half2 > 0.0 ? radical.Crossings() : std::array<Vertex, 2>{};
         // nearly touching: the touch point, also next to endpoints within tol of both circles that lie off one of the
         // arcs. Where it lies off an arc itself, the arcs may still cross nearby (the circles within tol of each other
         // far along them): then the crossings. Not for circles that nearly coincide (centres a few tol apart), where
         // neither means anything
         if (outer <= tol || inner <= tol) {
-            if (!c.Empty() && d <= 1e3 * tol)
+            if (!c.Empty() && k.dd <= 1e3 * tol)
                 return c;
-            const Vertex touch = a.Center() + u * (inner < outer && ra < rb ? -ra : ra);
-            if (h2 > 0.0 && (a.Locate(touch, tol) == Location::Off || b.Locate(touch, tol) == Location::Off)) {
-                const Vertex f = a.Center() + u * l;
-                const double h = std::sqrt(h2);
-                c.Add(f + Vertex{-u.y * h, u.x * h}, tol);
-                c.Add(f - Vertex{-u.y * h, u.x * h}, tol);
+            const Vertex touch = k.OnLineOfCentres(a)[inner < outer && k.difference < 0.0 ? 0 : 1];
+            if (radical.half2 > 0.0 && (a.Locate(touch, tol) == Location::Off || b.Locate(touch, tol) == Location::Off)) {
+                c.Add(crossings[1], tol);
+                c.Add(crossings[0], tol);
             } else
                 c.Add(touch, tol);
             return c;
         }
-        if (h2 < 0.0)
+        if (radical.half2 <= 0.0)
             return c;
-        double h = std::sqrt(h2);
-        Vertex f = a.Center() + u * l;
-        Vertex n{-u.y * h, u.x * h};
         // the circles stay within tol of each other for tol / sin(crossing angle) along them: where that is long they
         // nearly coincide and the endpoints on the other circle decide (an overlap)
-        if (tol * ra * rb > 1e-3 * std::min(ra, rb) * d * h) {
+        if (tol * k.ra * k.rb > 1e-3 * std::min(k.ra, k.rb) * k.dd * std::sqrt(radical.half2)) {
             if (c.Size() == 1) {
-                const Vertex g = a.Center() + u * Dot(c[0] - a.Center(), u);
-                c.Add(g * 2.0 - c[0], tol);
+                // across the line of centres, taken through its point next to a's start
+                const LineAcrossCircle centres(a.Center(), k.u, a);
+                c.Add(c[0] - centres.n * (2.0 * Dot(c[0] - centres.foot, centres.n)), tol);
             } else if (c.Empty()) {
-                c.Add(f + n, tol);
-                c.Add(f - n, tol);
+                c.Add(crossings[1], tol);
+                c.Add(crossings[0], tol);
             }
             return c;
         }
         // each crossing besides the endpoints on the other carrier; Add keeps an endpoint within tol of it (bit exact)
-        for (const Vertex &x : {f + n, f - n})
+        for (const Vertex &x : {crossings[1], crossings[0]})
             c.Add(x, tol);
         return c;
     }
@@ -183,19 +238,15 @@ namespace planex2d {
     // touches it on the circle, the line takes the gap
     PairDecision Decide(const Line &a, const Arc &b, double tol) {
         PairDecision d;
-        const Vertex r = a.End() - a.Start();
-        const Vertex u = r / Norm(r);
-        const Vertex sc = b.Center() - a.Start();
-        const Vertex f = a.Start() + u * Dot(sc, u);
-        const double h = std::abs(Cross(sc, u));
-        const double R = b.Radius();
-        if (h >= R - tol / config::state->k) {
-            if (h - R <= tol)
-                AddMeeting(d, a, b, {b.Center() + (f - b.Center()) * (R / h)}, nullptr, PairKind::Touch, tol);
+        const LineAcrossCircle l(a, b);
+        const double gap = l.Gap();
+        if (gap >= -tol / config::state->k) {
+            if (gap <= tol)
+                AddMeeting(d, a, b, {l.NearestOnCircle()}, nullptr, PairKind::Touch, tol);
             return d;
         }
-        const double half = std::sqrt((R - h) * (R + h));
-        AddCrossings(d, a, b, f - u * half, f + u * half, R - h, tol);
+        const std::array<Vertex, 2> x = l.Crossings();
+        AddCrossings(d, a, b, x[0], x[1], -gap, tol);
         return d;
     }
 
@@ -210,53 +261,38 @@ namespace planex2d {
             return d;
         }
         PairDecision d;
-        const Vertex dc = b.Center() - a.Center();
-        const double dd = Norm(dc);
-        const double ra = a.Radius();
-        const double rb = b.Radius();
-        if (dd <= tol && std::abs(ra - rb) <= tol) {
+        const CircleAcrossCircle k(a, b);
+        if (k.dd <= tol && std::abs(k.difference) <= tol) {
             d.sameDirection = a.CCW() == b.CCW();
             const double lo = a.Param(d.sameDirection ? b.Start() : b.End());
             const double hi = lo + b.Sweep();
             const Vertex &plo = d.sameDirection ? b.Start() : b.End();
             const Vertex &phi = d.sameDirection ? b.End() : b.Start();
-            AddStretch(d, a, b, a.Sweep(), ra, lo, hi, plo, phi, tol);
-            AddStretch(d, a, b, a.Sweep(), ra, lo - 2.0 * std::numbers::pi, hi - 2.0 * std::numbers::pi, plo, phi, tol);
+            AddStretch(d, a, b, a.Sweep(), k.ra, lo, hi, plo, phi, tol);
+            AddStretch(d, a, b, a.Sweep(), k.ra, lo - 2.0 * std::numbers::pi, hi - 2.0 * std::numbers::pi, plo, phi, tol);
             return d;
         }
-        if (dd == 0.0)
+        if (k.dd == 0.0)
             return d;
-        const Vertex u = dc / dd;
-        const double outer = dd - (ra + rb);
-        const double inner = std::abs(ra - rb) - dd;
         // tangent where the distance equals the sum or difference of the radii within its own rounding (tol without k);
         // circles apart by up to tol touch on the arc of the smaller scale, the other takes the gap
         const double rounding = tol / config::state->k;
-        if (outer >= -rounding || inner >= -rounding) {
-            if (std::max(outer, inner) > tol)
+        if (k.outer >= -rounding || k.inner >= -rounding) {
+            if (std::max(k.outer, k.inner) > tol)
                 return d;
-            const bool outside = outer >= inner;
-            const Vertex dir = outside || ra > rb ? u : -u;
-            const Vertex onA = a.Center() + dir * ra;
-            const Vertex onB = outside ? b.Center() - u * rb : b.Center() + dir * rb;
+            const bool isOutside = k.outer >= k.inner, isAlong = isOutside || k.difference > 0.0;
+            const Vertex onA = k.OnLineOfCentres(a)[isAlong ? 1 : 0];
+            const Vertex onB = k.OnLineOfCentres(b)[!isOutside && isAlong ? 1 : 0];
             AddMeeting(d, a, b, {a.LengthScale() <= b.LengthScale() ? onA : onB}, nullptr, PairKind::Touch, tol);
             return d;
         }
-        // ra - l from how far b's circle reaches into a's: as ra minus l it cancels where b is far smaller than a (a
-        // corner rounded with radius 1e-9 on a circle of radius 0.25: the half chord came out 0 or five times too long,
-        // and the pair untouched)
-        const double reach = dd - ra;
-        const double depth = (rb - reach) * (rb + reach) / (2.0 * dd);
-        const double l = ra - depth;
-        const double h2 = depth * (ra + l);
-        const Vertex f = a.Center() + u * l;
-        if (h2 <= 0.0) {
-            AddMeeting(d, a, b, {f}, nullptr, PairKind::Touch, tol);
+        const LineAcrossCircle radical = k.Radical(a, b);
+        if (radical.half2 <= 0.0) {
+            AddMeeting(d, a, b, {radical.NearestOnCircle()}, nullptr, PairKind::Touch, tol);
             return d;
         }
-        const double h = std::sqrt(h2);
-        const Vertex n{-u.y * h, u.x * h};
-        AddCrossings(d, a, b, f + n, f - n, std::min(-outer, -inner), tol);
+        const std::array<Vertex, 2> x = radical.Crossings();
+        AddCrossings(d, a, b, x[1], x[0], std::min(-k.outer, -k.inner), tol);
         return d;
     }
 

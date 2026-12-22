@@ -55,7 +55,8 @@ namespace planex2d {
         return most;
     }
 
-    // within about 1e-12 of the curve's size. The parameter runs from 0 over about the curve's length (u = (t - t0) * s);
+    // within about 1e-12 of the curve's size. The parameter runs from 0 to the power of two nearest the curve's length
+    // (u = x 2^m, x = (t - t0) / (t1 - t0) of dyadic steps): the same t gives the same knot on every curve of one range;
     // an end meeting the start to rounding closes it
     template <class F>
     Curve<double, Vertex> ParametricFit(F jets, double t0, double t1, const std::string &call) {
@@ -80,33 +81,36 @@ namespace planex2d {
         }
         if (!(length > 0.0))
             throw std::invalid_argument(call + ": the curve has no length, its point is the same for every t");
-        const double size = Norm(box.Size()), tol = std::max(fitTol * size, Tol(box.NormInf())), s = length / (t1 - t0);
-        std::vector<double> t;
+        const double size = Norm(box.Size()), tol = std::max(fitTol * size, Tol(box.NormInf()));
+        const double reach = std::ldexp(1.0, (int)std::lround(std::log2(length))), s = reach / (t1 - t0);
+        const auto at = [&](double x) { return x == 1.0 ? t1 : t0 + (t1 - t0) * x; };
+        std::vector<double> x;
         std::vector<CurveJet> j;
         for (size_t k = 0; k <= 8; ++k) {
-            t.push_back(k == 8 ? t1 : t0 + (t1 - t0) * (double)k / 8.0);
-            j.push_back(JetAt(jets, t.back(), t0, t1, call));
+            x.push_back((double)k / 8.0);
+            j.push_back(JetAt(jets, at(x.back()), t0, t1, call));
         }
         double worst = 0.0;
         for (bool split = true; split;) {
             split = false;
             worst = 0.0;
-            std::vector<double> tn{t.front()};
+            std::vector<double> xn{x.front()};
             std::vector<CurveJet> jn{j.front()};
             size_t added = 0;
-            for (size_t k = 0; k + 1 < t.size(); ++k) {
-                const double e = QuinticDeviation(jets, t[k], j[k], t[k + 1], j[k + 1]);
-                if (e > tol && t.size() + added < most && std::abs(t[k + 1] - t[k]) > shortest) {
-                    tn.push_back(0.5 * (t[k] + t[k + 1]));
-                    jn.push_back(JetAt(jets, tn.back(), t0, t1, call));
+            for (size_t k = 0; k + 1 < x.size(); ++k) {
+                const double e = QuinticDeviation(jets, at(x[k]), j[k], at(x[k + 1]), j[k + 1]);
+                const bool isLong = std::abs(at(x[k + 1]) - at(x[k])) > shortest;
+                if (e > tol && x.size() + added < most && isLong) {
+                    xn.push_back(0.5 * (x[k] + x[k + 1]));
+                    jn.push_back(JetAt(jets, at(xn.back()), t0, t1, call));
                     split = true;
                     ++added;
-                } else if (std::abs(t[k + 1] - t[k]) > shortest || e > rounding * size)
+                } else if (isLong || e > rounding * size)
                     worst = std::max(worst, e);
-                tn.push_back(t[k + 1]);
+                xn.push_back(x[k + 1]);
                 jn.push_back(j[k + 1]);
             }
-            t = std::move(tn);
+            x = std::move(xn);
             j = std::move(jn);
         }
         if (worst > tol)
@@ -116,8 +120,8 @@ namespace planex2d {
         if (closed)
             j.back().p = j.front().p;
         std::vector<double> u;
-        for (size_t k = 0; k < t.size(); ++k) {
-            u.push_back(k + 1 == t.size() ? length : (t[k] - t0) * s);
+        for (size_t k = 0; k < x.size(); ++k) {
+            u.push_back(x[k] * reach);
             j[k].d = j[k].d * (1.0 / s);
             j[k].dd = j[k].dd * (1.0 / (s * s));
         }

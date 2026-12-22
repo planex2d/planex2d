@@ -301,6 +301,11 @@ class ConfigMeta(base):
                 "they read through OpenCASCADE that lie on one surface and touch into one face, as px3.MergeFaces does (other CAD "
                 "often writes a face in pieces); their merge_faces= decides for one call. False (the default) keeps the faces as "
                 "read; px.FromStep and px.FromBrep follow it for the files they read through OpenCASCADE.");
+    ConfigValue(cfg, "check_on_3d_booleans", config::state->check_on_3d_booleans,
+                "check_on_3d_booleans: bool\n\nWhether the own 3D Boolean operations (unions, differences, common parts, Glue) "
+                "check their result in full (every face, edge and vertex, each face's curves against its edges) and refuse with "
+                "the first problem found, so that no result the check rejects comes back. True (the default); False skips the "
+                "check, to compare times.");
     ConfigValue(cfg, "occ_recognize_analytic_faces", config::state->occ_recognize_analytic_faces,
                 "occ_recognize_analytic_faces: bool\n\nWhether a free-form face (a B-spline or other surface) that lies as a whole on "
                 "the plane, cylinder, cone, sphere or torus of a face it meets counts as lying on that surface, within planex's "

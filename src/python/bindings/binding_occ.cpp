@@ -346,37 +346,11 @@ BlendSide BlendSideArg(const py::tuple &piece, const std::string &call) {
     return side;
 }
 
-// one value for both sides, or a pair (first, second)
-std::array<py::object, 2> PerSide(const py::handle &h, bool single, const std::string &call) {
-    if (single)
-        return {py::reinterpret_borrow<py::object>(h), py::reinterpret_borrow<py::object>(h)};
-    if (!py::isinstance<py::sequence>(h) || py::len(h) != 2)
-        throw py::type_error(call + ": one value for both curves or a pair (first, second), not " + py::repr(h).cast<std::string>());
-    return {h[py::int_(0)], h[py::int_(1)]};
-}
-
 std::vector<gp_Pnt2d> TensionsArg(const py::handle &h, const std::string &call) {
-    if (IsNumber(h)) {
-        const double v = SizeArg(h.cast<double>(), "tension", call);
-        return {{0.0, v}, {1.0, v}};
-    }
     std::vector<gp_Pnt2d> law;
-    for (const py::handle &pair : py::iter(h)) {
-        const auto [at, v] = pair.cast<std::pair<double, double>>();
-        if (!(at >= 0.0 && at <= 1.0))
-            throw py::value_error(call + ": a place along the curve is a fraction in [0, 1], got " + NumberText(at));
-        law.emplace_back(at, SizeArg(v, "tension", call));
-    }
-    if (law.size() < 2)
-        throw py::value_error(call + ": a curve's tension is a number or two or more (fraction, tension) pairs");
-    std::sort(law.begin(), law.end(), [](const gp_Pnt2d &a, const gp_Pnt2d &b) { return a.X() < b.X(); });
+    for (const auto &[at, v] : TensionLawArg(h, call))
+        law.emplace_back(at, v);
     return law;
-}
-
-void CheckRevolution(double angle, double angle2, const std::string &call) {
-    if (!(angle >= 0.0) || !(angle2 >= 0.0) || !(angle + angle2 > 0.0 && angle + angle2 <= 360.0))
-        throw py::value_error(call + ": angle = " + NumberText(angle) + ", angle2 = " + NumberText(angle2) + ", each at least 0 and "
-                              "together in (0, 360] degrees");
 }
 
 PrismCall PrismCallOf(const std::string &call, const py::object &profile, const std::optional<double> &length, double length2,

@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <cstddef>
+
 #ifdef PLANEX_THREADS
 namespace tf {
     class Executor;
@@ -17,5 +19,11 @@ namespace planex2d {
     inline tf::Executor &(*executorOf)() = OwnExecutor;
     inline tf::Executor &Executor() { return executorOf(); }
 #endif
+
+    void ForEachOnThreadsOf(size_t n, void (*f)(void *, size_t), void *of);
+    template <class F>
+    void ForEachOnThreads(size_t n, F f) {
+        ForEachOnThreadsOf(n, [](void *of, size_t k) { (*static_cast<F *>(of))(k); }, &f);
+    }
 
 }

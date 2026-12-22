@@ -184,3 +184,4 @@ inline const OCCHooks netgenHooks{.point = OCCPointOf,
 void BindOCC(py::module_ &m);
 void BindSection(py::module_ &m);
 void BindSketchOCC(py::module_ &m);
+void BindBrepImport(py::module_ &m);

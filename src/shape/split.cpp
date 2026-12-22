@@ -47,6 +47,11 @@ namespace planex2d {
             c.Erase(drop);
             Erase(state, drop);
         }
+        // a stretch the cutter shares with the border is the face's edge, whichever of the two copies the cut kept
+        std::vector<uint32_t> owner(c.Size());
+        for (size_t k = 0; k < c.Size(); ++k)
+            owner[k] = state[k].mask == 0 ? 1 : 0;
+        c.SetOwners(std::move(owner), 1);
         FaceSplit out{c, {}};
         if (std::none_of(state.begin(), state.end(), [](const CutState &s) { return s.mask == 0; }))
             return out;

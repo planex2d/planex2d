@@ -50,6 +50,11 @@ namespace planex2d {
         double ay = std::abs(a.y);
         return ax > ay ? ax : ay;
     }
+    // radians from +x, counterclockwise, in [0, 2pi)
+    inline double PositiveAngleOf(const Vertex &a) {
+        const double s = std::atan2(a.y, a.x);
+        return s < 0.0 ? s + 2.0 * std::numbers::pi : s;
+    }
 
     inline std::string NumberText(double v) {
         char buf[32];

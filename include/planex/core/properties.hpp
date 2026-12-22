@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -24,6 +25,10 @@ namespace planex2d {
         std::optional<std::vector<double>> partition;  // increasing fractions of the edge length in (0, 1)
         std::optional<bool> quad_dominated;
         std::optional<std::string> id;
+        std::optional<uint32_t> edge3d;
+        // the cut edge a picture came from: two cut edges' pictures never merge on one carrier (a vertex only one of the two
+        // shapes needs, a torus's seam on a box's face, would go)
+        std::optional<uint32_t> cut;
         bool operator==(const ShapeProperties &) const = default;
     };
 

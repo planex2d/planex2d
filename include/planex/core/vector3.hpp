@@ -4,6 +4,9 @@
 #pragma once
 
 #include <cmath>
+#include <string>
+
+#include "planex/core/vertex.hpp"
 
 namespace planex2d {
 
@@ -24,6 +27,7 @@ namespace planex2d {
     inline Vector3 Cross(const Vector3 &a, const Vector3 &b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
     inline double Norm(const Vector3 &a) { return std::sqrt(Dot(a, a)); }
     inline Vector3 Normalized(const Vector3 &a) { return a * (1.0 / Norm(a)); }
+    inline std::string PointText(const Vector3 &p) { return "(" + SolvedText(p.x) + ", " + SolvedText(p.y) + ", " + SolvedText(p.z) + ")"; }
     // radians; atan2 stays exact for nearly equal directions, acos does not
     inline double AngleBetween(const Vector3 &a, const Vector3 &b) { return std::atan2(Norm(Cross(a, b)), Dot(a, b)); }
 

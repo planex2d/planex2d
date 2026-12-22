@@ -70,6 +70,8 @@ PYBIND11_MODULE(_planex, m) {
 #endif
     BindIdentify(m);
     BindStep(m);
+    BindBrep(m);
+    BindPx3Own(m);
     // what the OCC bindings made, taken over from their capsule as the core's own object (bindingbase.hpp ToCore); the
     // capsule's destructor frees what the move leaves
     py::options options;

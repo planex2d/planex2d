@@ -3,11 +3,18 @@
 
 #pragma once
 
+#include <array>
+#include <cstdint>
 #include <exception>
+#include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "bindingbase.hpp"
 #include "bindingviews.hpp"
+#include "planex/core/axissystem.hpp"
+#include "planex/core/vector3.hpp"
 
 // a new reference that is never released: the category outlives every warning
 inline PyObject *planexWarning = nullptr;
@@ -56,3 +63,20 @@ void BindSolver(py::module_ &m);
 void BindConstraintSketch(py::module_ &m);
 void BindIdentify(py::module_ &m);
 void BindStep(py::module_ &m);
+void BindBrep(py::module_ &m);
+void BindPx3Own(py::module_ &core);
+
+namespace planex2d {
+    class Shape3d;
+}
+// the B-rep test hooks' result: ([vertex point], [(start vertex, end vertex, edge start, edge end, faces, [edge point at
+// each fraction])], [(Edges3d, [(link, uv start, uv end, [picture point at each fraction])])], [[(face, isReversed)] per
+// shell], [[(shell, isReversed)] per solid], [problem])
+py::tuple ShapeOut(const planex2d::Shape3d &s, const std::vector<double> &fractions);
+planex2d::Shape3d CylinderTestShape(const planex2d::AxisSystem &bottom, double r, double h, const std::optional<uint32_t> &leaveOut,
+                                    const std::vector<uint32_t> &flip, bool isSolid);
+planex2d::Shape3d TriangleTestShape(const std::vector<planex2d::Vector3> &p, const std::vector<std::array<uint32_t, 3>> &triangles,
+                                    const std::vector<std::vector<uint32_t>> &shells,
+                                    const std::optional<std::vector<std::vector<uint32_t>>> &solids,
+                                    const std::vector<std::pair<uint32_t, uint32_t>> &flip);
+planex2d::Shape3d FreeEdgeTestShape(const std::array<planex2d::Vector3, 3> &p, double lift);

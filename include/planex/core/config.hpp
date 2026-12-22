@@ -159,6 +159,8 @@ namespace planex2d::config {
         // on: px3.FromStep, px3.FromBrep, FromIges and FromOCC merge the faces of what they read through OCC that lie on one
         // surface and touch, unless merge_faces= says otherwise; off: the faces as read
         bool merge_faces_on_import = false;
+        // on: the own 3D Booleans check their result in full and refuse on its first problem
+        bool check_on_3d_booleans = true;
         // on: a free-form face lying as a whole on the plane, cylinder, cone, sphere or torus of a face it meets counts as on that
         // surface (MergeFaces, the merge after px3's Booleans, the pre-split); off: only faces of one description
         bool occ_recognize_analytic_faces = true;

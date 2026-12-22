@@ -29,6 +29,7 @@
 #include <TopoDS_TShape.hxx>
 #include <gp_Circ.hxx>
 
+#include "planex/core/centres.hpp"
 #include "planex/core/config.hpp"
 #include "planex/integrations/netgenocc/convert.hpp"
 #include "planex/integrations/netgenocc/measure.hpp"
@@ -173,20 +174,6 @@ namespace planex2d {
 
         using Centred = std::pair<Vector3, TopoDS_Shape>;
 
-        // by coordinate k, then each run of centres that follow each other within tol by the next coordinate
-        void SortByCentres(std::span<Centred> pieces, int k, double tol) {
-            const auto At = [k](const Centred &p) { return k == 0 ? p.first.x : k == 1 ? p.first.y : p.first.z; };
-            std::ranges::sort(pieces, {}, At);
-            if (k == 2)
-                return;
-            size_t start = 0;
-            for (size_t i = 1; i <= pieces.size(); ++i)
-                if (i == pieces.size() || At(pieces[i]) - At(pieces[i - 1]) > tol) {
-                    SortByCentres(pieces.subspan(start, i - start), k + 1, tol);
-                    start = i;
-                }
-        }
-
     }
 
     void SetProperties(const TopoDS_Shape &s, const Properties &p) {
@@ -268,7 +255,7 @@ namespace planex2d {
             size = std::max({size, std::abs(c.x), std::abs(c.y), std::abs(c.z)});
             ordered.emplace_back(c, p);
         }
-        SortByCentres(ordered, 0, Tol(size));
+        SortByCentres<TopoDS_Shape>(ordered, 0, Tol(size));
         for (size_t k = 0; k < ordered.size(); ++k)
             PassId(id + "." + std::to_string(k + 1), ordered[k].second);
     }

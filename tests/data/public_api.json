@@ -2740,6 +2740,12 @@
  "px3.Part.Measure": [
   "(self, *args: 'Any', **kwargs: 'Any') -> 'dict'"
  ],
+ "px3.Part.Mirror": [
+  "(self, *plane: 'Any') -> 'Part'"
+ ],
+ "px3.Part.Mirrored": [
+  "(self, *plane: 'Any', id: 'str | None' = None) -> 'Part'"
+ ],
  "px3.Part.MultiSections": [
   "(self, sections: 'Any', /, solid: 'bool' = True, ruled: 'bool' = False, coupling: 'Any' = px.Auto, starts: 'Any' = None, reverse: 'Any' = None, spine: 'Any' = None, guides: 'Any' = None, *, id: 'str | None' = None) -> 'Part'"
  ],

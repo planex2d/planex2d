@@ -175,6 +175,15 @@ namespace planex2d {
         }, e);
     }
     template <class... T>
+    Vertex ExactPointAtFraction(const std::variant<T...> &e, double t) {
+        return std::visit([&](const auto &x) {
+            if constexpr (std::is_same_v<std::decay_t<decltype(x)>, Spline>)
+                return x.ExactPointAtFraction(t);
+            else
+                return x.PointAtFraction(t);
+        }, e);
+    }
+    template <class... T>
     double LengthFraction(const std::variant<T...> &e, const Vertex &p) {
         return std::visit([&](const auto &x) { return x.LengthFraction(p); }, e);
     }
