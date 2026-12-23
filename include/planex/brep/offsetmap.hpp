@@ -44,7 +44,7 @@ namespace planex2d {
         std::vector<BSplineMap::PoleRow> PoleRows() const;
         BBox3 Box() const;
         OffsetMap &Translate(const Vector3 &v);
-        OffsetMap &Rotate(const Axis &axis, double degrees);
+        OffsetMap &Move(const RigidMotion &g);
         std::array<Vertex, 2> Mirror(const AxisSystem &plane);
         OffsetMap &Scale(const Vector3 &p, double s);
         // a point of the face whose domain (in a picture of the base's (U, V) scaled by scale) the wire bounds where the move

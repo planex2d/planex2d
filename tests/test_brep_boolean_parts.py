@@ -64,6 +64,7 @@ def test_a_turned_box_with_a_cavity_keeps_its_outer_shell():
 
 # a ball that fits a drum and touches its end as well taken out, then a second one: the first cavity was a solid of its own (its test point the one
 # where it touches the end), and the next operation lost it
+# the first ball touches the drum's side all the way round: nothing holds the two ends together, two solids
 @pytest.mark.parametrize("x0, touches_end", [(-2.0, False), (-0.5, True)])
 def test_a_cavity_that_touches_the_wall_is_kept(x0, touches_end):
     x, z = (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)
@@ -76,7 +77,7 @@ def test_a_cavity_that_touches_the_wall_is_kept(x0, touches_end):
         volume -= 4 / 3 * math.pi * r ** 3
         part = M._px3own._Part(drum, "")
         assert part.mass == pytest.approx(volume, abs=1e-9)
-        assert len(part._solids) == 1
+        assert len(part._solids) == 2
 
 
 # an outline whose hole touches its slanting side in one point, extruded: an edge there. Cut askew through it, the hole's ellipse leaves that point in the

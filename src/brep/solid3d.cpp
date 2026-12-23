@@ -31,16 +31,24 @@ namespace planex2d {
         return box;
     }
 
+    namespace {
+
+        Vector3 MiddleOf(const Shell3d &shell, const Shape3d &shape) {
+            Vector3 c{0.0, 0.0, 0.0};
+            for (const OrientedFace &o : shell.faces) {
+                const Face3d &face = shape.Faces()[o.face];
+                const BBox box = face.Domain().Box();
+                c = c + ToXYZ(face.Map(), {0.5 * (box.x0 + box.x1), 0.5 * (box.y0 + box.y1)});
+            }
+            return c * (1.0 / (double)shell.faces.size());
+        }
+
+    }
+
     // the divergence theorem: the flux of (p - c) / 3 out through the faces, c the faces' middles' mean. Its size bound
     // from |p - c|, not from the flux: on a plane through c the flux is only rounding
     double Shell3d::SignedVolume(const Shape3d &shape) const {
-        Vector3 c{0.0, 0.0, 0.0};
-        for (const OrientedFace &o : faces) {
-            const Face3d &face = shape.Faces()[o.face];
-            const BBox box = face.Domain().Box();
-            c = c + ToXYZ(face.Map(), {0.5 * (box.x0 + box.x1), 0.5 * (box.y0 + box.y1)});
-        }
-        c = c * (1.0 / (double)faces.size());
+        const Vector3 c = MiddleOf(*this, shape);
         double v = 0.0;
         for (const OrientedFace &o : faces) {
             const Face3d &face = shape.Faces()[o.face];
@@ -51,6 +59,19 @@ namespace planex2d {
         return v;
     }
 
+    bool Shell3d::IsFacingOut(const Shape3d &shape) const {
+        const Vector3 c = MiddleOf(*this, shape);
+        double v = 0.0, open = 0.0;
+        for (const OrientedFace &o : faces) {
+            const Face3d &face = shape.Faces()[o.face];
+            const double size = face.Largest([&](const Vector3 &p, const Vector3 &) { return Norm(p - c); }) / 3.0;
+            const auto [x, off] = face.IntegrateRoughly([&](const Vector3 &p, const Vector3 &n) { return Dot(p - c, n) / 3.0; }, size);
+            v += o.isReversed ? -x : x;
+            open += off;
+        }
+        return std::abs(v) > open ? v > 0.0 : SignedVolume(shape) > 0.0;
+    }
+
     std::optional<double> Shell3d::Volume(const Shape3d &shape) const {
         if (!IsClosed(shape))
             return std::nullopt;
@@ -59,12 +80,11 @@ namespace planex2d {
 
     // the shell of the largest volume (never by the boxes alone: a B-spline face's is a bound, a cavity's may be the larger), where its box
     // holds the others' vertices within rounding (a cavity may touch the shell where that reaches its box)
-    std::optional<uint32_t> Solid3d::Outer(const Shape3d &shape) const {
+    std::optional<uint32_t> Solid3d::Outer(const Shape3d &shape, std::vector<double> volumes) const {
         if (shells.size() == 1)
             return shells[0].shell;
-        std::vector<double> volumes;
-        for (const OrientedShell &l : shells)
-            volumes.push_back(std::abs(shape.Shells()[l.shell].SignedVolume(shape)));
+        for (double &v : volumes)
+            v = std::abs(v);
         const size_t outer = (size_t)(std::max_element(volumes.begin(), volumes.end()) - volumes.begin());
         BBox3 box = shape.Shells()[shells[outer].shell].Box(shape);
         const double tol = Tol(std::max(Norm(box.lo), Norm(box.hi)));

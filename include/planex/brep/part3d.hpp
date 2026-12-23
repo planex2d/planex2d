@@ -64,7 +64,7 @@ namespace planex2d {
             const std::string &Id() { return id.Get(); }
             void SetId(std::string s) {
                 id.id = std::move(s);
-                exported.reset();
+                Changed();
             }
             uint32_t Count(Kind3d kind) const;
             const Properties &Props(Kind3d kind, uint32_t i) const;
@@ -75,17 +75,18 @@ namespace planex2d {
             // the elements' order and properties kept: views taken before stay valid
             Part3d &Translate(const Vector3 &v) {
                 shape.Translate(v);
-                exported.reset();
+                Changed();
                 return *this;
             }
-            Part3d &Rotate(const Axis &axis, double degrees) {
-                shape.Rotate(axis, degrees);
-                exported.reset();
+            Part3d &Move(const RigidMotion &g) {
+                shape.Move(g);
+                Changed();
                 return *this;
             }
+            Part3d &Rotate(const Axis &axis, double degrees) { return Move(RigidMotion::About(axis, degrees)); }
             Part3d &Mirror(const AxisSystem &plane) {
                 shape.Mirror(plane);
-                exported.reset();
+                Changed();
                 return *this;
             }
             Part3d &Scale(const Vector3 &p, double s, bool scaleMaxh, bool scaleMinh);
@@ -129,17 +130,23 @@ namespace planex2d {
             // the part's export to OCC where made (the OCC module's, of its own type), kept until the part changes (its shape,
             // its elements' properties or its id): a face's or an edge's export picks its element from it
             std::shared_ptr<const void> &ExportCache() const { return exported; }
+            // raised by every change of the part: who read it before knows that it did
+            size_t Changes() const { return changes; }
 
         private:
             Shape3d shape;
             mutable std::shared_ptr<const void> exported;
+            size_t changes = 0;
             ObjectId id{"Shape"};
             std::string scope;
 
+            void Changed() {
+                exported.reset();
+                ++changes;
+            }
             void NumberPieces();
             template <bool isSecond>
             Moments3d SolidMoments(uint32_t i) const;
-            bool IsTurned(uint32_t face) const;
             double AcrossCurvature(uint32_t face, const Vector3 &p, const Vector3 &tangent) const;
     };
 

@@ -11,6 +11,7 @@
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <numbers>
 #include <variant>
 #include <vector>
 
@@ -34,9 +35,12 @@ namespace planex2d {
                                                        0.279705391489276667901467771423780, 0.129484966168869693270611432679082};
         static constexpr int maxDepth = 30;
         static constexpr double relative = 1e-12;
+        // enough to tell most integrals' signs
+        static constexpr double rough = 1e-3;
     };
 
-    // the outer loop counterclockwise; the error to 1e-12 of size (a bound of |f|) times the domain's box. measure.cpp
+    // the outer loop counterclockwise; the error to share (1e-12) of size (a bound of |f|) times the domain's box; at a
+    // larger share no rule is started at a knot line. measure.cpp
     // keeps an OCC copy until px3 runs on its own B-rep. A cone's (u, v) is polar about its tip and wraps outside the
     // face's sector: integrated along rays from the tip, which stay in it. N values at once (f gives an array, each
     // its own size): an interval halved when any of them misses its error
@@ -74,6 +78,8 @@ namespace planex2d {
             // a B-spline face's knot lines across u and along v, as offsets from the corner: its (u, v) may turn there (a
             // knot's continuity), the rules across and along started on each side
             std::vector<double> uBreaks, vBreaks;
+            const bool isCoarse;
+            double widest = 0.0;
             size_t evaluations = 0;
             Rounded sum;
 
@@ -224,7 +230,7 @@ namespace planex2d {
                         const Curve<double, Vertex> s = c.Segment();
                         std::vector<double> at{s.First()};
                         for (double k : s.knots)
-                            if (k > at.back() && k < s.Last())
+                            if (!isCoarse && k > at.back() && k < s.Last())
                                 at.push_back(k);
                         at.push_back(s.Last());
                         Along([&](double t) { return std::pair{s.At(t), s.Derivative(t)}; }, at, edges);
@@ -249,21 +255,22 @@ namespace planex2d {
             // the loops as offsets from the box's corner (a cone's from its tip), each coordinate rounded once: far from
             // (u, v)'s origin their points carry eps of their size, above the target, and the rule along them halves to
             // maxDepth
-            FaceIntegral(const SurfaceMap &map, const Face &domain, const F &f, const Values &size)
-                : map(map), f(f), isPolar(std::holds_alternative<ConeMap>(map)) {
+            FaceIntegral(const SurfaceMap &map, const Face &domain, const F &f, const Values &size, double share = KronrodRule::relative)
+                : map(map), f(f), isPolar(std::holds_alternative<ConeMap>(map)), isCoarse(share > KronrodRule::relative) {
                 const BBox box = domain.Box();
                 corner = isPolar ? Vertex{0.0, 0.0} : Vertex{box.x0, box.y0};
                 from = Norm(Vertex{std::max({box.x0, 0.0, -box.x1}), std::max({box.y0, 0.0, -box.y1})});
                 // the polar rule's angle weighs the across integral by 1 / r
                 const double far = Norm(Vertex{std::max(std::abs(box.x0), std::abs(box.x1)), std::max(std::abs(box.y0), std::abs(box.y1))});
                 for (size_t j = 0; j < N; ++j)
-                    acrossTol[j] = relative * size[j] * (isPolar ? far : 1.0);
-                if (const BSplineMap *m = std::get_if<BSplineMap>(&map)) {
+                    acrossTol[j] = share * size[j] * (isPolar ? far : 1.0);
+                widest = isPolar ? (far - from) * 2.0 * std::numbers::pi : (box.x1 - box.x0) * (box.y1 - box.y0);
+                if (const BSplineMap *m = std::get_if<BSplineMap>(&map); m && !isCoarse) {
                     uBreaks = KnotLines(m->uKnots, m->uDegree, m->UCount(), m->isUClosed, m->uScale, box.x0, box.x1, corner.x);
                     vBreaks = KnotLines(m->vKnots, m->vDegree, m->VCount(), m->isVClosed, m->vScale, box.y0, box.y1, corner.y);
                 }
                 for (size_t j = 0; j < N; ++j)
-                    alongTol[j] = relative * size[j] * std::max((box.x1 - box.x0) * (box.y1 - box.y0), std::numeric_limits<double>::min());
+                    alongTol[j] = share * size[j] * std::max((box.x1 - box.x0) * (box.y1 - box.y0), std::numeric_limits<double>::min());
                 Face local = domain;
                 local.Translate(Vertex{-corner.x, -corner.y});
                 const WireList loops = local.Loops();
@@ -279,6 +286,13 @@ namespace planex2d {
                         Warning() << "face integral: on face " << (p && p->id ? *p->id : std::string("(no id)")) << " the halving stopped at its budget of "
                                   << budget << " values; the estimate " << sum.value[j] << " may be off by " << sum.left[j];
                     }
+            }
+            // how far off the value may be: what the rules across and along were each allowed, and what the budget left
+            double Open() const {
+                double out = 0.0;
+                for (size_t j = 0; j < N; ++j)
+                    out = std::max(out, alongTol[j] + acrossTol[j] * widest + sum.left[j]);
+                return out;
             }
             auto Value() const {
                 if constexpr (N == 1)

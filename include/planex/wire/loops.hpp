@@ -59,8 +59,8 @@ namespace planex2d {
                               atstart ? x.Approximation().front() : x.Approximation().back());
         const Vertex t = atstart ? x.Tangent(x.Start()) : x.Tangent(x.End()) * -1.0;
         // as the cut decides: two edges from one vertex are one direction where the shorter's far end lies within tol
-        // of the other
-        if constexpr (std::is_same_v<E, Arc>)
+        // of the other. A whole circle bends as an arc does: at a line it touches in its start the two are told apart by that
+        if constexpr (std::is_same_v<E, Arc> || std::is_same_v<E, Circle>)
             return {t, (x.CCW() == atstart ? 1.0 : -1.0) / x.Radius(), Tol(x.LengthScale()) / x.Radius()};
         else
             return {t, 0.0, Tol(x.LengthScale()) / x.Length()};

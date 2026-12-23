@@ -71,12 +71,6 @@ namespace planex2d {
         return {gp_Pnt(ToOCC(from)), gp_Dir(ToOCC(along)), gp_Dir(ToOCC(x))};
     }
 
-    // corners a and b in the frame, apart along each of its directions: the box from its corner lowest along them
-    TopoDS_Shape BoxBetween(const AxisSystem &frame, const Vector3 &a, const Vector3 &b) {
-        const Vector3 low{std::min(a.x, b.x), std::min(a.y, b.y), std::min(a.z, b.z)};
-        return BoxSolid(AxesAt(frame, low), std::abs(b.x - a.x), std::abs(b.y - a.y), std::abs(b.z - a.z));
-    }
-
     // a pad's order: bottom, -y, +x, +y, -x, top
     TopoDS_Shape BoxSolid(const gp_Ax2 &a, double l, double w, double h) {
         BRepPrimAPI_MakeBox box(a, l, w, h);

@@ -312,6 +312,30 @@ def test_own_hole_until_a_curved_face_against_occ():
         px3.Hole(own_box(O, 20, 20, 20, "Box.1"), sketch, until=own_sphere.faces[0], offset=1)
 
 
+def test_a_curve_developed_on_a_curved_face_goes_to_netgen_as_a_curve_in_space():
+    cylinder = OWN._Part(M._CylinderSolid(O, Z, X, 5, 30), "C.1")
+    for end in ((0, 3), (10, 5), (6 * math.pi * 5, 9)):
+        helix = px3.Develop(px.Line((0, 0), end, plane=px.Plane(px.YZ, (5, 0, 0))), cylinder.faces(kind="cylinder"), origin=(5, 0, 2))
+        (edge,) = helix.ToOCCShape().edges
+        assert edge.mass == pytest.approx(math.hypot(*end), rel=1e-9)
+        lo, hi = edge.parameter_interval
+        for t in np.linspace(lo, hi, 40):
+            p = edge.Value(t)
+            assert math.hypot(p.x, p.y) == pytest.approx(5, abs=1e-7)
+
+
+def test_an_own_part_is_meshed_and_checked_as_any_part():
+    drilled = own_box(O, 10, 10, 4, "Box.1") - OWN._Part(M._CylinderSolid((5.0, 5.0, 0.0), Z, X, 2, 4), "C.1")
+    drilled.faces.Max(px.z).name = "top"
+    drilled.faces(kind="cylinder")[0].maxh = 0.5
+    assert px.debug.CheckShape(drilled) == px.debug.CheckShape(drilled.ToOCCShape())
+    mesh = px.OCCGeometry(drilled).GenerateMesh(maxh=5)
+    names = [mesh.GetBCName(k) for k in range(len(drilled.faces))]
+    assert names.index("top") == [f.name for f in drilled.faces].index("top")
+    round_face = [f.kind for f in drilled.faces].index("cylinder") + 1
+    assert sum(1 for e in mesh.Elements2D() if mesh.FaceDescriptor(e.index).surfnr == round_face) >= 2 * math.pi * 2 / 0.5
+
+
 def test_own_develop_onto_a_cylinder_and_a_cone_against_occ():
     plane = px.Plane(px.YZ, (5, 0, 0))
     rectangle = px.Move((-2, 3), plane=plane).Rectangle(4, 4)

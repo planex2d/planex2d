@@ -47,6 +47,7 @@ namespace planex2d::ssi {
             double TowardsA() const { return da; }
             double TowardsB() const { return db; }
             RollingBall &Translate(const Vector3 &v);
+            RollingBall &Move(const RigidMotion &g);
             RollingBall &Mirror(const AxisSystem &plane);
             RollingBall &Scale(const Vector3 &p, double s);
             std::optional<CutPoint> CentreNear(const Vector3 &guess, const Vector3 &direction) const;
@@ -91,6 +92,9 @@ namespace planex2d::ssi {
     };
     std::pair<SurfaceMap, double> BallSupportOf(const SurfaceMap &map, double d, const std::vector<BallEnd> &ends = {});
     EdgeBall RollingBallAt(const Shape3d &s, uint32_t edge, double r);
+    // a chamfer's: only the pair of faces and the edge's side count, so a ball no larger than half of what either surface can be moved by. reach: how far beyond
+    // their borders B-spline faces are run on
+    EdgeBall SmallBallAt(const Shape3d &s, uint32_t edge, double reach);
 
     class RollingBallSurface {
         private:
@@ -150,6 +154,7 @@ namespace planex2d::ssi {
             double ThirdAlong(const Vector3 &x, const Vector3 &t) const;
             BBox3 Box() const;
             RollingBallSurface &Translate(const Vector3 &v);
+            RollingBallSurface &Move(const RigidMotion &g);
             RollingBallSurface &Mirror(const AxisSystem &plane);
             RollingBallSurface &Scale(const Vector3 &p, double s);
     };

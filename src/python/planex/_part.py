@@ -46,6 +46,11 @@ _own = px._px3own
 OWN_TYPES = (_own.Shape, _own.SolidView, _own.FaceView, _own.EdgeView, _own.VertexView)
 
 
+def _is_own(x):
+    """a part, an element or a selection of elements on px3's own kernel"""
+    return isinstance(x, OWN_TYPES) or (isinstance(x, Selection) and len(x) > 0 and isinstance(x[0], OWN_TYPES))
+
+
 def _kernel(part):
     """the module of the kernel the part is on: the own for the own px3.Shape, else OCC's"""
     return _own if isinstance(part, _own.Shape) else _m
@@ -731,7 +736,7 @@ def RemoveFaces(part: Any, faces: Any, /, keep: Any = None, *, id: str | None = 
         px3.RemoveFaces(part, part.faces(kind="cylinder"))
         px3.RemoveFaces(part, boss_side, keep=floor)
     """
-    return _m._RemoveFaces(part, faces, [] if keep is None else keep, id)
+    return _kernel(part)._RemoveFaces(part, faces, [] if keep is None else keep, id)
 
 
 
@@ -1050,7 +1055,7 @@ def _profile(kernel, profile, solid, call):
     views = (EdgeView, _own.EdgeView)
     edges = [profile] if isinstance(profile, views) else profile if isinstance(profile, (list, tuple, Selection)) else ()
     if not len(edges) or not all(isinstance(e, views) for e in edges):
-        return _m._Profile(profile, call)
+        return profile if kernel is not _m and _is_own(profile) else _m._Profile(profile, call)
     if kernel is not _m:
         return kernel._EdgesProfile(list(edges), solid, call)
     wire = _chained(list(edges)) if len(edges) > 1 else _m._Wires(edges[0])

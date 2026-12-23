@@ -20,6 +20,39 @@ namespace planex2d {
         Vector3 direction{0.0, 0.0, 1.0};
     };
 
+    // a turn about an axis and a shift: every point and direction of a shape moved by one calculation, so that what lies on
+    // each other still does
+    class RigidMotion {
+        private:
+            Vector3 from, to, axis{0.0, 0.0, 1.0};
+            double cosine = 1.0, sine = 0.0;
+
+        public:
+            static RigidMotion About(const Axis &a, double degrees) {
+                RigidMotion g;
+                g.from = g.to = a.origin;
+                g.axis = Normalized(a.direction);
+                g.cosine = std::cos(Radians(degrees));
+                g.sine = std::sin(Radians(degrees));
+                return g;
+            }
+            // the turn of the quaternion w + v of any length about the origin, then the shift by t: through no angle, whose
+            // cosine and sine would cost digits
+            static RigidMotion Of(double w, const Vector3 &v, const Vector3 &t) {
+                RigidMotion g;
+                g.to = t;
+                const double half = Norm(v), whole = w * w + half * half;
+                if (half > 0.0) {
+                    g.axis = v * (1.0 / half);
+                    g.cosine = (w * w - half * half) / whole;
+                    g.sine = 2.0 * w * half / whole;
+                }
+                return g;
+            }
+            Vector3 Direction(const Vector3 &d) const { return Rotated(d, axis, cosine, sine); }
+            Vector3 Point(const Vector3 &p) const { return to + Direction(p - from); }
+    };
+
     inline std::optional<Vector3> InPlane(const Vector3 &unitNormal, const Vector3 &d) {
         const Vector3 u = d - unitNormal * Dot(d, unitNormal);
         // within 1e-6 rad of the normal the projection would be mostly rounding
@@ -75,13 +108,12 @@ namespace planex2d {
                 return *this;
             }
             AxisSystem &Offset(double d) { return Translate(normal * d); }
-            AxisSystem &Rotate(const Axis &axis, double degrees) {
-                const double rad = Radians(degrees), c = std::cos(rad), s = std::sin(rad);
-                const Vector3 k = Normalized(axis.direction);
-                origin = axis.origin + Rotated(origin - axis.origin, k, c, s);
-                SetDirections(Rotated(normal, k, c, s), Rotated(xDirection, k, c, s));
+            AxisSystem &Move(const RigidMotion &g) {
+                origin = g.Point(origin);
+                SetDirections(g.Direction(normal), g.Direction(xDirection));
                 return *this;
             }
+            AxisSystem &Rotate(const Axis &axis, double degrees) { return Move(RigidMotion::About(axis, degrees)); }
             AxisSystem &Mirror(const AxisSystem &plane) {
                 const Vector3 &m = plane.normal;
                 origin = plane.origin + Mirrored(origin - plane.origin, m);

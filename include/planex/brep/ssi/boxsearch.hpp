@@ -336,6 +336,167 @@ namespace planex2d::ssi {
                         return std::nullopt;
                 return x;
             }
+            // a null vector of m by elimination with full pivoting: the unknown left over last set to 1; none where more than one is left over (a pivot
+            // before the last below 1e-6 of the first)
+            static std::optional<std::vector<double>> NullOf(std::vector<std::vector<double>> m) {
+                const size_t k = m.size();
+                std::vector<size_t> column(k);
+                for (size_t j = 0; j < k; ++j)
+                    column[j] = j;
+                double first = 0.0;
+                for (size_t s = 0; s + 1 < k; ++s) {
+                    size_t p = s, q = s;
+                    for (size_t i = s; i < k; ++i)
+                        for (size_t j = s; j < k; ++j)
+                            if (std::abs(m[i][column[j]]) > std::abs(m[p][column[q]]))
+                                p = i, q = j;
+                    std::swap(m[s], m[p]);
+                    std::swap(column[s], column[q]);
+                    const double pivot = m[s][column[s]];
+                    if (s == 0)
+                        first = std::abs(pivot);
+                    if (!(std::abs(pivot) > 1e-6 * first))
+                        return std::nullopt;
+                    for (size_t i = s + 1; i < k; ++i) {
+                        const double by = m[i][column[s]] / pivot;
+                        for (size_t j = 0; j < k; ++j)
+                            m[i][j] -= by * m[s][j];
+                        m[i][column[s]] = 0.0;
+                    }
+                }
+                std::vector<double> x(k, 0.0);
+                x[column[k - 1]] = 1.0;
+                for (size_t s = k - 1; s-- > 0;) {
+                    double sum = 0.0;
+                    for (size_t j = s + 1; j < k; ++j)
+                        sum += m[s][column[j]] * x[column[j]];
+                    x[column[s]] = -sum / m[s][column[s]];
+                }
+                double length = 0.0;
+                for (const double v : x)
+                    length += v * v;
+                for (double &v : x)
+                    v /= std::sqrt(length);
+                return x;
+            }
+            // the box e about a known double root c (the Jacobian J there of rank n - 1, left and right null vectors l and k) holds no other solution
+            // beyond the ball about c that rounding leaves (returned, in the scaled unknowns). For a solution x = c + d in e, by Taylor with the second
+            // derivatives H over e: J d = -r, r = F(c) + d^T H d / 2; with R the inverse of J + l k^T and a = k.d: d = a k - R r, and l.r = 0:
+            // a^2 (k^T (l.H) k) / 2 bounded by |l.F(c)| and the terms with R r, which are of the third order in d (r's part along l is 0, left out of R r). The bounds on d feed the bounds
+            // on r again, as in `OnlyAbout`; the unknowns scaled to their sizes, the equations to their slopes over e (at c alone
+            // one may vanish: an axis of space along the normal)
+            std::optional<std::vector<double>> OnlyDouble(const Box &e, const std::vector<double> &c) const {
+                std::vector<std::vector<double>> values(n + filters), jacobian(n, std::vector<double>(n));
+                std::vector<std::vector<std::vector<double>>> second(n, std::vector<std::vector<double>>(n, std::vector<double>(n))), loose = second;
+                std::vector<double> t(n), noise(n), f = ValuesAt(c), half(n);
+                for (size_t j = 0; j < n; ++j) {
+                    t[j] = (2.0 * c[j] - e.lo[j] - e.hi[j]) / (e.hi[j] - e.lo[j]);
+                    half[j] = std::max(std::abs(e.lo[j] - c[j]), std::abs(e.hi[j] - c[j])) / scale[j];
+                }
+                for (size_t q = 0; q < n; ++q) {
+                    const Form form = FormOn(q, e, values);
+                    noise[q] = (double)(size_t{1} << n) * 16.0 * std::numeric_limits<double>::epsilon() * MagnitudeSum(form.c.data(), form.c.size());
+                    double row = 0.0;
+                    for (size_t i = 0; i < n; ++i) {
+                        const Form slope = Derived(form, i, e);
+                        jacobian[q][i] = At(slope, t) * scale[i];
+                        row = std::max(row, MagnitudeSum(slope.c.data(), slope.c.size()) * scale[i]);
+                        for (size_t j = 0; j < n; ++j) {
+                            const Range r = RangeOf(Derived(slope, j, e));
+                            second[q][i][j] = r.mid * scale[i] * scale[j];
+                            loose[q][i][j] = r.rad * scale[i] * scale[j];
+                        }
+                    }
+                    if (!(row > 0.0))
+                        return std::nullopt;
+                    f[q] = std::abs(f[q]) / row;
+                    noise[q] = noise[q] / row + f[q];
+                    for (size_t i = 0; i < n; ++i) {
+                        jacobian[q][i] /= row;
+                        for (size_t j = 0; j < n; ++j) {
+                            second[q][i][j] /= row;
+                            loose[q][i][j] /= row;
+                        }
+                    }
+                }
+                std::vector<std::vector<double>> turned(n, std::vector<double>(n));
+                for (size_t i = 0; i < n; ++i)
+                    for (size_t j = 0; j < n; ++j)
+                        turned[i][j] = jacobian[j][i];
+                const std::optional<std::vector<double>> k = NullOf(jacobian), l = NullOf(turned);
+                if (!k || !l)
+                    return std::nullopt;
+                std::vector<std::vector<double>> regular = jacobian;
+                for (size_t i = 0; i < n; ++i)
+                    for (size_t j = 0; j < n; ++j)
+                        regular[i][j] += (*l)[i] * (*k)[j];
+                const std::optional<std::vector<std::vector<double>>> inverse = Inverse(regular);
+                if (!inverse)
+                    return std::nullopt;
+                // l.r = 0: R r = R (r - l (l.r)), the part of r along l kept out of the bound
+                std::vector<std::vector<double>> across = *inverse;
+                for (size_t i = 0; i < n; ++i)
+                    for (size_t q = 0; q < n; ++q)
+                        for (size_t m = 0; m < n; ++m)
+                            across[i][q] -= (*inverse)[i][m] * (*l)[m] * (*l)[q];
+                // l.H, its range; its value along k
+                std::vector<std::vector<double>> bend(n, std::vector<double>(n, 0.0));
+                double along = 0.0, spread = 0.0;
+                for (size_t i = 0; i < n; ++i)
+                    for (size_t j = 0; j < n; ++j) {
+                        double mid = 0.0, rad = 0.0;
+                        for (size_t q = 0; q < n; ++q) {
+                            mid += (*l)[q] * second[q][i][j];
+                            rad += std::abs((*l)[q]) * loose[q][i][j];
+                        }
+                        bend[i][j] = std::abs(mid) + rad;
+                        along += (*k)[i] * (*k)[j] * mid;
+                        spread += std::abs((*k)[i] * (*k)[j]) * rad;
+                    }
+                const double h = std::abs(along) - spread;
+                if (!(h > 0.0))
+                    return std::nullopt;
+                double rest = 0.0;
+                std::vector<double> leak(n, 0.0);
+                for (size_t q = 0; q < n; ++q)
+                    rest += std::abs((*l)[q]) * noise[q];
+                for (size_t i = 0; i < n; ++i)
+                    for (size_t q = 0; q < n; ++q)
+                        leak[i] += (*l)[q] * jacobian[q][i];
+                const auto ball = [&](bool isBent) {
+                    std::vector<double> x = isBent ? half : std::vector<double>(n, 0.0);
+                    for (int round = 0; round < 60; ++round) {
+                        std::vector<double> r = noise, p(n, 0.0);
+                        for (size_t q = 0; q < n && isBent; ++q)
+                            for (size_t i = 0; i < n; ++i)
+                                for (size_t j = 0; j < n; ++j)
+                                    r[q] += 0.5 * (std::abs(second[q][i][j]) + loose[q][i][j]) * x[i] * x[j];
+                        for (size_t i = 0; i < n; ++i)
+                            for (size_t q = 0; q < n; ++q)
+                                p[i] += std::abs(across[i][q]) * r[q];
+                        double s1 = 0.0, s2 = rest;
+                        for (size_t i = 0; i < n; ++i) {
+                            s2 += std::abs(leak[i]) * x[i];
+                            for (size_t j = 0; j < n; ++j) {
+                                s1 += std::abs((*k)[i]) * bend[i][j] * p[j];
+                                s2 += 0.5 * p[i] * bend[i][j] * p[j];
+                            }
+                        }
+                        // a^2 h / 2 <= s2 + a s1
+                        const double a = (s1 + std::sqrt(s1 * s1 + 2.0 * h * s2)) / h;
+                        for (size_t i = 0; i < n; ++i)
+                            x[i] = isBent ? std::min(x[i], a * std::abs((*k)[i]) + p[i]) : a * std::abs((*k)[i]) + p[i];
+                    }
+                    return x;
+                };
+                // the ball has to be a double root's own: the square root of a thousandfold rounding. A larger one is no double root (a simple root's
+                // slope along k leaks into it), and another solution may lie in it
+                const std::vector<double> x = ball(true);
+                for (size_t i = 0; i < n; ++i)
+                    if (!(x[i] <= std::sqrt(1e3 * std::numeric_limits<double>::epsilon())))
+                        return std::nullopt;
+                return x;
+            }
             // the largest box about the corner c, in tenths of the domain's size from a hundredth down, in which `OnlyAbout` holds
             std::optional<Box> CornerBox(const std::vector<double> &c, const std::vector<int> &side) const {
                 for (double r = 1.0; r >= 1e-12; r *= 0.1) {
@@ -471,8 +632,20 @@ namespace planex2d::ssi {
                 out[0].hi[step.by] = out[1].lo[step.by] = step.x[0];
                 return out;
             }
-            // a step taken into found: a solution once (one within a thousandfold rounding of a kept one is it); a halving
-            // counted by the unknown it halves
+            // a box proven to hold one solution only: a solution in a kept one's box, or whose own box holds a kept one, is that one
+            bool IsKept(const Step &step, const Found &found) const {
+                const auto isIn = [&](const std::vector<double> &x, const std::array<std::vector<double>, 2> &b) {
+                    for (size_t j = 0; j < n; ++j)
+                        if (!(b[0][j] <= x[j] && x[j] <= b[1][j]))
+                            return false;
+                    return true;
+                };
+                for (size_t k = 0; k < found.solutions.size(); ++k)
+                    if (isIn(step.x, found.bounds[k]) || isIn(found.solutions[k], step.bounds))
+                        return true;
+                return false;
+            }
+            // a step taken into found: a solution once (`IsKept`); a halving counted by the unknown it halves
             void Take(Step &step, Found &found) const {
                 if (step.kind == Step::Kind::empty)
                     ++found.emptyBy[step.by];
@@ -487,12 +660,7 @@ namespace planex2d::ssi {
                     const Clock::time_point now = Clock::now();
                     Profiler::Get().Record(BoxSearchTimer(step.by == 0 ? 7 : 8), now, now);
                 }
-                else if (step.kind == Step::Kind::solution && std::none_of(found.solutions.begin(), found.solutions.end(), [&](const std::vector<double> &y) {
-                             for (size_t j = 0; j < n; ++j)
-                                 if (std::abs(step.x[j] - y[j]) > 1e3 * std::numeric_limits<double>::epsilon() * scale[j])
-                                     return false;
-                             return true;
-                         })) {
+                else if (step.kind == Step::Kind::solution && !IsKept(step, found)) {
                     found.solutions.push_back(std::move(step.x));
                     found.bounds.push_back(std::move(step.bounds));
                 }
@@ -527,6 +695,27 @@ namespace planex2d::ssi {
                 return e.has_value();
             }
 
+            // a known double root at c: the largest box about it, halved from the whole one down, in which `OnlyDouble` holds, left out of the search; true
+            // where one was
+            bool ExcludeDouble(const std::vector<double> &c) {
+                for (double r = 1.0; r >= 1e-6; r *= 0.5) {
+                    Box e = whole;
+                    bool isIn = true;
+                    for (size_t j = 0; j < n; ++j) {
+                        const double reach = r * (whole.hi[j] - whole.lo[j]), slack = 1e3 * std::numeric_limits<double>::epsilon() * scale[j];
+                        isIn = isIn && c[j] >= whole.lo[j] - slack && c[j] <= whole.hi[j] + slack;
+                        e.lo[j] = std::max(whole.lo[j] - 0.125 * (whole.hi[j] - whole.lo[j]), c[j] - reach);
+                        e.hi[j] = std::min(whole.hi[j] + 0.125 * (whole.hi[j] - whole.lo[j]), c[j] + reach);
+                    }
+                    if (!isIn)
+                        return false;
+                    if (OnlyDouble(e, c)) {
+                        excluded.push_back(std::move(e));
+                        return true;
+                    }
+                }
+                return false;
+            }
             // the boxes one after another, the last pushed first; "box search boxes" counts them
             Found Solutions(size_t budget) const {
                 Region timed(BoxSearchTimer(0));

@@ -170,20 +170,25 @@ namespace planex2d {
             return edge3d ? Linked(std::move(e), *edge3d) : e;
         }
 
-        // the faces in their shells' order, the edges and vertices in the order the faces' loops meet them: an edge's
+        // a primitive's half profile turned about the frame's normal from its x direction: x from the axis, y along it
+        Shape3d Turned(const std::vector<Edge> &half, const AxisSystem &frame, double degrees, const char *call) {
+            return RevolvedSolid(Domain(half), AxisSystem(frame.Origin(), frame.YDirection() * -1.0, frame.XDirection()), Vertex{0.0, 0.0}, Vertex{0.0, 1.0}, degrees, false,
+                                 call);
+        }
+
+        std::vector<Edge> Polygon(const std::vector<Vertex> &corners) {
+            std::vector<Edge> out;
+            for (size_t k = 0; k < corners.size(); ++k)
+                out.push_back(Line(corners[k], corners[(k + 1) % corners.size()]));
+            return out;
+        }
+
+        // the faces in the order given, the edges and vertices in the order the faces' loops meet them: an edge's
         // start before its end, a picture of no edge (a pole) at the vertex its loop is at, as the export to OCC lists them;
         // a vertex on no edge goes
-        Shape3d InTraversalOrder(const Shape3d &s) {
+        Shape3d InFaceOrder(const Shape3d &s, const std::vector<uint32_t> &order) {
             Shape3d out;
             std::vector<std::optional<uint32_t>> edgeTo(s.Edges().size()), vertexTo(s.Vertices().size());
-            std::vector<bool> isListed(s.Faces().size());
-            std::vector<uint32_t> order;
-            for (const Shell3d &shell : s.Shells())
-                for (const OrientedFace &o : shell.faces)
-                    if (!isListed[o.face]) {
-                        isListed[o.face] = true;
-                        order.push_back(o.face);
-                    }
             const auto vertex = [&](uint32_t v) {
                 if (!vertexTo[v]) {
                     vertexTo[v] = out.AddVertex(s.Vertices()[v].point);
@@ -238,6 +243,19 @@ namespace planex2d {
             for (const Solid3d &solid : s.Solids())
                 out.AddSolid(solid);
             return out;
+        }
+
+        // the faces in their shells' order
+        Shape3d InTraversalOrder(const Shape3d &s) {
+            std::vector<bool> isListed(s.Faces().size());
+            std::vector<uint32_t> order;
+            for (const Shell3d &shell : s.Shells())
+                for (const OrientedFace &o : shell.faces)
+                    if (!isListed[o.face]) {
+                        isListed[o.face] = true;
+                        order.push_back(o.face);
+                    }
+            return InFaceOrder(s, order);
         }
 
         // a profile edge's 3D edges at the turn's start and end (one edge for a full turn); the turning circles of its
@@ -304,7 +322,8 @@ namespace planex2d {
                                  isOpeningUp || isFull ? frame.XDirection() : frame.InPlaneDirection(turn));
             const double s0 = r0 / sine, s1 = r1 / sine, w = turn * sine;
             const Vertex around{std::cos(w), -std::sin(w)};
-            return {ConeMap{tip, halfAngle},
+            // the window about the face's own angles, 0 to the turn: its flat ends within it, not on its border
+            return {ConeMap{tip, halfAngle, 0.5 * turn},
                     Domain(Sector(s0, s1, around, isOpeningUp ? l.atZero : l.atTurn, isOpeningUp ? l.atTurn : l.atZero, l.fromCircle, l.toCircle,
                                   !isFull && (s1 > s0) == isOpeningUp)),
                     (z1 > z0) == isMirrored};
@@ -618,7 +637,14 @@ namespace planex2d {
             // as far as its cone's sector picture can: in a full turn the sector's 2 pi sin(halfAngle) must stay short of a
             // whole turn; its slant lengths (r0 + r1) / sin(halfAngle) round by more than a cylinder misses
             const double dr = std::abs(r1 - r0), dz = std::abs(z1 - z0), halfAngle = std::atan(dr / dz), sine = std::sin(halfAngle);
-            if (isFlat.value_or(dz <= Tol(std::abs(z0) + std::abs(z1)) || (isFull && 1.0 - sine <= Tol(1.0)))) {
+            const bool isDisc = isFlat.value_or(dz <= Tol(std::abs(z0) + std::abs(z1)) || (isFull && 1.0 - sine <= Tol(1.0)));
+            const bool isRound = isTube.value_or(dr <= Tol((r0 + r1) / sine));
+            // the plane or the cylinder would lie farther from the line than a shape may lie off itself
+            if (isDisc ? dz > ssi::fitTolerance : isRound && dr > ssi::fitTolerance)
+                throw std::invalid_argument(call + ": the line from " + PointText(e.Start()) + " to " + PointText(e.End()) + " is so nearly " + (isDisc ? "square to" : "parallel to") +
+                                            " the axis (" + NumberText(isDisc ? dz : dr) + " off over its length) that its cone cannot be held yet; draw it exactly " +
+                                            (isDisc ? "square" : "parallel") + ", or farther off");
+            if (isDisc) {
                 const Links l = LinksOf(edge, k, next, false);
                 std::vector<Edge> pictures;
                 if (isFull) {
@@ -647,7 +673,7 @@ namespace planex2d {
                 AddFace(PlaneMap{Level(z0)}, Domain(pictures), (r1 > r0) != isMirrored);
                 return;
             }
-            Side side = TurnedSide(frame, r0, z0, r1, z1, turn, isFull, isMirrored, LinksOf(edge, k, next, true), isTube.value_or(dr <= Tol((r0 + r1) / sine)));
+            Side side = TurnedSide(frame, r0, z0, r1, z1, turn, isFull, isMirrored, LinksOf(edge, k, next, true), isRound);
             AddFace(std::move(side.map), std::move(side.domain), side.isReversed);
         }
 
@@ -703,7 +729,8 @@ namespace planex2d {
             AddFace(std::move(map), std::move(domain), isMirrored);
         }
 
-        // start: the curve at the turn's start, end its poles at the turn's end, places each pole's place about the axis
+        // start: the curve at the turn's start, end its poles at the turn's end, places each pole's place about the axis; a
+        // curve closed off the axis closes the surface along V, its first row the seam both sides share
         BSplineMap Revolution::NetOf(const Curve<double, Vector3> &c, const std::vector<Vector3> &end, const std::vector<Place> &places) const {
             const size_t arcs = isFull ? 4 : (size_t)std::ceil(2.0 * turn / std::numbers::pi), rows = 2 * arcs + 1;
             const double half = 0.5 * turn / (double)arcs, middle = std::cos(half);
@@ -726,7 +753,8 @@ namespace planex2d {
                     weights.push_back((isMiddle ? middle : 1.0) * (c.weights.empty() ? 1.0 : c.weights[j]));
                 }
             }
-            return BSplineMap(2, c.degree, std::move(uKnots), c.knots, std::move(poles), std::move(weights), isFull, false);
+            const bool isClosed = c.poles.front() == c.poles.back() && (c.weights.empty() || c.weights.front() == c.weights.back()) && places.front().r > 0.0;
+            return BSplineMap(2, c.degree, std::move(uKnots), c.knots, std::move(poles), std::move(weights), isFull, isClosed);
         }
 
         void Revolution::AddInSpace(const Curve<double, Vector3> &c, const Properties &props, bool isSquare) {
@@ -839,9 +867,10 @@ namespace planex2d {
                 std::rotate(shell.faces.begin(), shell.faces.end() - 1, shell.faces.end());
                 AddFace(PlaneMap{turned}, Domain(turnCap), !isMirrored);
             }
-            Solid3d solid{{{shape.AddShell(std::move(shell)), false}}};
-            solid.props = SolidProps(given);
-            shape.AddSolid(std::move(solid));
+            // in a full turn no cap joins a hole's faces to the others: a tunnel, a shell of its own
+            shape.AddShell(std::move(shell));
+            shape.Assemble();
+            shape.SetSolidProps(0, SolidProps(given));
             return InTraversalOrder(shape);
         }
 
@@ -1386,7 +1415,7 @@ namespace planex2d {
         // the start cap used against its loop, the end cap along it: turned all the other way where that encloses a
         // negative volume
         Shape3d Ruling::Solid(const Properties &given) && {
-            if (shell.SignedVolume(shape) < 0.0)
+            if (!shell.IsFacingOut(shape))
                 for (OrientedFace &o : shell.faces)
                     o.isReversed = !o.isReversed;
             Solid3d solid{{{shape.AddShell(std::move(shell)), false}}};
@@ -3054,9 +3083,11 @@ namespace planex2d {
     }
 
     // px3's cylinder: a pad's of a circle, its side's loop from the top circle
-    Shape3d CylinderSolid(const AxisSystem &base, double radius, double height) {
+    Shape3d CylinderSolid(const AxisSystem &base, double radius, double height, double degrees) {
         if (!(radius > 0.0 && height > 0.0))
             throw std::invalid_argument("CylinderSolid: the radius and the height must be positive");
+        if (degrees < 360.0)
+            return Turned(Polygon({{0.0, 0.0}, {radius, 0.0}, {radius, height}, {0.0, height}}), base, degrees, "CylinderSolid");
         const AxisSystem top(base.Origin() + base.Normal() * height, base.Normal(), base.XDirection());
         const Circle c({0.0, 0.0}, radius);
         Shape3d shape;
@@ -3074,9 +3105,13 @@ namespace planex2d {
 
     // its (u, v) a rectangle: the two poles whole lines, the seam at both ends of the turn; counterclockwise from the
     // north pole
-    Shape3d SphereSolid(const AxisSystem &frame, double radius) {
+    Shape3d SphereSolid(const AxisSystem &frame, double radius, double degrees) {
         if (!(radius > 0.0))
             throw std::invalid_argument("SphereSolid: the radius must be positive");
+        if (degrees < 360.0) {
+            const Vertex south{0.0, -radius}, north{0.0, radius};
+            return Turned({Arc(south, north, {0.0, 0.0}, true), Line(north, south)}, frame, degrees, "SphereSolid");
+        }
         const SphereMap map{frame, radius};
         const double turn = 2.0 * std::numbers::pi * radius, pole = 0.5 * std::numbers::pi * radius;
         const Line seam({0.0, -pole}, {0.0, pole});
@@ -3095,9 +3130,18 @@ namespace planex2d {
     // angle) clockwise; the map's own normal runs from the apex towards the wider circle. A radius 0 is the apex: a
     // vertex the sector runs into, no circle and no cap there. Bottom, side, top; the side from the top circle, from the
     // tip where the top is one, as px3's (OCC's) loop starts at the tip's degenerated edge
-    Shape3d ConeSolid(const AxisSystem &base, double baseRadius, double topRadius, double height) {
+    Shape3d ConeSolid(const AxisSystem &base, double baseRadius, double topRadius, double height, double degrees) {
         if (!(baseRadius >= 0.0 && topRadius >= 0.0 && height > 0.0) || baseRadius == topRadius)
             throw std::invalid_argument("ConeSolid: two different radii, neither negative, and a positive height");
+        if (degrees < 360.0) {
+            std::vector<Vertex> half{{0.0, 0.0}};
+            if (baseRadius > 0.0)
+                half.push_back({baseRadius, 0.0});
+            if (topRadius > 0.0)
+                half.push_back({topRadius, height});
+            half.push_back({0.0, height});
+            return Turned(Polygon(half), base, degrees, "ConeSolid");
+        }
         const double slope = std::abs(baseRadius - topRadius) / height, halfAngle = std::atan(slope), sine = std::sin(halfAngle);
         const AxisSystem top(base.Origin() + base.Normal() * height, base.Normal(), base.XDirection());
         const AxisSystem apex = baseRadius > topRadius ? AxisSystem(base.Origin() + base.Normal() * (baseRadius / slope), base.Normal() * -1.0, base.XDirection())
@@ -3126,6 +3170,23 @@ namespace planex2d {
             shell.faces.push_back({shape.AddFace(Face3d(PlaneMap{top}, Domain({Linked(Circle({0.0, 0.0}, topRadius), *e1)}))), false});
         shape.AddSolid(Solid3d{{{shape.AddShell(std::move(shell)), false}}});
         return InTraversalOrder(shape);
+    }
+
+    Shape3d TorusSolid(const AxisSystem &frame, double radius, double tubeRadius, double degrees) {
+        if (!(tubeRadius > 0.0 && radius > tubeRadius))
+            throw std::invalid_argument("TorusSolid: the tube's radius must be positive and below the torus's");
+        return Turned({Circle({radius, 0.0}, tubeRadius)}, frame, degrees, "TorusSolid");
+    }
+
+    // the -y side extruded against its normal; its faces in a box's order: bottom, -y, +x, +y, -x, top
+    Shape3d WedgeSolid(const AxisSystem &corner, double l, double w, double h, double topLength) {
+        if (!(l > 0.0 && w > 0.0 && h > 0.0 && topLength >= 0.0))
+            throw std::invalid_argument("WedgeSolid: the three sizes must be positive, the top's length at least 0");
+        std::vector<Vertex> side{{0.0, 0.0}, {l, 0.0}, {topLength, h}};
+        if (topLength > 0.0)
+            side.push_back({0.0, h});
+        const Shape3d s = ExtrudedSolid(Domain(Polygon(side)), AxisSystem(corner.Origin(), corner.YDirection() * -1.0, corner.XDirection()), -w);
+        return InFaceOrder(s, topLength > 0.0 ? std::vector<uint32_t>{1, 0, 2, 5, 4, 3} : std::vector<uint32_t>{1, 0, 2, 4, 3});
     }
 
     Shape3d RevolvedSolid(const Face &profile, const AxisSystem &plane, const Vertex &axisPoint, const Vertex &axisDirection, double degrees, bool carriesProps,
@@ -3552,6 +3613,14 @@ namespace planex2d {
             return turned < forward;
         }
 
+        template <class T>
+        Vector3 MiddleOf(const T &w) {
+            Vector3 sum{};
+            for (int k = 0; k < 64; ++k)
+                sum = sum + PointOnWire(w, (double)k / 64.0);
+            return sum * (1.0 / 64.0);
+        }
+
         // the second closed curve started where it meets the first's start: at its vertex nearest to it when both have as
         // many edges, else at its point in the same direction from its middle (the mean of 64 points along it) as the first's start from the first's;
         // a start inside a spline is not built: there the vertex nearest to that direction. Vertex by vertex (LoftCoupling::Vertices) no edge is cut
@@ -3571,14 +3640,8 @@ namespace planex2d {
                 const Vertex q = second.Axes().ToHV(start) - c->Center();
                 return StartedAt(second, second.Axes().ToXYZ(c->Center() + q * (c->Radius() / Norm(q))), "the second curve", call);
             }
-            const auto middleOf = [](const Wire &w) {
-                Vector3 sum{};
-                for (int k = 0; k < 64; ++k)
-                    sum = sum + PointOnWire(w, (double)k / 64.0);
-                return sum * (1.0 / 64.0);
-            };
-            const Vector3 middle = middleOf(second);
-            const Vertex c = second.Axes().ToHV(middle), d = second.Axes().ToHV(middle + start - middleOf(first)) - c;
+            const Vector3 middle = MiddleOf(second);
+            const Vertex c = second.Axes().ToHV(middle), d = second.Axes().ToHV(middle + start - MiddleOf(first)) - c;
             double reach = 0.0;
             for (const Edge &e : b)
                 reach = std::max({reach, Norm(StartOf(e) - c), Norm(MidPointOf(e) - c)});
@@ -3602,6 +3665,20 @@ namespace planex2d {
                     nearest = *std::max_element(hits.begin(), hits.end(), [&](const Vertex &p, const Vertex &q) { return Norm(p - c) < Norm(q - c); });
             }
             return StartedAt(second, second.Axes().ToXYZ(nearest), "the second curve", call);
+        }
+
+        // in space at a vertex: the one nearest the first's start where both have as many pieces, else the one in the
+        // same direction from its middle
+        Chain3 StartedNear(const Chain3 &first, Chain3 second, LoftCoupling coupling) {
+            const bool isPaired = first.pieces.size() == second.pieces.size();
+            if (coupling == LoftCoupling::Vertices && !isPaired)
+                return second;
+            const Vector3 start = first.pieces.front().poles.front(), along = Normalized(start - MiddleOf(first)), middle = MiddleOf(second);
+            const auto away = [&](const Curve<double, Vector3> &c) {
+                return isPaired ? Norm(c.poles.front() - start) : -Dot(Normalized(c.poles.front() - middle), along);
+            };
+            std::rotate(second.pieces.begin(), std::ranges::min_element(second.pieces, {}, away), second.pieces.end());
+            return second;
         }
 
     }
@@ -3794,6 +3871,8 @@ namespace planex2d {
                     for (const Edge &e : std::get<Wire>(sides[k].curve).Edges())
                         c[k].pieces.push_back(NurbsOf(e, std::get<Wire>(sides[k].curve).Axes()));
             }
+            if (c[0].IsClosed())
+                c[1] = StartedNear(c[0], std::move(c[1]), coupling);
             if (sides[0].reverse || sides[1].reverse) {
                 for (size_t k = 0; k < 2; ++k)
                     if (sides[k].reverse.value_or(false)) {

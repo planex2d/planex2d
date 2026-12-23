@@ -55,6 +55,8 @@ namespace planex2d {
             std::optional<Border> BorderAt(const ssi::CutPoint &e, size_t side) const;
             // the border's point opposite a point of the edge
             std::optional<Vector3> PointOpposite(const Vector3 &p, size_t side) const;
+            // whether p lies farther from the edge, across it, than the border on its side
+            bool IsPast(const Vector3 &p, size_t side) const { return Norm(p - EdgeOpposite(p, GuideParam(p)).x) > lengths[side]; }
             // the border's point s further along the edge than its point p
             Vector3 Further(const Vector3 &p, size_t side, double s) const;
             // the first point where the border, walked from the edge's middle past its start (isStart) or its end, meets the

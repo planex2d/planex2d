@@ -28,6 +28,8 @@ namespace planex2d {
         BBox3 Box(const Shape3d &shape) const;
         // by the flags
         double SignedVolume(const Shape3d &shape) const;
+        // the sign of SignedVolume: from rough integrals, the full ones only where their errors leave it open
+        bool IsFacingOut(const Shape3d &shape) const;
         std::optional<double> Volume(const Shape3d &shape) const;
     };
 
@@ -43,7 +45,8 @@ namespace planex2d {
         std::vector<OrientedShell> shells;
         Properties props;
 
-        std::optional<uint32_t> Outer(const Shape3d &shape) const;
+        // volumes: each shell's signed one, in their order
+        std::optional<uint32_t> Outer(const Shape3d &shape, std::vector<double> volumes) const;
         // each shell facing out of the material
         std::vector<Shell3d> Boundary(const Shape3d &shape) const;
         std::optional<double> Volume(const Shape3d &shape) const;

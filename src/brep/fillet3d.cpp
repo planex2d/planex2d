@@ -22,7 +22,11 @@
 #include <vector>
 
 #include "planex/brep/boolean3d.hpp"
+#include "planex/brep/cornerdome.hpp"
+#include "planex/brep/cornerfaces.hpp"
+#include "planex/brep/drawncurves.hpp"
 #include "planex/brep/edgechamfer.hpp"
+#include "planex/brep/facecurvature.hpp"
 #include "planex/brep/fittedmaps.hpp"
 #include "planex/brep/g2section.hpp"
 #include "planex/brep/plainkind.hpp"
@@ -30,6 +34,7 @@
 #include "planex/brep/rollingballmap.hpp"
 #include "planex/brep/setbackpatch.hpp"
 #include "planex/brep/solids3d.hpp"
+#include "planex/boolean/boolean.hpp"
 #include "planex/boolean/cut.hpp"
 #include "planex/brep/shape3dbuilder.hpp"
 #include "planex/brep/ssi/chebyshev.hpp"
@@ -148,52 +153,6 @@ namespace planex2d {
             throw std::invalid_argument("Fillet: edge " + s.EdgeText(edge) + " has no picture on face " + std::to_string(face));
         }
 
-        // a picture that runs over the face's seam (an edge the face holds twice, its two pictures a turn apart): cut there, each piece in the
-        // copy the face holds. A cone's seam turns its picture: left as it is
-        std::vector<Edge> OverSeams(const Face3d &f, const Edge &picture) {
-            std::vector<Vertex> turns;
-            for (const Affine2 &g : Seams(f.Map()))
-                if (g.m == std::array<double, 4>{1.0, 0.0, 0.0, 1.0})
-                    turns.insert(turns.end(), {g.t, g.t * -1.0});
-            if (turns.empty())
-                return {picture};
-            std::map<uint32_t, std::vector<const Edge *>> pictures;
-            for (const Edge &e : f.Domain().Edges().Edges())
-                if (const Properties &p = PropsOf(e); p && p->edge3d)
-                    pictures[*p->edge3d].push_back(&e);
-            const Vertex start = StartOf(picture), end = EndOf(picture);
-            std::vector<Vertex> crossings;
-            for (const auto &[link, held] : pictures)
-                for (const Edge *seam : held) {
-                    if (held.size() != 2)
-                        continue;
-                    const double tol = Tol(std::max(LengthScaleOf(picture), LengthScaleOf(*seam)));
-                    std::visit([&](const auto &a) {
-                        std::visit([&](const auto &b) {
-                            ForEachPart(a, [&](const auto &pa) {
-                                ForEachPart(b, [&](const auto &pb) {
-                                    for (const Vertex &x : CommonPoints(pa, pb, tol))
-                                        if (Norm(x - start) > 2.0 * ssi::fitTolerance && Norm(x - end) > 2.0 * ssi::fitTolerance)
-                                            crossings.push_back(x);
-                                });
-                            });
-                        }, *seam);
-                    }, picture);
-                }
-            std::vector<Edge> pieces = crossings.empty() ? std::vector<Edge>{picture} : Pieces(picture, crossings);
-            for (Edge &piece : pieces) {
-                const Vertex middle = ExactPointAtFraction(piece, 0.5);
-                if (f.LocateAt(middle) != Where::Outside)
-                    continue;
-                for (const Vertex &turn : turns)
-                    if (f.LocateAt(middle + turn) != Where::Outside) {
-                        std::visit([&](auto &c) { c.Translate(turn); }, piece);
-                        break;
-                    }
-            }
-            return pieces;
-        }
-
         enum class Along { Before, On, Beyond };
 
         // p lies on the edge's curve or its run on by construction; the picture's nearest point is one of its ends, to rounding, only off the edge
@@ -212,15 +171,11 @@ namespace planex2d {
             return Along::On;
         }
 
-        // the contact line only touches the surface of the face beyond `seam`: the crossing is taken between the pictures
-        template <class ContactKind>
-        std::optional<Vector3> SeamCrossing(const Shape3d &s, uint32_t on, uint32_t seam, const ContactKind &line, const Vector3 &before, const Vector3 &beyond) {
+        // the last crossing of a line drawn on a face with one of its edges, taken between the pictures
+        std::optional<Vector3> CrossingWith(const Shape3d &s, uint32_t on, const Edge &picture, uint32_t edge) {
             const Face3d &f = s.Faces()[on];
-            const std::optional<Edge> picture = line.PictureOn(f, line.PointOpposite(before), line.PointOpposite(beyond));
-            if (!picture)
-                return std::nullopt;
-            const Edge &other = PictureOf(s, on, seam);
-            const double tol = Tol(std::max(LengthScaleOf(*picture), LengthScaleOf(other)));
+            const Edge &other = PictureOf(s, on, edge);
+            const double tol = Tol(std::max(LengthScaleOf(picture), LengthScaleOf(other)));
             std::optional<Vertex> found;
             std::visit([&](const auto &a) {
                 std::visit([&](const auto &b) {
@@ -231,16 +186,16 @@ namespace planex2d {
                         });
                     });
                 }, other);
-            }, *picture);
+            }, picture);
             if (!found)
                 return std::nullopt;
             // the crossing of the two courses' arcs, put on the exact curves: where their tangent lines at the point's feet meet, four times
             Vertex x = *found;
-            const double h = 1e-3 * std::max(LengthScaleOf(*picture), LengthScaleOf(other));
+            const double h = 1e-3 * std::max(LengthScaleOf(picture), LengthScaleOf(other));
             for (int k = 0; k < 4; ++k) {
                 std::array<Vertex, 2> foot, along;
                 for (size_t c = 0; c < 2; ++c) {
-                    const Edge &curve = c == 0 ? *picture : other;
+                    const Edge &curve = c == 0 ? picture : other;
                     foot[c] = ExactNearestOn(curve, x);
                     const Vertex dx = ExactNearestOn(curve, foot[c] + Vertex{h, 0.0}) - foot[c], dy = ExactNearestOn(curve, foot[c] + Vertex{0.0, h}) - foot[c];
                     along[c] = Norm(dx) > Norm(dy) ? dx : dy;
@@ -251,6 +206,13 @@ namespace planex2d {
                 x = foot[0] + along[0] * (Cross(foot[1] - foot[0], along[1]) / det);
             }
             return ToXYZ(f.Map(), x);
+        }
+
+        // the contact line only touches the surface of the face beyond `seam`: the crossing is taken between the pictures
+        template <class ContactKind>
+        std::optional<Vector3> SeamCrossing(const Shape3d &s, uint32_t on, uint32_t seam, const ContactKind &line, const Vector3 &before, const Vector3 &beyond) {
+            const std::optional<Edge> picture = line.PictureOn(s.Faces()[on], line.PointOpposite(before), line.PointOpposite(beyond));
+            return picture ? CrossingWith(s, on, *picture, seam) : std::nullopt;
         }
 
 
@@ -268,27 +230,71 @@ namespace planex2d {
             }, e.curve);
         }
 
-        // the edge's faces touch along it: the three surfaces meet in no transversal point, so a sign change in 64 steps,
-        // bisected to the last bit
-        std::optional<Vector3> RootAlong(const Shape3d &s, uint32_t edge, uint32_t v, const SurfaceMap &map) {
+        // the edge's faces touch along it: the three surfaces meet in no transversal point, so the place where the edge, from its end v on, or run back beyond v by up
+        // to reach, meets the surface first. A line or a round and a surface of the plain kinds: all roots of a polynomial. Else a sign change, in steps that begin at
+        // a 64th of reach and grow by a tenth, bisected to the last bit
+        std::optional<Vector3> RootFrom(const Shape3d &s, uint32_t edge, uint32_t v, const SurfaceMap &map, bool isBack, double reach) {
             const Edge3d &e = s.Edges()[edge];
-            const double from = e.start == v ? 0.0 : 1.0, step = e.start == v ? 1.0 / 64.0 : -1.0 / 64.0;
-            const auto isOutside = [&](double t) { return ssi::EquationNear(map, OnCurve(e, t)).value > 0.0; };
-            const bool fromOutside = isOutside(from);
-            double a = from, b = from;
-            for (int k = 1; k <= 64 && isOutside(b) == fromOutside; ++k) {
-                a = b;
-                b = from + step * (double)k;
-            }
-            if (isOutside(b) == fromOutside)
+            const std::optional<Round3d> round = e.Round();
+            const double length = e.Length(), way = (e.start == v) == isBack ? -1.0 : 1.0, from = e.start == v ? 0.0 : 1.0;
+            const bool isPlain = e.IsLine() || round;
+            if (isBack && !isPlain)
                 return std::nullopt;
-            for (int k = 0; k < 64; ++k) {
-                const double m = 0.5 * (a + b);
-                if (m == a || m == b)
-                    break;
-                (isOutside(m) == fromOutside ? a : b) = m;
+            // at the distance d from v
+            const Vector3 first = e.PointAtFraction(0.0), last = e.PointAtFraction(1.0);
+            const auto pointAt = [&](double d) {
+                const double t = from + way * d / length;
+                if (!isPlain)
+                    return OnCurve(e, t);
+                if (!round)
+                    return first + (last - first) * t;
+                const double angle = round->sweep * t;
+                return round->center + (round->u * std::cos(angle) + Cross(round->axis, round->u) * std::sin(angle)) * round->radius;
+            };
+            const double far = isBack ? (round ? std::min(reach, 0.5 * std::numbers::pi * round->radius) : reach) : length;
+            if (isPlain && (std::holds_alternative<PlaneMap>(map) || std::holds_alternative<CylinderMap>(map) || std::holds_alternative<ConeMap>(map) || std::holds_alternative<SphereMap>(map) ||
+                            std::holds_alternative<TorusMap>(map))) {
+                const size_t degree = ssi::DegreeOf(map), pieces = round ? (size_t)std::ceil(far / (0.5 * std::numbers::pi * round->radius) - 1e-12) : 1;
+                for (size_t k = 0; k < std::max(pieces, (size_t)1); ++k) {
+                    const double middle = far * ((double)k + 0.5) / (double)pieces, half = 0.5 * far / (double)pieces;
+                    // a round by the tangent of a quarter of its angle: rational, times its denominator to the surface's degree
+                    const double h = round ? std::tan(0.5 * half / round->radius) : 0.0;
+                    const auto distanceAt = [&](double x) { return round ? middle + 2.0 * std::atan(h * x) * round->radius : middle + half * x; };
+                    std::vector<double> values;
+                    for (size_t j = 0; j <= 16; ++j) {
+                        const double x = std::cos(std::numbers::pi * (double)j / 16.0);
+                        values.push_back(ssi::ImplicitOf(map, pointAt(distanceAt(x))).value * std::pow(1.0 + h * h * x * x, (double)degree));
+                    }
+                    std::vector<double> roots = ssi::ChebyshevRoots(ssi::ChebyshevOf(values));
+                    std::ranges::sort(roots);
+                    for (const double x : roots) {
+                        double d = distanceAt(x);
+                        for (int step = 0; step < 4; ++step) {
+                            const ssi::Implicit f = ssi::ImplicitOf(map, pointAt(d));
+                            const double near = 1e-6 * far, slope = Dot(f.gradient, pointAt(d + near) - pointAt(d - near)) / (2.0 * near);
+                            if (slope == 0.0 || !(std::abs(f.value / slope) < half))
+                                break;
+                            d -= f.value / slope;
+                        }
+                        if (d > 0.0 && d <= far)
+                            return pointAt(d);
+                    }
+                }
+                return std::nullopt;
             }
-            return OnCurve(e, 0.5 * (a + b));
+            const auto isOutside = [&](double d) { return ssi::EquationNear(map, pointAt(d)).value > 0.0; };
+            const bool fromOutside = isOutside(0.0);
+            double a = 0.0;
+            for (double step = std::min(reach, far) / 64.0; a < far; step *= 1.1) {
+                double b = std::min(a + step, far);
+                if (isOutside(b) != fromOutside) {
+                    for (double m = 0.5 * (a + b); m != a && m != b; m = 0.5 * (a + b))
+                        (isOutside(m) == fromOutside ? a : b) = m;
+                    return pointAt(b);
+                }
+                a = b;
+            }
+            return std::nullopt;
         }
 
         std::optional<uint32_t> VertexAt(const Shape3d &s, const Vector3 &p) {
@@ -389,12 +395,14 @@ namespace planex2d {
             return chain;
         }
 
-        // isFlipped: the stretch's first surface continues the chain's first stretch's second one
+        // isFlipped: the stretch's first surface continues the chain's first stretch's second one; domeAfter: the arc between it and the next one round the chain
+        // that leaves the ball no room (`CornerDome`)
         struct Stretch {
             uint32_t edge = 0;
             ssi::EdgeBall at;
             Chain chain;
             bool isFlipped = false;
+            std::optional<uint32_t> domeAfter;
         };
 
         Chain Reversed(Chain c) {
@@ -404,9 +412,102 @@ namespace planex2d {
             return c;
         }
 
+        // its two faces run on into each other, asked at a quarter, half and three quarters: an edge tangent at one place only is a corner beside it
+        bool IsSmoothJoint(const Shape3d &s, uint32_t edge) {
+            const Edge3d &joint = s.Edges()[edge];
+            if (joint.faces.size() != 2 || joint.faces[0] == joint.faces[1])
+                return false;
+            const Face3d &a = s.Faces()[joint.faces[0]], &b = s.Faces()[joint.faces[1]];
+            const double turn = s.IsTurned(joint.faces[0]) == s.IsTurned(joint.faces[1]) ? 1.0 : -1.0;
+            return std::ranges::all_of(std::array{0.25, 0.5, 0.75}, [&](double t) {
+                const Vector3 p = OnCurve(joint, t);
+                return IsTouchAt(a.Map(), b.Map(), p) && Dot(a.NormalAt(a.UVOf(p)), b.NormalAt(b.UVOf(p))) * turn > 0.0;
+            });
+        }
+
+        // the face beyond the joint bends to the ball's side of the surface of the face on run on, by a point an eighth of the ball beyond it: there the ball touches it
+        // first. One that bends away is a feature that keeps its material
+        bool IsTowardsBall(const Shape3d &s, uint32_t joint, uint32_t on, const Vector3 &at, const ssi::RollingBall &ball, const Vector3 &along, double r) {
+            const Edge3d &e = s.Edges()[joint];
+            const Face3d &own = s.Faces()[on], &beyond = s.Faces()[e.faces[0] == on ? e.faces[1] : e.faces[0]];
+            const std::optional<ssi::CutPoint> centre = ball.CentreNear(at, along);
+            if (!centre)
+                return false;
+            Vector3 out = Normalized(Cross(own.NormalAt(own.UVOf(at)), e.TangentAtFraction(e.NearestFraction(at)))) * (0.125 * r);
+            if (own.Locate(at + out) != Where::Outside)
+                out = out * -1.0;
+            const Vector3 p = at + out;
+            return Dot(ToXYZ(beyond.Map(), ToUV(beyond.Map(), p)) - ToXYZ(own.Map(), ToUV(own.Map(), p)), centre->x - at) > ssi::PointRounding(Norm(at)) * Norm(centre->x - at);
+        }
+
+        // the point where a line drawn on a face leaves it over one of the face's edges: a stretch of the line between two points it shares with the edge, or with an end of its
+        // own, lies outside the face. A line that only touches the edge has none, nor one that ends on it
+        std::optional<Vector3> LeavesOver(const Shape3d &s, uint32_t on, const Edge &picture, uint32_t edge) {
+            const Face3d &f = s.Faces()[on];
+            const Edge &other = PictureOf(s, on, edge);
+            const double tol = Tol(std::max(LengthScaleOf(picture), LengthScaleOf(other)));
+            std::vector<Vertex> shared;
+            std::visit([&](const auto &a) {
+                std::visit([&](const auto &b) {
+                    ForEachPart(a, [&](const auto &pa) {
+                        ForEachPart(b, [&](const auto &pb) {
+                            for (const Vertex &x : CommonPoints(pa, pb, tol))
+                                shared.push_back(x);
+                        });
+                    });
+                }, other);
+            }, picture);
+            if (shared.empty())
+                return std::nullopt;
+            // a point shared at the line's own end cuts no stretch off
+            const auto isAt = [&](const Vertex &x, const Vertex &end) { return Norm(ToXYZ(f.Map(), x) - ToXYZ(f.Map(), end)) <= ssi::fitTolerance; };
+            const bool isFromEdge = std::ranges::any_of(shared, [&](const Vertex &x) { return isAt(x, StartOf(picture)); });
+            std::erase_if(shared, [&](const Vertex &x) { return isAt(x, StartOf(picture)) || isAt(x, EndOf(picture)); });
+            const std::vector<Edge> stretches = Pieces(picture, shared);
+            for (size_t k = 0; k < stretches.size(); ++k)
+                if (f.LocateAt(ExactPointAtFraction(stretches[k], 0.5)) == Where::Outside)
+                    return ToXYZ(f.Map(), k == 0 && !isFromEdge ? EndOf(stretches[k]) : StartOf(stretches[k]));
+            return std::nullopt;
+        }
+
+        // beyond the joint the ball rolls on the next face: a second fillet face, begun inside the edge
+        [[noreturn]] void RefuseJointCrossed(const Shape3d &s, uint32_t edge, uint32_t joint, const Vector3 &at) {
+            throw std::invalid_argument("Fillet: the faces along the contact line of edge " + s.EdgeText(edge) + " change at " + PointText(at) + ", over the smooth joint " + s.EdgeText(joint) +
+                                        " beside it: not built yet");
+        }
+
+        // a seam (where a face meets itself) or a smooth joint has no corner: left out with a warning, an error when nothing else is left
+        std::vector<uint32_t> WithCorners(const Shape3d &s, const std::vector<uint32_t> &edges, const std::string &call) {
+            std::vector<uint32_t> kept;
+            std::string flat;
+            for (const uint32_t edge : edges) {
+                if (edge >= s.Edges().size())
+                    throw std::invalid_argument(call + ": the shape has no edge " + std::to_string(edge));
+                const std::vector<uint32_t> &faces = s.Edges()[edge].faces;
+                const char *why = IsSmoothJoint(s, edge) ? "a smooth joint" : nullptr;
+                if (faces.size() == 1) {
+                    // a face's own outline passes its seam twice, a free border once
+                    const Wire &outline = s.Faces()[faces[0]].Domain().Edges();
+                    const auto passes = std::ranges::count_if(outline.Edges(), [&](const Edge &e) { return PropsOf(e) && PropsOf(e)->edge3d == edge; });
+                    why = passes == 2 ? "a seam" : nullptr;
+                }
+                if (why)
+                    flat += (flat.empty() ? "" : ", ") + s.EdgeText(edge) + " (" + why + ")";
+                else
+                    kept.push_back(edge);
+            }
+            if (kept.empty() && !flat.empty())
+                throw std::invalid_argument(call + ": " + flat + ": no corner there (a seam is where a face meets itself, a smooth joint where faces meet tangentially)");
+            if (!flat.empty())
+                Warning() << call << ": left out " << flat << ": no corner there";
+            return kept;
+        }
+
         ssi::EdgeBall BallOf(const Shape3d &s, uint32_t edge, double r, const std::string &call) {
+            if (IsSmoothJoint(s, edge))
+                throw std::invalid_argument(call + ": edge " + s.EdgeText(edge) + " is a smooth joint of its two faces: there is no corner to " + (call == "Chamfer" ? "chamfer" : "fillet"));
             try {
-                return ssi::RollingBallAt(s, edge, r);
+                return call == "Chamfer" ? ssi::SmallBallAt(s, edge, r) : ssi::RollingBallAt(s, edge, r);
             } catch (const std::invalid_argument &x) {
                 throw std::invalid_argument(call + ": edge " + s.EdgeText(edge) + ", size " + NumberText(r) + ": " + x.what());
             }
@@ -420,9 +521,10 @@ namespace planex2d {
             bool IsAt(uint32_t face, uint32_t vertex) const { return isFace[face] && !openAt.count({face, vertex}); }
         };
 
-        std::vector<Stretch> TangentStretchesOf(const Shape3d &s, uint32_t edge, const ssi::EdgeBall &first, double r, const Avoided &avoided,
+        // lengths: a chamfer's on the first ball's two surfaces, a fillet's its radius twice
+        std::vector<Stretch> TangentStretchesOf(const Shape3d &s, uint32_t edge, const ssi::EdgeBall &first, double r, const std::array<double, 2> &lengths, const Avoided &avoided,
                                                 std::vector<bool> &isTaken, std::set<uint32_t> &joints, const std::string &call) {
-            std::vector<Stretch> stretches{{edge, first, TangentChainOf(s, edge, first), false}};
+            std::vector<Stretch> stretches{{edge, first, TangentChainOf(s, edge, first), false, std::nullopt}};
             for (const uint32_t e : stretches.front().chain.edges)
                 isTaken[e] = true;
             if (stretches.front().chain.isClosed)
@@ -433,6 +535,7 @@ namespace planex2d {
                 uint32_t v = isForward ? start.chain.vertices.back() : start.chain.vertices.front(), from = isForward ? start.chain.edges.back() : start.chain.edges.front();
                 std::array<uint32_t, 2> faces = isForward ? start.chain.faces.back() : start.chain.faces.front();
                 bool isFlipped = start.isFlipped;
+                std::optional<uint32_t> arc;
                 for (;;) {
                     const Vector3 p = s.Vertices()[v].point;
                     std::optional<uint32_t> next;
@@ -449,14 +552,31 @@ namespace planex2d {
                         next = e;
                         isCrossed = !isAlong;
                     }
+                    if (!next && arc)
+                        throw std::invalid_argument(call + ": size " + NumberText(r) + " is not below the radius of the rounding that edge " + s.EdgeText(*arc) + " runs over, and no edge runs on tangentially from it at " +
+                                                    PointText(p) + ": not built yet");
                     if (!next)
                         break;
                     if (isTaken[*next]) {
                         if (isForward && *next == stretches.front().chain.edges.front() && v == stretches.front().chain.vertices.front()) {
-                            joints.insert(v);
+                            stretches.back().domeAfter = arc;
+                            if (!arc)
+                                joints.insert(v);
                             return stretches;
                         }
                         throw std::invalid_argument(call + ": the tangent chain of edge " + s.EdgeText(edge) + " runs on to itself at " + PointText(p) + ": not built yet");
+                    }
+                    const Edge3d &over = s.Edges()[*next];
+                    // on the sides of faces, then in the order of the edge's own faces
+                    const std::array<double, 2> onSides{lengths[isFlipped ? 1 : 0], lengths[isFlipped ? 0 : 1]}, onFaces{onSides[isCrossed ? 1 : 0], onSides[isCrossed ? 0 : 1]};
+                    if (IsDomed(s, *next, onFaces)) {
+                        if (arc)
+                            throw std::invalid_argument(call + ": size " + NumberText(r) + " is not below the radii of two roundings that follow each other at " + PointText(p) + ": not built yet");
+                        isTaken[*next] = true;
+                        arc = from = *next;
+                        v = over.start == v ? over.end : over.start;
+                        faces = isCrossed ? std::array{over.faces[1], over.faces[0]} : std::array{over.faces[0], over.faces[1]};
+                        continue;
                     }
                     const ssi::EdgeBall at = BallOf(s, *next, r, call);
                     if (at.isOuter != first.isOuter)
@@ -474,19 +594,36 @@ namespace planex2d {
                             throw std::invalid_argument(call + ": the tangent chain of edge " + s.EdgeText(edge) + " runs on to itself at " + PointText(p) + ": not built yet");
                         isTaken[e] = true;
                     }
-                    joints.insert(v);
+                    if (!arc)
+                        joints.insert(v);
                     const bool flipped = isAOnFirst ? isFlipped : !isFlipped;
                     v = isForward ? more.vertices.back() : more.vertices.front();
                     from = isForward ? more.edges.back() : more.edges.front();
                     faces = isForward ? more.faces.back() : more.faces.front();
                     isFlipped = flipped;
-                    if (isForward)
-                        stretches.push_back({*next, at, std::move(more), flipped});
-                    else
-                        stretches.insert(stretches.begin(), {*next, at, std::move(more), flipped});
+                    if (isForward) {
+                        stretches.back().domeAfter = arc;
+                        stretches.push_back({*next, at, std::move(more), flipped, std::nullopt});
+                    } else
+                        stretches.insert(stretches.begin(), {*next, at, std::move(more), flipped, arc});
+                    arc.reset();
                 }
             }
             return stretches;
+        }
+
+        // the edge from which a chain over the arc is walked: one that runs on tangentially at its start; none: the arc itself
+        uint32_t BesideDome(const Shape3d &s, uint32_t arc) {
+            const Edge3d &e = s.Edges()[arc];
+            const Vector3 p = s.Vertices()[e.start].point;
+            const auto isSmoothOn = [&](uint32_t f, uint32_t g) { return f == g || IsTouchAt(s.Faces()[f].Map(), s.Faces()[g].Map(), p); };
+            for (uint32_t k = 0; k < (uint32_t)s.Edges().size(); ++k) {
+                const Edge3d &x = s.Edges()[k];
+                if (k != arc && (x.start == e.start || x.end == e.start) && x.faces.size() == 2 &&
+                    ((isSmoothOn(x.faces[0], e.faces[0]) && isSmoothOn(x.faces[1], e.faces[1])) || (isSmoothOn(x.faces[0], e.faces[1]) && isSmoothOn(x.faces[1], e.faces[0]))))
+                    return k;
+            }
+            return arc;
         }
 
         // foot + along * t: t = 0 opposite the edge's start, t = length opposite its end
@@ -494,8 +631,9 @@ namespace planex2d {
             Vector3 foot, along;
             double length = 0.0, reach = 0.0;
 
+            // behind: how far back from the end crossings count, as a share of the edge; a round line: over half, once round
             template <class Accept>
-            std::optional<Vector3> EndOn(const SurfaceMap &ending, bool isStart, const Accept &isAccepted) const;
+            std::optional<Vector3> EndOn(const SurfaceMap &ending, bool isStart, const Accept &isAccepted, double behind = 0.5) const;
             std::optional<Edge> PictureOn(const Face3d &f, const Vector3 &from, const Vector3 &to) const;
             Vector3 PointOpposite(const Vector3 &p) const { return foot + along * Dot(p - foot, along); }
             // the point s further along the chain than p
@@ -505,7 +643,7 @@ namespace planex2d {
         // the end surface's equation along the line is a polynomial of degree 4 at most; a touch (an extremum within its
         // rounding of 0) ends the line as a root does: the end face a fillet tangent to this face along its border
         template <class Accept>
-        std::optional<Vector3> StraightContact::EndOn(const SurfaceMap &ending, bool isStart, const Accept &isAccepted) const {
+        std::optional<Vector3> StraightContact::EndOn(const SurfaceMap &ending, bool isStart, const Accept &isAccepted, double behind) const {
             const double end = isStart ? 0.0 : length;
             const auto pointAt = [&](double x) { return foot + along * (end + reach * x); };
             // a B-spline end face: the line's crossings with its surface by the box search (degree 1), outward first
@@ -516,7 +654,7 @@ namespace planex2d {
                 const BSplineMap::Crossings found = m->CrossingsOf(pointAt, 1, -1.0, 1.0, box);
                 if (!found.isSettled)
                     throw std::invalid_argument("Fillet: the contact line runs in the B-spline face at an end, or touches it: not built yet");
-                const double inner = (isStart ? 0.5 : -0.5) * length / reach;
+                const double inner = (isStart ? behind : -behind) * length / reach;
                 std::vector<double> candidates;
                 for (const BSplineMap::Crossing &c : found.at)
                     candidates.push_back(c.t);
@@ -539,8 +677,8 @@ namespace planex2d {
             for (const double x : ssi::ChebyshevRoots(ssi::ChebyshevDerivative(form)))
                 if (std::abs(ssi::ChebyshevAt(form, x)) <= 1e3 * std::numeric_limits<double>::epsilon() * size)
                     candidates.push_back(x);
-            // outward: towards -1 at the start, +1 at the end; the edge's middle lies at +-length / (2 reach)
-            const double inner = (isStart ? 0.5 : -0.5) * length / reach;
+            // outward: towards -1 at the start, +1 at the end
+            const double inner = (isStart ? behind : -behind) * length / reach;
             std::sort(candidates.begin(), candidates.end(), [&](double x, double y) { return isStart ? x > y : x < y; });
             std::optional<double> found;
             for (const double x : candidates)
@@ -586,8 +724,9 @@ namespace planex2d {
             }
             Vector3 PointAt(double angle) const { return ToXYZ(carrier, {Scale() * angle, v}); }
             double AngleOf(const Vector3 &p) const { return PositiveAngleOf(Frame().ToHV(p)); }
+            // behind: how far back from the end crossings count, as a share of the edge; a round line: over half, once round
             template <class Accept>
-            std::optional<Vector3> EndOn(const SurfaceMap &ending, bool isStart, const Accept &isAccepted) const;
+            std::optional<Vector3> EndOn(const SurfaceMap &ending, bool isStart, const Accept &isAccepted, double behind = 0.5) const;
             std::optional<Edge> PictureOn(const Face3d &f, const Vector3 &from, const Vector3 &to) const { return PictureBetween(f, from, to, AngleOf(from), AngleOf(to)); }
             std::optional<Edge> ClosedPictureOn(const Face3d &f, const Vector3 &at) const {
                 return PictureBetween(f, at, at, AngleOf(at), AngleOf(at) + 2.0 * std::numbers::pi);
@@ -600,12 +739,13 @@ namespace planex2d {
         // s: the tangent of half the angle from the quarter's middle, within tan(pi / 8); the end surface's equation times
         // (1 + s^2) to its degree is a polynomial of twice its degree in s
         template <class Accept>
-        std::optional<Vector3> CircleContact::EndOn(const SurfaceMap &ending, bool isStart, const Accept &isAccepted) const {
+        std::optional<Vector3> CircleContact::EndOn(const SurfaceMap &ending, bool isStart, const Accept &isAccepted, double behind) const {
             const double way = isStart ? towardsStart : -towardsStart, half = std::tan(0.125 * std::numbers::pi), scale = Scale();
+            const int first = behind > 0.5 ? -2 : 0;
             // a B-spline end face: a quarter by its angle, x from -1 to 1; the sine and cosine of an eighth of a turn's
             // Chebyshev terms fall below rounding from 14 on
             if (const BSplineMap *m = std::get_if<BSplineMap>(&ending)) {
-                for (int quarter = 0; quarter < 2; ++quarter) {
+                for (int quarter = first; quarter < 2; ++quarter) {
                     const auto pointAt = [&](double x) { return PointAt(std::numbers::pi + way * std::numbers::pi * (0.25 + 0.5 * (double)quarter + 0.25 * x)); };
                     BBox3 box;
                     for (int k = -1; k <= 1; ++k)
@@ -625,7 +765,7 @@ namespace planex2d {
             if (ssi::IsParametric(ending))
                 throw std::invalid_argument("Fillet: a circular fillet ending on an offset or side face is not built yet");
             const size_t degree = ssi::DegreeOf(ending);
-            for (int quarter = 0; quarter < 2; ++quarter) {
+            for (int quarter = first; quarter < 2; ++quarter) {
                 const double middle = std::numbers::pi + way * std::numbers::pi * (0.25 + 0.5 * (double)quarter);
                 const auto angleAt = [&](double x) { return middle + 2.0 * std::atan(half * x); };
                 std::vector<double> values;
@@ -642,6 +782,10 @@ namespace planex2d {
                     size += std::abs(c);
                 std::vector<double> candidates = ssi::ChebyshevRoots(form);
                 for (const double x : ssi::ChebyshevRoots(ssi::ChebyshevDerivative(form)))
+                    if (std::abs(ssi::ChebyshevAt(form, x)) <= 1e3 * std::numeric_limits<double>::epsilon() * size)
+                        candidates.push_back(x);
+                // where two quarters meet
+                for (const double x : {-1.0, 1.0})
                     if (std::abs(ssi::ChebyshevAt(form, x)) <= 1e3 * std::numeric_limits<double>::epsilon() * size)
                         candidates.push_back(x);
                 std::sort(candidates.begin(), candidates.end(), [&](double x, double y) { return way > 0.0 ? x < y : x > y; });
@@ -697,8 +841,9 @@ namespace planex2d {
             const SurfaceMap &Face() const { return isFirst ? ball->A() : ball->B(); }
             double Towards() const { return isFirst ? ball->TowardsA() : ball->TowardsB(); }
             Vector3 CentreOf(const Vector3 &p) const { return p + Normal(Face(), ToUV(Face(), p)) * Towards(); }
+            // behind: how far back from the end crossings count, as a share of the edge; a round line: over half, once round
             template <class Accept>
-            std::optional<Vector3> EndOn(const SurfaceMap &ending, bool isStart, const Accept &isAccepted) const;
+            std::optional<Vector3> EndOn(const SurfaceMap &ending, bool isStart, const Accept &isAccepted, double behind = 0.5) const;
             std::optional<Edge> PictureOn(const Face3d &f, const Vector3 &from, const Vector3 &to) const;
             Vector3 PointOpposite(const Vector3 &p) const;
             Vector3 Further(const Vector3 &p, double s) const { return surface->PointAt({surface->UVOf(p).x + s, isFirst ? 0.0 : surface->Across()}); }
@@ -707,7 +852,7 @@ namespace planex2d {
         // the moved surfaces' cut may have other branches, holding contact points of other balls: hence the point whose
         // centre lies nearest the end's own
         template <class Accept>
-        std::optional<Vector3> GeneralContact::EndOn(const SurfaceMap &ending, bool isStart, const Accept &isAccepted) const {
+        std::optional<Vector3> GeneralContact::EndOn(const SurfaceMap &ending, bool isStart, const Accept &isAccepted, double) const {
             const Vector3 at = endCentres[isStart ? 0 : 1], out = at - middle;
             const double half = reach + ball->Radius();
             const ssi::ContactEnds found = ssi::ContactLineEnds(*ball, isFirst, ending, at - Vector3{half, half, half}, at + Vector3{half, half, half}, 200000);
@@ -786,7 +931,7 @@ namespace planex2d {
             size_t side = 0;
 
             template <class Accept>
-            std::optional<Vector3> EndOn(const SurfaceMap &ending, bool isStart, const Accept &isAccepted) const {
+            std::optional<Vector3> EndOn(const SurfaceMap &ending, bool isStart, const Accept &isAccepted, double = 0.5) const {
                 return chamfer->EndOn(ending, side, isStart, isAccepted);
             }
             std::optional<Edge> PictureOn(const Face3d &f, const Vector3 &from, const Vector3 &to) const { return chamfer->PictureOn(f.Map(), side, from, to); }
@@ -804,10 +949,10 @@ namespace planex2d {
         // a contact line's end on a thickened surface's side face: first on the plane, cylinder or cone it is, or on its copy, then put on the
         // face itself along the line by the secant rule; beyond: how far past its borders the copy runs on
         template <class Accept>
-        std::optional<Vector3> EndOnSide(const ContactLine &line, const SurfaceMap &side, bool isStart, double beyond, const Accept &isAccepted) {
+        std::optional<Vector3> EndOnSide(const ContactLine &line, const SurfaceMap &side, bool isStart, double beyond, const Accept &isAccepted, double behind) {
             const std::optional<PlainKind> kind = PlainKindOf(side);
             const SurfaceMap wall = kind ? kind->map : SurfaceMap(SupportOf(std::get<NormalSweepMap>(side), supportFit, beyond));
-            const std::optional<Vector3> end = std::visit([&](const auto &l) { return l.EndOn(wall, isStart, isAccepted); }, line);
+            const std::optional<Vector3> end = std::visit([&](const auto &l) { return l.EndOn(wall, isStart, isAccepted, behind); }, line);
             if (!end || !std::holds_alternative<BSplineMap>(wall))
                 return end;
             const auto further = [&](double s) { return s == 0.0 ? *end : std::visit([&](const auto &l) { return l.Further(*end, s); }, line); };
@@ -871,7 +1016,7 @@ namespace planex2d {
 
         // lines: on the faces of the ball's first surface, then of its second; fixed: a cylinder or a torus, else the face is
         // made from surface once the ends are known; middle: (u, v) near the face's middle, for the copies; isAway: the
-        // face's normal points away from the ball's centre
+        // face's normal points away from the ball's centre; dome: the corner its start and its end run up to, shared with the chain beyond
         struct ChainFillet {
             uint32_t edge = 0;
             Chain chain;
@@ -883,6 +1028,21 @@ namespace planex2d {
             bool isAway = true;
             bool isChamfer = false;
             bool isCurvature = false;
+            std::array<std::shared_ptr<const CornerDome>, 2> dome{};
+
+            bool HasDome() const { return dome[0] || dome[1]; }
+
+            // the side of a contact line on which the point p of its face lies: of a general fillet's by the ball that touches there, of the others across
+            // the line in the face's own plane, where the side changes half round the face once more
+            bool IsPast(const SurfaceMap &face, size_t side, const Vector3 &p) const {
+                if (const GeneralContact *g = std::get_if<GeneralContact>(&lines[side]))
+                    return ssi::EquationNear(g->isFirst ? g->ball->MovedB() : g->ball->MovedA(), g->CentreOf(p)).value > 0.0;
+                if (const BorderContact *b = std::get_if<BorderContact>(&lines[side]))
+                    return b->chamfer->IsPast(p, b->side);
+                const auto oppositeOn = [&](size_t k) { return std::visit([&](const auto &l) { return l.PointOpposite(p); }, lines[k]); };
+                const Vector3 x = oppositeOn(side), out = x - oppositeOn(1 - side), n = Normal(face, ToUV(face, x));
+                return Dot(p - x, out - n * Dot(out, n)) > 0.0;
+            }
         };
 
         SurfaceMap FaceOf(const ChainFillet &c) { return c.fixed ? *c.fixed : SurfaceMap(RollingBallMap{c.surface}); }
@@ -968,7 +1128,7 @@ namespace planex2d {
 
         // two tangent chains' ends meeting at an angle, no round between them (a wing's trailing edge): the faces beside them (own) meet in the
         // edge crease, the third (shared) lies under both. The two fillet faces cut each other from q, where one ball touches all three
-        // faces, up to m, the end of the contact line of ends[0], the first to reach the crease; from there the fillet of ends[1] is cut by
+        // faces (two chamfers: where their contact lines on shared cross), up to m, the end of the contact line of ends[0], the first to reach the crease; from there the fillet of ends[1] is cut by
         // own[0] up to its own contact line's end t on the crease. m = t: both contact lines end there. isPast: at a crease turning the other way
         // m lies on own[0]'s surface past the crease, which the contact line of ends[0] leaves at p: own[0] gains the corner p, m, t, the end of
         // the higher fillet
@@ -987,7 +1147,7 @@ namespace planex2d {
                                            const std::map<uint32_t, std::vector<std::pair<size_t, size_t>>> &endsAt) {
             std::map<uint32_t, Mitre> out;
             for (const auto &[v, list] : endsAt) {
-                if (list.size() != 2 || joints.count(v) || chains[list[0].first].isChamfer || chains[list[0].first].isCurvature)
+                if (list.size() != 2 || joints.count(v) || chains[list[0].first].isCurvature)
                     continue;
                 const Vector3 at = s.Vertices()[v].point;
                 const std::string where = "Fillet: two tangent chains of several faces meet at " + PointText(at);
@@ -1036,6 +1196,14 @@ namespace planex2d {
                     mitre.m = endOn(0, mitre.own[0], FaceOf(chains[mitre.ends[1].first]));
                     mitre.p = reached[1 - last];
                     mitre.isPast = s.Faces()[mitre.own[0]].Locate(mitre.m) == Where::Outside;
+                }
+                if (chains[list[0].first].isChamfer) {
+                    const std::optional<Vector3> q = MeetingPoint(s.Faces()[mitre.shared].Map(), FaceOf(chains[list[0].first]), FaceOf(chains[list[1].first]), at);
+                    if (!q)
+                        throw std::invalid_argument(where + ", and their contact lines do not cross on the common face: not built yet");
+                    mitre.q = *q;
+                    out.emplace(v, mitre);
+                    continue;
                 }
                 const auto movedOf = [&](size_t i, uint32_t face) {
                     const ssi::RollingBall &ball = chains[list[i].first].at.ball;
@@ -1098,6 +1266,89 @@ namespace planex2d {
             places.push_back(top);
             const std::vector<Spline> through = Spline::Through(places, false, Tol(Norm(top - q)), {});
             return through.size() == 1 ? Edge(through.front()) : Edge(Line(q, top));
+        }
+
+        // a point of a fillet or chamfer face as its place across the face (x) and along it (y): a cylinder runs along its v, a cone's sector
+        // round its tip, the angle taken from the ray through about
+        struct PlaceOnFillet {
+            const SurfaceMap &fillet;
+            Vertex about;
+
+            Vertex Of(const Vertex &uv) const {
+                if (std::holds_alternative<CylinderMap>(fillet))
+                    return uv;
+                return std::holds_alternative<ConeMap>(fillet) ? Vertex{Norm(uv), std::atan2(Cross(about, uv), Dot(about, uv)) * Norm(about)} : Vertex{uv.y, uv.x};
+            }
+            Vertex UVOf(const Vertex &place) const {
+                if (std::holds_alternative<CylinderMap>(fillet))
+                    return place;
+                if (!std::holds_alternative<ConeMap>(fillet))
+                    return {place.y, place.x};
+                const double angle = place.y / Norm(about), scale = place.x / Norm(about), c = std::cos(angle), s = std::sin(angle);
+                return Vertex{about.x * c - about.y * s, about.x * s + about.y * c} * scale;
+            }
+        };
+
+        // the guide of the fillet's cut with an end's surface, in the fillet's picture: seven places across from one contact line to the other,
+        // each the nearest to the one before that lies on the end (its equation's sign, bisected); the straight line where one is not found. isBackwards: begun at to,
+        // where from is a touch, from which a second branch leaves
+        Edge EndGuide(const SurfaceMap &fillet, const SurfaceMap &end, const Vertex &first, const Vertex &last, bool isBackwards) {
+            const Vertex &from = isBackwards ? last : first, &to = isBackwards ? first : last;
+            const PlaceOnFillet on{fillet, from};
+            const Vertex a = on.Of(from), b = on.Of(to);
+            const double step = Norm(b - a) / 16.0;
+            // as far along as the surface goes
+            std::pair<double, double> range{-std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()};
+            if (const RollingBallMap *ball = std::get_if<RollingBallMap>(&fillet); ball && !ball->surface->IsClosed())
+                range = {0.0, ball->surface->Length()};
+            if (const BSplineMap *m = std::get_if<BSplineMap>(&fillet); m && !m->isUClosed)
+                range = {m->uKnots[m->uDegree] * m->uScale, m->uKnots[m->UCount()] * m->uScale};
+            std::vector<Vertex> places{from};
+            double along = a.y;
+            for (int k = 1; k < 8; ++k) {
+                const double across = a.x + (b.x - a.x) * (double)k / 8.0;
+                const auto isOutside = [&](double y) { return ssi::EquationNear(end, ToXYZ(fillet, on.UVOf({across, y}))).value > 0.0; };
+                const bool isBefore = isOutside(along);
+                std::optional<std::pair<double, double>> between;
+                for (int i = 1; i <= 128 && !between; ++i)
+                    for (const double side : {-step, step}) {
+                        const double last = std::clamp(along + side * (double)(i - 1), range.first, range.second), next = std::clamp(along + side * (double)i, range.first, range.second);
+                        if (!between && next != last && isOutside(next) != isBefore)
+                            between = {last, next};
+                    }
+                if (!between)
+                    return Line(first, last);
+                auto [lo, hi] = *between;
+                for (int i = 0; i < 20; ++i)
+                    (isOutside(0.5 * (lo + hi)) == isBefore ? lo : hi) = 0.5 * (lo + hi);
+                along = hi;
+                places.push_back(on.UVOf({across, along}));
+            }
+            places.push_back(to);
+            if (isBackwards)
+                std::ranges::reverse(places);
+            const std::vector<Spline> through = Spline::Through(places, false, Tol(Norm(to - from)), {});
+            return through.size() == 1 ? Edge(through.front()) : Edge(Line(first, last));
+        }
+
+        // the end cut on the end's surface and on the fillet; none where one is not drawn, or where the cut turns back on itself
+        std::optional<std::array<Edge, 2>> EndCut(const SurfaceMap &fillet, const SurfaceMap &end, const Vector3 &from, const Vector3 &to, const Vertex &fromOnFillet,
+                                                  const Vertex &toOnFillet, const Vertex &nearOnEnd, const std::array<bool, 2> &isTouch) {
+            const Edge guide = EndGuide(fillet, end, fromOnFillet, toOnFillet, isTouch[0] && !isTouch[1]);
+            const Vertex first = ExactPointAtFraction(guide, 0.125);
+            const std::optional<Edge> onEnd = ssi::CutPicture(end, fillet, end, fillet, guide, from, to, NearestCopy(end, ToXYZ(fillet, first), nearOnEnd), ssi::fitTolerance, isTouch);
+            const std::optional<Edge> onFillet = ssi::CutPicture(fillet, fillet, end, fillet, guide, from, to, first, ssi::fitTolerance, isTouch);
+            if (!onEnd || !onFillet)
+                return std::nullopt;
+            Vector3 last = from, step{};
+            for (int k = 1; k <= 32; ++k) {
+                const Vector3 at = ToXYZ(fillet, ExactPointAtFraction(*onFillet, (double)k / 32.0)), next = at - last;
+                if (k > 1 && !(Dot(step, next) > 0.0))
+                    return std::nullopt;
+                last = at;
+                step = next;
+            }
+            return std::array{*onEnd, *onFillet};
         }
 
         std::map<uint32_t, Corner> CornersOf(const Shape3d &s, const std::vector<ChainFillet> &chains, double r, const std::set<uint32_t> &joints,
@@ -1328,11 +1579,16 @@ namespace planex2d {
                                        touch[0][side], touch[1][side]});
             }
             const std::array<SurfaceMap, 2> ending{caps[0] ? *caps[0] : s.Faces()[*e.endFace[0][0]].Map(), caps[1] ? *caps[1] : s.Faces()[*e.endFace[1][0]].Map()};
+            std::array<bool, 2> isEndReversed{};
             for (size_t k = 0; k < 2; ++k) {
                 const SurfaceMap &onEnd = ending[k];
                 // every picture on one face in its domain's copy
                 const auto inEnd = [&](const Vector3 &p) { return caps[k] ? ToUV(onEnd, p) : s.Faces()[*e.endFace[k][0]].UVOf(p); };
                 const Vector3 vertex = k == 0 ? spine.points.front() : spine.points.back();
+                const Edge3d &last = s.Edges()[k == 0 ? c.chain.edges.front() : c.chain.edges.back()];
+                const bool isStart = last.start == (k == 0 ? c.chain.vertices.front() : c.chain.vertices.back());
+                const Vector3 out = last.TangentAtFraction(isStart ? 0.0 : 1.0) * (isStart ? -1.0 : 1.0);
+                isEndReversed[k] = !caps[k] && Dot(Normal(onEnd, inEnd(vertex)), out) < 0.0;
                 for (size_t side = 0; side < 2; ++side) {
                     const SurfaceMap &onSide = s.Faces()[sides[side]].Map();
                     const Vector3 &p = e.contact[k][side];
@@ -1347,30 +1603,20 @@ namespace planex2d {
                     pictures[3 + k].push_back({*alongEnd, link, corner[k], touch[k][side]});
                 }
                 const Vector3 &from = e.contact[k][0], &to = e.contact[k][1];
-                const Vertex endFrom = inEnd(from), endTo = NearestCopy(onEnd, to, endFrom);
-                const Edge chord = Line(endFrom, endTo);
-                const std::array<bool, 2> isTouch{IsTouchAt(fillet, onEnd, from), IsTouchAt(fillet, onEnd, to)};
-                const std::optional<Edge> cutOnEnd = ssi::CutPicture(onEnd, fillet, onEnd, onEnd, chord, from, to, NearestCopy(onEnd, from * 0.875 + to * 0.125, endFrom), ssi::fitTolerance, isTouch);
-                const std::optional<Edge> cutOnFillet = ssi::CutPicture(fillet, fillet, onEnd, onEnd, chord, from, to, onFillet(from * 0.875 + to * 0.125), ssi::fitTolerance, isTouch);
-                if (!cutOnEnd || !cutOnFillet)
+                const std::optional<std::array<Edge, 2>> cut = EndCut(fillet, onEnd, from, to, onFillet(from), onFillet(to), inEnd(from), {IsTouchAt(fillet, onEnd, from), IsTouchAt(fillet, onEnd, to)});
+                if (!cut)
                     throw std::invalid_argument("Fillet: the fillet's end beside edge " + s.EdgeText(c.edge) + " could not be drawn");
                 const uint32_t link = builder.AddEdge(touch[k][0], touch[k][1], 2);
-                pictures[2].push_back({*cutOnFillet, link, touch[k][0], touch[k][1]});
-                pictures[3 + k].push_back({*cutOnEnd, link, touch[k][0], touch[k][1]});
+                pictures[2].push_back({(*cut)[1], link, touch[k][0], touch[k][1]});
+                pictures[3 + k].push_back({(*cut)[0], link, touch[k][0], touch[k][1]});
             }
             const std::array<SurfaceMap, 5> maps{s.Faces()[sides[0]].Map(), s.Faces()[sides[1]].Map(), fillet, ending[0], ending[1]};
-            const auto isReversedIn = [&](uint32_t face) {
-                for (const Shell3d &h : s.Shells())
-                    for (const OrientedFace &o : h.faces)
-                        if (o.face == face)
-                            return o.isReversed;
-                throw std::invalid_argument("Fillet: face " + std::to_string(face) + " is in no shell");
-            };
             // the tool faces out of its material: material taken off as the part on the faces it shares with it, the other way on the
-            // fillet face (which the rounded part faces with isOuter != isAway); material added the other way round but on the ends
+            // fillet face (which the rounded part faces with isOuter != isAway); material added the other way round; an end along the
+            // chain's way out there
             const bool isAdded = !c.at.isOuter;
-            const std::array<bool, 5> isReversed{isReversedIn(sides[0]) != isAdded, isReversedIn(sides[1]) != isAdded, (c.at.isOuter == c.isAway) != isAdded,
-                                                 !caps[0] && isReversedIn(*e.endFace[0][0]), !caps[1] && isReversedIn(*e.endFace[1][0])};
+            const std::array<bool, 5> isReversed{s.IsTurned(sides[0]) != isAdded, s.IsTurned(sides[1]) != isAdded, (c.at.isOuter == c.isAway) != isAdded, isEndReversed[0],
+                                                 isEndReversed[1]};
             Shell3d shell;
             for (uint32_t f = 0; f < 5; ++f) {
                 builder.AddFace(maps[f], std::move(pictures[f]));
@@ -1401,31 +1647,89 @@ namespace planex2d {
             return spine;
         }
 
-        // a boss keeps the material under its footprint (the face's inner edges, in any loop); 4 r: a column's depth into
-        // the material
-        Shape3d Kept(const Shape3d &s, Shape3d tool, const std::array<uint32_t, 2> &sides, double r) {
-            for (const uint32_t side : sides) {
-                const Face3d &f = s.Faces()[side];
-                Wire feet;
-                for (const Wire &loop : f.Domain().Loops())
-                    for (const Edge &picture : loop.Edges())
-                        if (const Properties &p = PropsOf(picture); p && p->edge3d && !ssi::SideOfEdge(s, *p->edge3d).isOuter)
-                            feet.Add(picture);
-                if (feet.Size() == 0)
-                    continue;
-                const PlaneMap *plane = std::get_if<PlaneMap>(&f.Map());
-                if (!plane)
-                    throw std::invalid_argument("Fillet: a boss on a curved face in the band of a rounded edge: not built yet");
-                bool isReversed = false;
-                for (const Shell3d &h : s.Shells())
-                    for (const OrientedFace &o : h.faces)
-                        if (o.face == side)
-                            isReversed = o.isReversed;
-                const double depth = 4.0 * r;
-                const AxisSystem &frame = plane->frame;
-                const AxisSystem start(isReversed ? frame.Origin() : frame.Origin() - frame.Normal() * depth, frame.Normal(), frame.XDirection());
-                tool = Subtract(tool, ExtrudedSolid(Face(feet), start, depth));
-            }
+        // an edge along which a boss or a wall stands on face f: an inner one, or a smooth one past which the next face bends out of the
+        // material (a rounded foot)
+        bool IsFoot(const Shape3d &s, uint32_t f, uint32_t edge) {
+            const Edge3d &x = s.Edges()[edge];
+            if (x.faces.size() != 2 || x.faces[0] == x.faces[1])
+                return false;
+            const SurfaceMap &own = s.Faces()[f].Map(), &next = s.Faces()[x.faces[0] == f ? x.faces[1] : x.faces[0]].Map();
+            const Vector3 p = OnCurve(x, 0.5);
+            if (!IsTouchAt(own, next, p))
+                return !ssi::SideOfEdge(s, edge).isOuter;
+            const Vector3 out = Normalized(Normal(own, ToUV(own, p))) * (s.IsTurned(f) ? -1.0 : 1.0);
+            const Vector3 across = Normalized(Cross(out, OnCurve(x, 33.0 / 64.0) - OnCurve(x, 31.0 / 64.0)));
+            return NormalCurvatureAlong(next, p, out, across) > NormalCurvatureAlong(own, p, out, across);
+        }
+
+        // what stands in the band keeps the material under it: a boss under its whole outline, a wall whose foot is part of the face's border
+        // under what of the strip lies past it. strips: the tool's part of each side; a side's plane may hold several faces; 4 r: a column's
+        // depth into the material
+        Shape3d Kept(const Shape3d &s, Shape3d tool, const std::array<uint32_t, 2> &sides, const std::array<Face3d, 2> &strips, const Chain &chain, double r) {
+            const auto isAtEnd = [&](uint32_t edge) {
+                const Edge3d &x = s.Edges()[edge];
+                return std::ranges::any_of(std::array{chain.vertices.front(), chain.vertices.back()}, [&](uint32_t v) { return x.start == v || x.end == v; });
+            };
+            for (size_t k = 0; k < 2; ++k)
+                for (uint32_t g = 0; g < (uint32_t)s.Faces().size(); ++g) {
+                    const Face3d &side = s.Faces()[sides[k]], &f = s.Faces()[g];
+                    const BBox3 &reach = strips[k].Box();
+                    if (g != sides[k]) {
+                        if (!f.Box().Overlaps(reach, 0.0) || !ssi::IsOnOneSurface(f, side))
+                            continue;
+                        const Vector3 p = f.PointAt(f.Domain().Box().Center());
+                        if ((Dot(Normal(f.Map(), ToUV(f.Map(), p)), Normal(side.Map(), ToUV(side.Map(), p))) > 0.0) != (s.IsTurned(g) == s.IsTurned(sides[k])))
+                            continue;
+                    }
+                    const auto isNear = [&](const Wire &w) { return Face3d(f.Map(), Face(w)).Box().Overlaps(reach, 0.0); };
+                    const auto edgeOf = [&](const Edge &e) { return PropsOf(e) ? PropsOf(e)->edge3d : std::nullopt; };
+                    std::set<uint32_t> standing, open;
+                    WireList feet;
+                    const WireList loops = f.Domain().Loops();
+                    for (size_t i = 0; i < loops.size(); ++i) {
+                        std::set<uint32_t> own;
+                        for (const Edge &e : loops[i])
+                            if (const std::optional<uint32_t> x = edgeOf(e); x && IsFoot(s, g, *x))
+                                own.insert(*x);
+                        if (std::ranges::all_of(loops[i], [&](const Edge &e) { return edgeOf(e) && own.count(*edgeOf(e)); })) {
+                            standing.insert(own.begin(), own.end());
+                            if (i > 0 && isNear(loops[i]))
+                                feet.push_back(loops[i]);
+                        } else
+                            std::ranges::copy_if(own, std::inserter(open, open.end()), [&](uint32_t x) { return !isAtEnd(x); });
+                    }
+                    const auto isOpen = [&](const Edge &e) { return edgeOf(e) && open.count(*edgeOf(e)); };
+                    if (std::ranges::any_of(f.Domain().Edges(), [&](const Edge &e) {
+                            Wire one;
+                            one.Add(e);
+                            return isOpen(e) && isNear(one);
+                        })) {
+                        if (g != sides[k])
+                            throw std::invalid_argument("Fillet: a wall in the band of edge " + s.EdgeText(chain.edges.front()) + ", on a second face of one plane: not built yet (MergeFaces first)");
+                        Wire strip;
+                        for (Edge e : strips[k].Domain().Edges()) {
+                            SetProps(e, nullptr);
+                            strip.Add(std::move(e));
+                        }
+                        for (const Wire &loop : Boolean(strip, f.Domain().Edges(), BooleanOp::Difference).Wires()) {
+                            if (std::ranges::none_of(loop, isOpen))
+                                continue;
+                            if (std::ranges::any_of(loop, [&](const Edge &e) { return edgeOf(e) && !open.count(*edgeOf(e)) && !standing.count(*edgeOf(e)) && !isAtEnd(*edgeOf(e)); }))
+                                throw std::invalid_argument("Fillet: a boss or a wall that meets a hole or the face's border in the band of edge " + s.EdgeText(chain.edges.front()) + ": not built yet");
+                            feet.push_back(loop);
+                        }
+                    }
+                    if (feet.empty())
+                        continue;
+                    const PlaneMap *plane = std::get_if<PlaneMap>(&f.Map());
+                    if (!plane)
+                        throw std::invalid_argument("Fillet: a boss on a curved face in the band of a rounded edge: not built yet");
+                    const double depth = 4.0 * r;
+                    const AxisSystem &frame = plane->frame;
+                    const AxisSystem start(s.IsTurned(g) ? frame.Origin() : frame.Origin() - frame.Normal() * depth, frame.Normal(), frame.XDirection());
+                    for (const Wire &foot : feet)
+                        tool = Subtract(tool, ExtrudedSolid(Face(foot), start, depth));
+                }
             return tool;
         }
 
@@ -1441,8 +1745,8 @@ namespace planex2d {
                 if (const Edge3d &e = s.Edges()[x]; (e.start == v || e.end == v) && e.faces.size() == 2 && (there.count(e.faces[0]) || there.count(e.faces[1])))
                     isEnding = isEnding && ssi::SideOfEdge(s, x).isOuter;
             if (!isEnding)
-                throw std::invalid_argument("Fillet: the band of edge " + s.EdgeText(c.edge) + " covers a face, and its end is no single face: built for a straight outer edge ending with the "
-                                            "part only, for now");
+                throw std::invalid_argument("Fillet: edge " + s.EdgeText(c.edge) + ", with a feature in its band or a face that its band covers, ends on several faces: built for a straight "
+                                            "outer edge ending with the part only, for now");
             const Vector3 way = line->along * (isStart ? -1.0 : 1.0), at = s.Vertices()[v].point;
             double reach = 0.0;
             for (const Edge3d &e : s.Edges())
@@ -1450,6 +1754,72 @@ namespace planex2d {
                     for (const uint32_t u : {e.start, e.end})
                         reach = std::max(reach, Dot(s.Vertices()[u].point - at, way));
             return PlaneMap{AxesAlong(at + way * (reach + line->reach / 8.0), way)};
+        }
+
+        // the tool between a and far of a fillet whose edge lies between a and b (b another than far: a covered face), run on along the line where a and
+        // far meet; where an end has several faces, up to a plane beyond the part
+        std::pair<Shape3d, ChainEnds> ToolRunOn(const Shape3d &s, const ChainFillet &c, const ChainFillet &fillet, uint32_t a, uint32_t b, uint32_t far) {
+            const Chain &chain = c.chain;
+            const std::array<uint32_t, 2> ends{chain.vertices.front(), chain.vertices.back()};
+            ChainEnds e;
+            Spine spine;
+            std::array<std::optional<SurfaceMap>, 2> caps;
+            for (size_t k = 0; k < 2; ++k) {
+                std::set<uint32_t> there;
+                for (const Edge3d &x : s.Edges())
+                    if (x.start == ends[k] || x.end == ends[k])
+                        for (const uint32_t f : x.faces)
+                            if (f != a && f != b)
+                                there.insert(f);
+                if (there.size() != 1)
+                    caps[k] = CapBeyond(s, c, fillet, there, k == 0);
+                const uint32_t ending = *there.begin();
+                const SurfaceMap &wall = caps[k] ? *caps[k] : s.Faces()[ending].Map();
+                for (size_t side = 0; side < 2; ++side) {
+                    const std::optional<Vector3> end = std::visit([&](const auto &l) { return l.EndOn(wall, k == 0, [](const Vector3 &) { return true; }); }, fillet.lines[side]);
+                    if (!end)
+                        throw std::invalid_argument("Fillet: the contact line beside edge " + s.EdgeText(c.edge) + " does not end on the face at its end");
+                    e.contact[k][side] = *end;
+                    e.endFace[k][side] = ending;
+                    e.isEnding[k][side] = true;
+                }
+                const std::optional<Vector3> meet = MeetingPoint(s.Faces()[a].Map(), s.Faces()[far].Map(), wall, s.Vertices()[ends[k]].point);
+                if (!meet)
+                    throw std::invalid_argument("Fillet: the faces round the band of edge " + s.EdgeText(c.edge) + " meet in no point at its end");
+                spine.points.push_back(*meet);
+            }
+            // the line where a and the face beyond meet, a piece per edge of the chain, guided by that edge: their points at its inner vertices in
+            // the plane across the chain
+            for (size_t i = 1; i < chain.edges.size(); ++i) {
+                const Edge3d &x = s.Edges()[chain.edges[i]];
+                const Vector3 at = s.Vertices()[chain.vertices[i]].point;
+                const std::optional<Vector3> meet = MeetingPoint(s.Faces()[a].Map(), s.Faces()[far].Map(), PlaneMap{AxesAlong(at, x.TangentAtFraction(x.start == chain.vertices[i] ? 0.0 : 1.0))}, at);
+                if (!meet)
+                    throw std::invalid_argument("Fillet: the faces round the band of edge " + s.EdgeText(c.edge) + " meet in no point near " + PointText(at));
+                spine.points.insert(spine.points.end() - 1, *meet);
+            }
+            for (size_t i = 0; i < chain.edges.size(); ++i) {
+                const Edge3d &x = s.Edges()[chain.edges[i]];
+                const bool isForward = x.start == chain.vertices[i];
+                const size_t from = isForward ? i : i + 1, to = isForward ? i + 1 : i;
+                const Edge &guide = PictureOf(s, a, chain.edges[i]);
+                const bool isAlong = Norm(ToXYZ(s.Faces()[a].Map(), StartOf(guide)) - s.Vertices()[x.start].point) <= Norm(ToXYZ(s.Faces()[a].Map(), EndOf(guide)) - s.Vertices()[x.start].point);
+                const size_t first = isAlong ? from : to, last = isAlong ? to : from;
+                std::vector<Edge> pictures;
+                for (size_t side = 0; side < 2; ++side) {
+                    const SurfaceMap &on = s.Faces()[side == 0 ? a : far].Map();
+                    const std::optional<Edge> drawn = ssi::CutPicture(on, s.Faces()[a].Map(), s.Faces()[far].Map(), s.Faces()[a].Map(), guide, spine.points[first], spine.points[last],
+                                                                      s.Faces()[side == 0 ? a : far].UVOf(ToXYZ(s.Faces()[a].Map(), ExactPointAtFraction(guide, 0.125))), ssi::fitTolerance);
+                    if (!drawn)
+                        throw std::invalid_argument("Fillet: the line where the faces round the band of edge " + s.EdgeText(c.edge) + " meet could not be drawn");
+                    pictures.push_back(*drawn);
+                }
+                spine.pieces.push_back({first, last, {pictures[0], pictures[1]}});
+            }
+            const Shape3d tool = ToolOf(s, {a, far}, spine, fillet, e, FaceOf(fillet), caps);
+            if ((caps[0] || caps[1]) && Intersect(s, tool).Solids().size() != 1)
+                throw std::invalid_argument("Fillet: beside edge " + s.EdgeText(c.edge) + ", beyond its end of several faces, lies more material: not built yet");
+            return {tool, e};
         }
 
         // the ball rolls on as a real ball would, touching the edge's other face and the one beyond
@@ -1477,17 +1847,7 @@ namespace planex2d {
             if (beyond.size() != 1)
                 throw std::invalid_argument("Fillet: the band of edge " + s.EdgeText(c.edge) + " covers face " + std::to_string(b) + ", beyond which lies no single face: not built yet");
             const uint32_t far = *beyond.begin();
-            std::vector<bool> isVoid(s.Shells().size(), false);
-            for (const Solid3d &solid : s.Solids())
-                for (const OrientedShell &l : solid.shells)
-                    isVoid[l.shell] = l.isReversed;
-            const auto sign = [&](uint32_t face) {
-                for (uint32_t h = 0; h < (uint32_t)s.Shells().size(); ++h)
-                    for (const OrientedFace &o : s.Shells()[h].faces)
-                        if (o.face == face)
-                            return o.isReversed != isVoid[h] ? -1.0 : 1.0;
-                return 1.0;
-            };
+            const auto sign = [&](uint32_t face) { return s.IsTurned(face) ? -1.0 : 1.0; };
             const double towards = isOuter ? -r : r;
             const auto [onA, da] = ssi::BallSupportOf(s.Faces()[a].Map(), towards * sign(a));
             const auto [onFar, dFar] = ssi::BallSupportOf(s.Faces()[far].Map(), towards * sign(far));
@@ -1496,65 +1856,16 @@ namespace planex2d {
             const Vector3 middle = OnCurve(s.Edges()[chain.edges[chain.edges.size() / 2]], 0.5);
             if (s.Faces()[far].Locate(std::visit([&](const auto &l) { return l.PointOpposite(middle); }, fillet.lines[1])) == Where::Outside)
                 throw std::invalid_argument("Fillet: the band of edge " + s.EdgeText(c.edge) + " covers a face, and the ball would touch only the corner beyond it: not built yet");
-            ChainEnds e;
-            Spine spine;
-            std::array<std::optional<SurfaceMap>, 2> caps;
-            for (size_t k = 0; k < 2; ++k) {
-                std::set<uint32_t> there;
-                for (const Edge3d &x : s.Edges())
-                    if (x.start == ends[k] || x.end == ends[k])
-                        for (const uint32_t f : x.faces)
-                            if (f != a && f != b)
-                                there.insert(f);
-                if (there.size() != 1)
-                    caps[k] = CapBeyond(s, c, fillet, there, k == 0);
-                const uint32_t ending = *there.begin();
-                const SurfaceMap &wall = caps[k] ? *caps[k] : s.Faces()[ending].Map();
-                for (size_t side = 0; side < 2; ++side) {
-                    const std::optional<Vector3> end = std::visit([&](const auto &l) { return l.EndOn(wall, k == 0, [](const Vector3 &) { return true; }); }, fillet.lines[side]);
-                    if (!end)
-                        throw std::invalid_argument("Fillet: the contact line beside edge " + s.EdgeText(c.edge) + " does not end on the face at its end");
-                    e.contact[k][side] = *end;
-                    e.endFace[k][side] = ending;
-                    e.isEnding[k][side] = true;
-                }
-                const std::optional<Vector3> meet = MeetingPoint(s.Faces()[a].Map(), s.Faces()[far].Map(), wall, s.Vertices()[ends[k]].point);
-                if (!meet)
-                    throw std::invalid_argument("Fillet: the faces round the covered face of edge " + s.EdgeText(c.edge) + " meet in no point at its end");
-                spine.points.push_back(*meet);
-            }
-            // the line where a and the face beyond meet, a piece per edge of the chain, guided by that edge: their points at its inner vertices in
-            // the plane across the chain
-            for (size_t i = 1; i < chain.edges.size(); ++i) {
-                const Edge3d &x = s.Edges()[chain.edges[i]];
-                const Vector3 at = s.Vertices()[chain.vertices[i]].point;
-                const std::optional<Vector3> meet = MeetingPoint(s.Faces()[a].Map(), s.Faces()[far].Map(), PlaneMap{AxesAlong(at, x.TangentAtFraction(x.start == chain.vertices[i] ? 0.0 : 1.0))}, at);
-                if (!meet)
-                    throw std::invalid_argument("Fillet: the faces round the covered face of edge " + s.EdgeText(c.edge) + " meet in no point near " + PointText(at));
-                spine.points.insert(spine.points.end() - 1, *meet);
-            }
-            for (size_t i = 0; i < chain.edges.size(); ++i) {
-                const Edge3d &x = s.Edges()[chain.edges[i]];
-                const bool isForward = x.start == chain.vertices[i];
-                const size_t from = isForward ? i : i + 1, to = isForward ? i + 1 : i;
-                const Edge &guide = PictureOf(s, a, chain.edges[i]);
-                const bool isAlong = Norm(ToXYZ(s.Faces()[a].Map(), StartOf(guide)) - s.Vertices()[x.start].point) <= Norm(ToXYZ(s.Faces()[a].Map(), EndOf(guide)) - s.Vertices()[x.start].point);
-                const size_t first = isAlong ? from : to, last = isAlong ? to : from;
-                std::vector<Edge> pictures;
-                for (size_t side = 0; side < 2; ++side) {
-                    const SurfaceMap &on = s.Faces()[side == 0 ? a : far].Map();
-                    const std::optional<Edge> drawn = ssi::CutPicture(on, s.Faces()[a].Map(), s.Faces()[far].Map(), s.Faces()[a].Map(), guide, spine.points[first], spine.points[last],
-                                                                      s.Faces()[side == 0 ? a : far].UVOf(ToXYZ(s.Faces()[a].Map(), ExactPointAtFraction(guide, 0.125))), ssi::fitTolerance);
-                    if (!drawn)
-                        throw std::invalid_argument("Fillet: the line where the faces round the covered face of edge " + s.EdgeText(c.edge) + " meet could not be drawn");
-                    pictures.push_back(*drawn);
-                }
-                spine.pieces.push_back({first, last, {pictures[0], pictures[1]}});
-            }
-            const Shape3d tool = ToolOf(s, {a, far}, spine, fillet, e, FaceOf(fillet), caps);
-            if ((caps[0] || caps[1]) && Intersect(s, tool).Solids().size() != 1)
-                throw std::invalid_argument("Fillet: the band of edge " + s.EdgeText(c.edge) + " covers a face, and beyond its end of several faces lies more material: not built yet");
-            return isOuter ? Subtract(s, tool) : Unite(s, tool);
+            const std::pair<Shape3d, ChainEnds> runOn = ToolRunOn(s, c, fillet, a, b, far);
+            const Shape3d &tool = runOn.first;
+            const ChainEnds &e = runOn.second;
+            const auto isOwn = [&](uint32_t f) { return f == a || f == b || f == far || f == e.endFace[0][0] || f == e.endFace[1][0]; };
+            for (uint32_t x = 0; !isOuter && x < (uint32_t)s.Edges().size(); ++x)
+                for (const uint32_t f : s.Edges()[x].faces)
+                    if ((f == a || f == b || f == far) && !std::ranges::all_of(s.Edges()[x].faces, isOwn) && !IsFoot(s, f, x) &&
+                        (f == b || s.Edges()[x].TightBox().Overlaps(tool.Faces()[f == a ? 0 : 1].Box(), 0.0)))
+                        throw std::invalid_argument("Fillet: a hole beside inner edge " + s.EdgeText(c.edge) + ", whose band covers a face: not built yet");
+            return isOuter ? Subtract(s, Kept(s, tool, {a, far}, {tool.Faces()[0], tool.Faces()[1]}, chain, r)) : Unite(s, tool);
         }
 
         // the side whose contact line lies off its face all along (a feature in the band leaves it off in places only): past the border of a
@@ -1593,12 +1904,299 @@ namespace planex2d {
             return out;
         }
 
+        // the most a plane, cylinder, cone, sphere or torus bends within reach of its point p: its tube's or sphere's radius, and a turned surface's distance
+        // from its axis. Another kind, or a place at the axis: no bound
+        double MostBend(const SurfaceMap &map, const Vector3 &p, double reach) {
+            const auto aboutAxis = [&](const AxisSystem &frame) { return 1.0 / std::max(0.0, Norm(frame.ToHV(p)) - reach); };
+            return std::visit([&](const auto &m) {
+                using M = std::decay_t<decltype(m)>;
+                if constexpr (std::is_same_v<M, PlaneMap>)
+                    return 0.0;
+                else if constexpr (std::is_same_v<M, CylinderMap> || std::is_same_v<M, SphereMap>)
+                    return 1.0 / m.radius;
+                else if constexpr (std::is_same_v<M, ConeMap>)
+                    return aboutAxis(m.frame);
+                else if constexpr (std::is_same_v<M, TorusMap>)
+                    return std::max(1.0 / m.minorRadius, aboutAxis(m.frame));
+                else
+                    return std::numeric_limits<double>::infinity();
+            }, map);
+        }
+
+        // a ball that holds a general fillet face's piece over the cell uv. A point is the ball's centre and the radius in a direction between the two contact
+        // directions, these normals of the moved supports at the centre: along the cell's centre line they turn by no more than the line's length times the
+        // supports' bend, the direction between them by that over the cosine of half their angle more, and across the cell by its share of the angle. Without a
+        // bound: about the centre line by the radius more
+        struct FilletReach {
+            Vector3 middle;
+            double reach = 0.0;
+        };
+        FilletReach FilletReachOf(const ssi::RollingBallSurface &s, const BBox &uv) {
+            const double r = s.Ball().Radius(), u = std::clamp(uv.Center().x, 0.0, s.Length());
+            const Curve<double, Vector3> &guide = s.Guide();
+            double speed = 1.0;
+            for (size_t i = 0; i + 1 < guide.poles.size(); ++i)
+                if (const double span = guide.knots[i + guide.degree + 1] - guide.knots[i + 1]; span > 0.0)
+                    speed = std::max(speed, (double)guide.degree * Norm(guide.poles[i + 1] - guide.poles[i]) / span);
+            const Vector3 centre = s.CentreAt(u);
+            const double along = 0.5 * uv.Size().x * speed + 2.0 * s.Slack(), angle = s.Ball().Opening(centre);
+            const double turnA = along * MostBend(s.Ball().MovedA(), centre, along), turnB = along * MostBend(s.Ball().MovedB(), centre, along), turn = std::max(turnA, turnB);
+            const double most = angle + turnA + turnB;
+            if (!(most < 0.95 * std::numbers::pi))
+                return {centre, along + r};
+            const double cross = most * 0.5 * uv.Size().y / s.Across();
+            return {s.PointAt({u, uv.Center().y}), along + r * std::min(2.0, turn * (1.0 + 1.0 / std::cos(0.5 * most)) + cross)};
+        }
+
+        // a cell of a face's picture and a ball that its piece of the surface lies in: no picture's scales let anything stretch, so about the cell's middle
+        // by half its two sides; a general fillet face's by `FilletReachOf`
+        struct PictureCell {
+            BBox uv;
+            Vector3 middle;
+            double reach = 0.0;
+
+            PictureCell(const Face3d &f, const BBox &uv) : uv(uv) {
+                const Vertex half = uv.Size() * 0.5;
+                if (const RollingBallMap *m = std::get_if<RollingBallMap>(&f.Map())) {
+                    const FilletReach cell = FilletReachOf(*m->surface, uv);
+                    middle = cell.middle;
+                    reach = cell.reach;
+                } else {
+                    middle = f.PointAt(uv.Center());
+                    reach = half.x + half.y;
+                }
+            }
+            std::array<PictureCell, 2> Halves(const Face3d &f) const {
+                const Vertex c = uv.Center();
+                BBox a = uv, b = uv;
+                if (uv.Size().x >= uv.Size().y)
+                    a.x1 = b.x0 = c.x;
+                else
+                    a.y1 = b.y0 = c.y;
+                return {PictureCell(f, a), PictureCell(f, b)};
+            }
+            // the face has nothing in the cell
+            bool IsEmpty(const Face3d &f) const {
+                const Vertex c = uv.Center();
+                return f.LocateAt(c) == Where::Outside && NearestTo(f.Domain().Edges(), c).d > 0.5 * Norm(uv.Size()) + ssi::fitTolerance;
+            }
+        };
+
+        // whether balls about the two faces' cells prove that they have no point in common but the vertices they share: of each pair that overlaps the larger
+        // halved, up to 4096 pairs, four times as many about each vertex. About a shared vertex a 256th of a general fillet's radius is left out: the
+        // two may touch there (a joint of the chain), and a cut that starts there runs on farther, neither bends that sharply. false: not told
+        bool AreApart(const Face3d &f, const Face3d &g, const std::vector<Vector3> &shared) {
+            const RollingBallMap *ball = std::get_if<RollingBallMap>(&g.Map());
+            const double about = ball ? ball->surface->Ball().Radius() / 256.0 : ssi::fitTolerance;
+            const auto isAbout = [&](const PictureCell &c, const Vector3 &p) { return Norm(c.middle - p) + c.reach <= about; };
+            std::vector<std::pair<PictureCell, PictureCell>> open{{PictureCell(f, f.Domain().Box()), PictureCell(g, g.Domain().Box())}};
+            for (size_t k = 0; !open.empty(); ++k) {
+                if (k == 4096 * (1 + 4 * shared.size()))
+                    return false;
+                const auto [a, b] = open.back();
+                open.pop_back();
+                if (Norm(a.middle - b.middle) > a.reach + b.reach || a.IsEmpty(f) || b.IsEmpty(g) ||
+                    std::ranges::any_of(shared, [&](const Vector3 &p) { return isAbout(a, p) && isAbout(b, p); }))
+                    continue;
+                if (a.reach >= b.reach)
+                    for (const PictureCell &half : a.Halves(f))
+                        open.push_back({half, b});
+                else
+                    for (const PictureCell &half : b.Halves(g))
+                        open.push_back({a, half});
+            }
+            return true;
+        }
+
+        // face f of s and face g of t, each alone; what the cut cannot tell counts as a crossing
+        bool CutEachOther(const Shape3d &s, uint32_t f, const Shape3d &t, uint32_t g, const std::vector<Vector3> &shared = {}) {
+            if (!s.Faces()[f].Box().Overlaps(t.Faces()[g].Box(), 0.0) || AreApart(s.Faces()[f], t.Faces()[g], shared))
+                return false;
+            const auto alone = [](const Shape3d &s, uint32_t k) {
+                std::vector<bool> isDropped(s.Faces().size(), true);
+                isDropped[k] = false;
+                return Shape3dBuilder(s, "Fillet", isDropped).Build();
+            };
+            try {
+                const ssi::Cuts cuts = ssi::CutsOf(alone(s, f), alone(t, g));
+                return cuts.refused || std::ranges::any_of(cuts.pairs, [](const ssi::PairCut &p) { return !p.pieces.empty(); });
+            } catch (const std::invalid_argument &) {
+                return true;
+            }
+        }
+
+        // s rounded or chamfered is out: the faces of cut (s with the contact lines imprinted) not dropped, in their order, then the new ones. The
+        // face of s that stands in the material added or taken off: one the new faces cross, or one of a shell that was inside another and is
+        // not any more, or the other way round. None: nothing does
+        std::optional<uint32_t> FaceInBand(const Shape3d &s, const Shape3d &out, const std::vector<bool> &isDropped) {
+            std::vector<std::optional<uint32_t>> index;
+            uint32_t made = 0;
+            for (const bool isGone : isDropped)
+                index.push_back(isGone ? std::nullopt : std::optional(made++));
+            const auto isTouching = [&](uint32_t f, uint32_t g) {
+                return std::ranges::any_of(out.Edges(), [&](const Edge3d &e) { return std::ranges::count(e.faces, f) > 0 && std::ranges::count(e.faces, g) > 0; });
+            };
+            const auto sharedBy = [&](uint32_t f, uint32_t g) {
+                std::array<std::set<uint32_t>, 2> of;
+                for (const Edge3d &e : out.Edges())
+                    for (size_t k = 0; k < 2; ++k)
+                        if (std::ranges::count(e.faces, k == 0 ? f : g) > 0)
+                            of[k].insert({e.start, e.end});
+                std::vector<Vector3> shared;
+                for (const uint32_t v : of[0])
+                    if (of[1].count(v))
+                        shared.push_back(out.Vertices()[v].point);
+                return shared;
+            };
+            for (uint32_t f = 0; f < (uint32_t)s.Faces().size(); ++f)
+                for (uint32_t g = made; index[f] && g < (uint32_t)out.Faces().size(); ++g)
+                    if (!isTouching(*index[f], g) && CutEachOther(out, *index[f], out, g, sharedBy(*index[f], g)))
+                        return f;
+            const auto isNew = [&](uint32_t h) { return std::ranges::any_of(out.Shells()[h].faces, [&](const OrientedFace &o) { return o.face >= made; }); };
+            const auto alone = [](const Shape3d &x, uint32_t h) {
+                std::vector<bool> isOther(x.Faces().size(), true);
+                for (const OrientedFace &o : x.Shells()[h].faces)
+                    isOther[o.face] = false;
+                Shape3d one = Shape3dBuilder(x, "Fillet", isOther).Build();
+                one.Assemble();
+                return one;
+            };
+            for (uint32_t h = 0; h < (uint32_t)s.Shells().size(); ++h) {
+                if (!isNew(h) || s.Shells().size() == 1)
+                    continue;
+                const Shape3d before = alone(s, h), after = alone(out, h);
+                for (uint32_t k = 0; k < (uint32_t)s.Shells().size(); ++k) {
+                    const uint32_t f = s.Shells()[k].faces.front().face;
+                    if (isNew(k))
+                        continue;
+                    const std::optional<Vertex> uv = s.Faces()[f].Domain().Edges().InteriorPoint();
+                    if (uv && before.Locate(s.Faces()[f].PointAt(*uv)) != after.Locate(s.Faces()[f].PointAt(*uv)))
+                        return f;
+                }
+            }
+            return std::nullopt;
+        }
+
+        bool IsLeftOpen(const Shape3d &out, const Shape3d &s) {
+            const auto open = [](const Shape3d &x) { return std::ranges::count_if(x.Shells(), [&](const Shell3d &h) { return !h.IsClosed(x); }); };
+            return open(out) > open(s);
+        }
+
+        // crossings: every place where c's contact line on the face meets the surface across the border edge e. The line leaves the face where e changes to
+        // its other side: all of e's own crossings are among them, so beside each e lies on one side up to the next, and at one on another branch of the
+        // two surfaces' cut on the same side before and after. The first from the vertex v on, or e's far end where the line runs through it
+        std::optional<Vector3> CrossingOfBorder(const Shape3d &s, uint32_t face, const Edge3d &e, uint32_t v, const std::vector<Vector3> &crossings, const ChainFillet &c, size_t side) {
+            const bool isForward = e.start == v;
+            const Vector3 far = s.Vertices()[isForward ? e.end : e.start].point;
+            const double rounding = ssi::PointRounding(Norm(far));
+            const auto pointAt = [&](double t) { return OnCurve(e, isForward ? t : 1.0 - t); };
+            std::optional<Vector3> atFar;
+            std::vector<std::pair<double, Vector3>> on;
+            for (const Vector3 &p : crossings) {
+                const double t = isForward ? e.NearestFraction(p) : 1.0 - e.NearestFraction(p);
+                if (Norm(p - far) <= rounding)
+                    atFar = p;
+                else if (t > 0.0 && t < 1.0)
+                    on.push_back({t, p});
+            }
+            std::ranges::sort(on, {}, [](const auto &x) { return x.first; });
+            const auto isPast = [&](double t) { return c.IsPast(s.Faces()[face].Map(), side, pointAt(t)); };
+            double before = 0.0;
+            for (size_t k = 0, next = 0; k < on.size(); k = next) {
+                // several with one foot on e (one crossing found twice; the surface across met on both of its sides): the one that lies there
+                const double t = on[k].first;
+                Vector3 best = on[k].second;
+                for (next = k + 1; next < on.size() && on[next].first - t <= rounding / e.Length(); ++next)
+                    if (Norm(on[next].second - pointAt(t)) < Norm(best - pointAt(t)))
+                        best = on[next].second;
+                const double after = next == on.size() ? 1.0 : on[next].first;
+                if (isPast(t - (t - before) / 64.0) != isPast(t + (after - t) / 64.0))
+                    return best;
+                before = t;
+            }
+            return atFar;
+        }
+
+        // where c's contact line on the face crosses the edge e first from its vertex v on, bisected on e
+        std::optional<Vector3> LeavingOver(const Shape3d &s, uint32_t face, const Edge3d &e, uint32_t v, const ChainFillet &c, size_t side, double r) {
+            const auto isPast = [&](double t) { return c.IsPast(s.Faces()[face].Map(), side, OnCurve(e, t)); };
+            const double from = e.start == v ? 0.0 : 1.0, step = (e.start == v ? 1.0 : -1.0) * std::min(1.0 / 64.0, 0.125 * r / e.Length());
+            const bool isPastFrom = isPast(from);
+            double lo = from, hi = from;
+            for (int k = 1; std::abs(step * k) <= 1.0 && isPast(hi) == isPastFrom; ++k) {
+                lo = hi;
+                hi = from + step * k;
+            }
+            if (isPast(hi) == isPastFrom)
+                return std::nullopt;
+            for (double m = 0.5 * (lo + hi); m != lo && m != hi; m = 0.5 * (lo + hi))
+                (isPast(m) == isPastFrom ? lo : hi) = m;
+            return OnCurve(e, hi);
+        }
+
+        // a side of a tangent chain turns into another face at the joint v: the one ball that both stretches share touches the edge between the two
+        // faces, where a stretch's contact line crosses it. Its contact points by side, by c's own lines; none where no side or both turn. next: the
+        // other stretch's faces there
+        std::optional<std::array<Vector3, 2>> SharedAtJoint(const Shape3d &s, const ChainFillet &c, size_t end, const std::array<uint32_t, 2> &next, uint32_t v, double r) {
+            const std::array<uint32_t, 2> &sides = end == 0 ? c.chain.faces.front() : c.chain.faces.back();
+            const auto isKept = [&](uint32_t f) { return std::ranges::any_of(next, [&](uint32_t g) { return f == g || ssi::IsOnOneSurface(s.Faces()[f], s.Faces()[g]); }); };
+            if (isKept(sides[0]) == isKept(sides[1]))
+                return std::nullopt;
+            const size_t side = isKept(sides[0]) ? 1 : 0;
+            const auto between = std::ranges::find_if(s.Edges(), [&](const Edge3d &e) {
+                const auto holds = [&](uint32_t f) { return std::ranges::count(e.faces, f) == 1; };
+                return (e.start == v || e.end == v) && e.faces.size() == 2 && holds(sides[side]) && !holds(sides[1 - side]) && (holds(next[0]) || holds(next[1]));
+            });
+            if (between == s.Edges().end())
+                return std::nullopt;
+            const std::optional<Vector3> p = LeavingOver(s, sides[side], *between, v, c, side, r);
+            if (!p)
+                return std::nullopt;
+            std::array<Vector3, 2> out;
+            out[side] = *p;
+            const GeneralContact *g = std::get_if<GeneralContact>(&c.lines[side]);
+            if (!g)
+                out[1 - side] = std::visit([&](const auto &l) { return l.PointOpposite(out[side]); }, c.lines[1 - side]);
+            else
+                out[1 - side] = g->isFirst ? g->ball->OnB(g->CentreOf(out[side])) : g->ball->OnA(g->CentreOf(out[side]));
+            return out;
+        }
+
+        // for `Imprint`: each face its own source, its index in the solid's place
+        FaceSources EachItself(const Shape3d &s) {
+            FaceSources of(s.Faces().size());
+            for (uint32_t f = 0; f < (uint32_t)of.size(); ++f)
+                of[f].push_back({0, f, {}});
+            return of;
+        }
+
+        // a seam bounds nothing: the strip beside a rounded edge runs on across it up to the contact lines (made), in every piece of the edge's own
+        // face. of: per face of cut the face it is a piece of (`EachItself`). Returned: each face added, and the one of the strip it lies beside
+        std::vector<std::array<uint32_t, 2>> AcrossSeams(const Shape3d &cut, const std::vector<uint32_t> &made, const FaceSources &of, std::vector<bool> &isDropped) {
+            std::vector<std::array<uint32_t, 2>> added;
+            for (bool isGrown = true; isGrown;) {
+                isGrown = false;
+                for (uint32_t e = 0; e < (uint32_t)cut.Edges().size(); ++e) {
+                    const std::vector<uint32_t> &sides = cut.Edges()[e].faces;
+                    if (sides.size() != 2 || isDropped[sides[0]] == isDropped[sides[1]] || of[sides[0]].front().solid != of[sides[1]].front().solid || std::ranges::count(made, e) > 0)
+                        continue;
+                    added.push_back(isDropped[sides[0]] ? std::array{sides[1], sides[0]} : std::array{sides[0], sides[1]});
+                    isDropped[added.back()[0]] = isGrown = true;
+                }
+            }
+            return added;
+        }
+
         // the end face takes the cap by the outlines' symmetric difference: one rule loses its corner at an outer corner
         // and gains what the fillet uncovers at a wall. A corner's sphere: its frame's x towards the vertex, so that the
         // piece lies about its equator. A made contact edge belongs to the chain whose fillet surface lies nearest its
         // middle
-        Shape3d FilletedChains(const Shape3d &s, const std::vector<ChainFillet> &chains, double r, const std::set<uint32_t> &joints, const Setbacks &setbacks) {
+        // near: none, a face whose box meets a band's is written there and the chains are built without the tool; none is returned where such a
+        // face does stand in the band. Given, the tool takes the material
+        std::optional<Shape3d> ChainsFilleted(const Shape3d &s, const std::vector<ChainFillet> &chains, double r, const std::set<uint32_t> &joints, const Setbacks &setbacks,
+                                              std::optional<uint32_t> &near) {
             const size_t m = chains.size();
+            const bool isByTool = near.has_value();
             std::map<uint32_t, std::vector<std::pair<size_t, size_t>>> endsAt;
             for (size_t j = 0; j < m; ++j)
                 for (size_t k = 0; k < 2; ++k)
@@ -1626,6 +2224,11 @@ namespace planex2d {
                             ends[j].contact[k][side] = mitre->second.ContactOf(j, sides[k][side]);
                         continue;
                     }
+                    if (const std::shared_ptr<const CornerDome> &dome = chains[j].dome[k]) {
+                        for (size_t side = 0; side < 2; ++side)
+                            ends[j].contact[k][side] = dome->ContactOn(sides[k][side], corners[k]);
+                        continue;
+                    }
                     if (joints.count(corners[k])) {
                         for (size_t side = 0; side < 2; ++side)
                             ends[j].contact[k][side] = std::visit([&](const auto &line) { return line.PointOpposite(s.Vertices()[corners[k]].point); }, chains[j].lines[side]);
@@ -1642,7 +2245,7 @@ namespace planex2d {
                                 if (e != from && (x.start == at || x.end == at) && x.faces.size() == 2 && (x.faces[0] == on || x.faces[1] == on))
                                     next = e;
                             }
-                            if (!next || step == s.Edges().size())
+                            if (!next || step == s.Edges().size() || std::ranges::count(chains[j].chain.edges, *next) > 0)
                                 throw std::invalid_argument("Fillet: the contact line of edge " + s.EdgeText(edge) + " meets no face at the edge's end near " + PointText(corner));
                             const Edge3d &e = s.Edges()[*next];
                             const uint32_t across = e.faces[0] == on ? e.faces[1] : e.faces[0], far = e.start == at ? e.end : e.start;
@@ -1655,44 +2258,79 @@ namespace planex2d {
                             // an end face running smoothly into one of the edge's faces (a neighbouring fillet): its surface beyond
                             // its own border is no wall to stop at
                             const bool isSmooth = IsTouchAt(ending, s.Faces()[sides[k][0]].Map(), corner) || IsTouchAt(ending, s.Faces()[sides[k][1]].Map(), corner);
-                            const auto isAccepted = [&](const Vector3 &p) { return !isSmooth || s.Faces()[across].Locate(p) != Where::Outside; };
+                            const auto isOnAcross = [&](const Vector3 &p) { return !isSmooth || s.Faces()[across].Locate(p) != Where::Outside; };
                             const bool isSeam = IsTouchAt(ending, s.Faces()[on].Map(), s.Vertices()[at].point);
                             const Vector3 inside = OnCurve(s.Edges()[endEdges[k]], s.Edges()[endEdges[k]].start == corners[k] ? 1.0 / 8.0 : 7.0 / 8.0);
-                            const std::optional<Vector3> end = !isSeam && std::holds_alternative<NormalSweepMap>(ending)
-                                                                   ? EndOnSide(chains[j].lines[side], ending, k == 0, 0.1 * r, isAccepted)
-                                                               : !isSeam && std::holds_alternative<RollingBallMap>(ending)
-                                                                   ? EndOnFillet(chains[j].lines[side], *std::get<RollingBallMap>(ending).surface, k == 0,
-                                                                                 std::visit([&](const auto &l) { return l.PointOpposite(inside); }, chains[j].lines[side]),
-                                                                                 Norm(corner - inside) + 8.0 * r, [](const Vector3 &) { return true; })
-                                                                   : std::visit([&](const auto &line) {
-                                                                         return isSeam ? SeamCrossing(s, on, *next, line, inside, corner * 2.0 - inside)
-                                                                                       : line.EndOn(wall, k == 0, isAccepted);
-                                                                     }, chains[j].lines[side]);
-                            if (!end) {
-                                if (!isSmooth)
-                                    throw std::invalid_argument("Fillet: the contact line of edge " + s.EdgeText(edge) + " does not end on the face at the edge's end near " +
-                                                                PointText(corner) + " (the fillet would run past that face)");
-                                from = *next;
-                                at = far;
-                                continue;
+                            // where the outline turns away from the contact line at the vertex the line passes it inside the face and ends on the neighbour's
+                            // surface run on, anywhere back to the edge's other end; else it leaves the face over the first border edge that it crosses
+                            const Vector3 opposite = std::visit([&](const auto &l) { return l.PointOpposite(corner); }, chains[j].lines[side]);
+                            const Vector3 toContact = Normalized(opposite - corner), leaving = Normalized(e.TangentAtFraction(e.start == at ? 0.0 : 1.0)) * (e.start == at ? 1.0 : -1.0);
+                            // along the rounded edge's own line (a neighbouring fillet's end arc): the side it bends to, by its first 64th
+                            const bool isAlong = std::abs(Dot(leaving, toContact)) <= 1e-6;
+                            const bool isTurnedAway = step == 0 && (isAlong ? Dot(OnCurve(e, e.start == at ? 1.0 / 64.0 : 63.0 / 64.0) - corner, toContact) < -ssi::PointRounding(Norm(corner))
+                                                                            : Dot(leaving, toContact) < 0.0);
+                            ContactLine line = chains[j].lines[side];
+                            if (StraightContact *straight = std::get_if<StraightContact>(&line)) {
+                                straight->reach = std::max(straight->reach, straight->length);
+                                const BBox3 border = e.TightBox();
+                                for (const double x : {border.lo.x, border.hi.x})
+                                    for (const double y : {border.lo.y, border.hi.y})
+                                        for (const double z : {border.lo.z, border.hi.z})
+                                            straight->reach = std::max(straight->reach, Norm(straight->PointOpposite({x, y, z}) - opposite) + r);
                             }
-                            const Along along = WhereAlong(s, on, *next, at, *end);
-                            const bool isPastStart = along != Along::Before, isOnEdge = along == Along::On;
-                            const bool isInside = along == Along::Before && s.Faces()[on].Locate(*end) == Where::Inside;
-                            if (isOnEdge || (isInside && step == 0)) {
+                            const auto endWhere = [&](const auto &isAccepted) -> std::optional<Vector3> {
+                                if (std::holds_alternative<NormalSweepMap>(ending))
+                                    return EndOnSide(line, ending, k == 0, 0.1 * r, isAccepted, 1.0);
+                                if (const RollingBallMap *fillet = std::get_if<RollingBallMap>(&ending))
+                                    return EndOnFillet(line, *fillet->surface, k == 0, std::visit([&](const auto &l) { return l.PointOpposite(inside); }, line), Norm(corner - inside) + 8.0 * r,
+                                                       isAccepted);
+                                return std::visit([&](const auto &l) { return l.EndOn(wall, k == 0, isAccepted, 1.0); }, line);
+                            };
+                            std::optional<Vector3> end;
+                            if (isSeam && !isTurnedAway) {
+                                // a face that meets the edge's other face at the vertex is the end (a neighbouring fillet's); any other one whose joint is crossed before the
+                                // edge ends there is rolled on
+                                const bool isEnd = std::ranges::any_of(s.Edges(), [&](const Edge3d &x) {
+                                    return (x.start == corners[k] || x.end == corners[k]) && std::ranges::count(x.faces, across) > 0 && std::ranges::count(x.faces, sides[k][1 - side]) > 0;
+                                });
+                                if (!isEnd && IsSmoothJoint(s, *next)) {
+                                    const Vector3 start = s.Vertices()[s.Edges()[endEdges[k]].start == corners[k] ? s.Edges()[endEdges[k]].end : s.Edges()[endEdges[k]].start].point;
+                                    const std::optional<Edge> along = std::visit([&](const auto &l) { return l.PictureOn(s.Faces()[on], l.PointOpposite(start), opposite); }, line);
+                                    const std::optional<Vector3> crossed = along ? LeavesOver(s, on, *along, *next) : std::nullopt;
+                                    if (crossed && Norm(*crossed - opposite) > ssi::fitTolerance)
+                                        RefuseJointCrossed(s, edge, *next, *crossed);
+                                }
+                                end = std::visit([&](const auto &l) { return SeamCrossing(s, on, *next, l, inside, corner * 2.0 - inside); }, line);
+                            } else {
+                                std::vector<Vector3> crossings;
+                                endWhere([&](const Vector3 &p) {
+                                    crossings.push_back(p);
+                                    return false;
+                                });
+                                std::optional<Vector3> chosen;
+                                if (!isTurnedAway)
+                                    chosen = CrossingOfBorder(s, on, e, at, crossings, chains[j], side);
+                                else
+                                    for (const Vector3 &p : crossings)
+                                        if (s.Faces()[on].Locate(p) == Where::Inside && isOnAcross(p) && (!chosen || Norm(p - opposite) < Norm(*chosen - opposite)))
+                                            chosen = p;
+                                if (chosen)
+                                    end = endWhere([&](const Vector3 &p) { return p == *chosen; });
+                                if (isTurnedAway && !end && !isSmooth)
+                                    throw std::invalid_argument("Fillet: size " + NumberText(r) + ": edge " + s.EdgeText(edge) + " is too short for it: the outline of face " + std::to_string(on) +
+                                                                " turns away at the edge's end near " + PointText(corner) + ", and the contact line meets the face there before the edge begins");
+                            }
+                            if (end) {
                                 for (const Edge3d &x : s.Edges())
                                     if (x.start == at || x.end == at || x.start == far || x.end == far)
                                         atEnds.insert(x.faces.begin(), x.faces.end());
                                 ends[j].contact[k][side] = *end;
                                 ends[j].endFace[k][side] = across;
-                                ends[j].isEnding[k][side] = isOnEdge;
+                                ends[j].isEnding[k][side] = !isTurnedAway;
                                 ends[j].isBeyond[k][side] = step > 0;
                                 ends[j].isOnSeam[k][side] = isSeam;
                                 break;
                             }
-                            if (!isPastStart || isInside)
-                                throw std::invalid_argument("Fillet: the contact line of edge " + s.EdgeText(edge) + " leaves face " + std::to_string(on) + " at " + PointText(*end) +
-                                                            " before the end near " + PointText(corner));
                             from = *next;
                             at = far;
                         }
@@ -1711,6 +2349,12 @@ namespace planex2d {
                     });
                 };
                 const double fit = isCopied(list[0]) || isCopied(list[1]) ? 4.0 * supportFit : 0.0;
+                for (size_t i = 0; i < 2; ++i) {
+                    const auto &[j, end] = list[i];
+                    const Chain &other = chains[list[1 - i].first].chain;
+                    if (const std::optional<std::array<Vector3, 2>> shared = SharedAtJoint(s, chains[j], end, list[1 - i].second == 0 ? other.faces.front() : other.faces.back(), v, r))
+                        ends[j].contact[end] = *shared;
+                }
                 for (const Vector3 &p : ends[list[0].first].contact[list[0].second]) {
                     std::array<Vector3, 2> &other = ends[list[1].first].contact[list[1].second];
                     const double rounding = std::max(fit, ssi::PointRounding(Norm(p)));
@@ -1721,6 +2365,15 @@ namespace planex2d {
                         throw std::invalid_argument("Fillet: the faces along the tangent chain change away from its vertex at " + PointText(s.Vertices()[v].point) + ": not built yet");
                 }
             }
+            std::vector<std::shared_ptr<const CornerDome>> between;
+            for (size_t j = 0; j < m; ++j) {
+                if (chains[j].dome[1])
+                    between.push_back(chains[j].dome[1]);
+                for (size_t side = 0; side < 2 && chains[j].HasDome(); ++side)
+                    if (!(Dot(ends[j].contact[1][side] - ends[j].contact[0][side], std::get<StraightContact>(chains[j].lines[side]).along) > 2.0 * ssi::fitTolerance))
+                        throw std::invalid_argument("Fillet: size " + NumberText(r) + ": edge " + s.EdgeText(chains[j].edge) + " is too short for it: the corners over the smaller roundings at its ends meet");
+            }
+            CornerFaces domes(std::move(between));
             std::vector<SurfaceMap> fillets;
             for (const ChainFillet &c : chains)
                 fillets.push_back(FaceOf(c));
@@ -1732,11 +2385,19 @@ namespace planex2d {
             const auto byTool = [&](const std::string &near) {
                 if (!setbacks.empty())
                     throw std::invalid_argument("Fillet: size " + NumberText(r) + ": a feature in a rounded edge's band, with setbacks: not built yet");
+                if (!domes.IsEmpty())
+                    throw std::invalid_argument("Fillet: size " + NumberText(r) + ": a feature in a rounded edge's band (" + near + ") beside a corner over a smaller rounding: not built yet");
                 Shape3d result = s;
                 for (size_t j = 0; j < m; ++j) try {
                     if (!chains[j].at.isOuter)
                         throw std::invalid_argument("Fillet: size " + NumberText(r) + ": a feature in the band of inner edge " + s.EdgeText(chains[j].edge) + " (" + near + "): not built yet");
-                    result = Subtract(result, Kept(s, ToolOf(s, chains[j].chain.faces.front(), SpineOf(s, chains[j]), chains[j], ends[j], fillets[j]), chains[j].chain.faces.front(), r));
+                    const std::array<uint32_t, 2> &sides = chains[j].chain.faces.front();
+                    // each end on faces of the part, not at a corner of the call, one of them on more than one
+                    const auto isEnding = [&](size_t k) { return ends[j].endFace[k][0] && ends[j].endFace[k][1]; };
+                    const auto isSingle = [&](size_t k) { return ends[j].endFace[k][0] == ends[j].endFace[k][1] && !ends[j].isBeyond[k][0] && !ends[j].isBeyond[k][1]; };
+                    const bool isRunOn = isEnding(0) && isEnding(1) && !(isSingle(0) && isSingle(1)) && std::ranges::all_of(chains[j].chain.faces, [&](const auto &f) { return f == sides; });
+                    const Shape3d tool = isRunOn ? ToolRunOn(s, chains[j], chains[j], sides[0], sides[1], sides[1]).first : ToolOf(s, sides, SpineOf(s, chains[j]), chains[j], ends[j], fillets[j]);
+                    result = Subtract(result, Kept(s, tool, sides, {tool.Faces()[0], tool.Faces()[1]}, chains[j].chain, r));
                 } catch (const std::invalid_argument &x) {
                     const std::string message = x.what();
                     throw std::invalid_argument(message.starts_with("Fillet: ") ? message : "Fillet: size " + NumberText(r) + ": a feature in the band of edge " + s.EdgeText(chains[j].edge) +
@@ -1744,8 +2405,8 @@ namespace planex2d {
                 }
                 return result;
             };
-            // a conservative test; any other face whose box overlaps the band's may stand in the band (a hole, a
-            // boss, a cavity under it)
+            // a first filter; any other face whose box overlaps the band's may stand in the band (a hole, a boss, a cavity under it)
+            std::vector<uint32_t> suspects;
             std::set<uint32_t> own = atEnds;
             for (const ChainFillet &c : chains) {
                 for (const std::array<uint32_t, 2> &f : c.chain.faces)
@@ -1776,8 +2437,12 @@ namespace planex2d {
                 // only: a quarter of the reach on the plain kinds, the whole of it on the general one
                 for (uint32_t f = 0; f < (uint32_t)s.Faces().size(); ++f)
                     if (!own.count(f) && BoxAround(s.Faces()[f]).Overlaps(box, (chains[j].fixed ? 0.25 : 1.0) * reach))
-                        return byTool("face " + std::to_string(f));
+                        suspects.push_back(f);
             }
+            if (isByTool)
+                return byTool("face " + std::to_string(*near));
+            if (!suspects.empty())
+                near = suspects.front();
             std::map<uint32_t, SetbackRing> ringAt;
             for (const auto &[v, corner] : cornerAt)
                 if (!corner.stops.empty())
@@ -1807,14 +2472,35 @@ namespace planex2d {
                     for (size_t i = 0; i < n; ++i) {
                         const uint32_t on = chain.faces[i][side];
                         const auto opposite = [&](uint32_t v) { return std::visit([&](const auto &l) { return l.PointOpposite(s.Vertices()[v].point); }, line); };
-                        const Vector3 from = i == 0 ? ends[j].contact[0][side] : opposite(chain.vertices[i]);
-                        const Vector3 to = i + 1 == n ? ends[j].contact[1][side] : opposite(chain.vertices[i + 1]);
+                        // where the line passes from one of the chain's faces into the next: over the edge between them
+                        const auto passing = [&](size_t next) {
+                            const uint32_t v = chain.vertices[next], f = chain.faces[next - 1][side], g = chain.faces[next][side];
+                            const auto between = std::ranges::find_if(s.Edges(), [&](const Edge3d &e) {
+                                return f != g && (e.start == v || e.end == v) && e.faces.size() == 2 && std::minmax(e.faces[0], e.faces[1]) == std::minmax(f, g);
+                            });
+                            const std::optional<Vector3> q = between == s.Edges().end() ? std::nullopt : LeavingOver(s, f, *between, v, chains[j], side, r);
+                            return q ? std::visit([&](const auto &l) { return l.PointOpposite(*q); }, line) : opposite(v);
+                        };
+                        const Vector3 from = i == 0 ? ends[j].contact[0][side] : passing(i);
+                        const Vector3 to = i + 1 == n ? ends[j].contact[1][side] : passing(i + 1);
                         if (isDrawn(on, from, to, std::visit([&](const auto &l) { return l.PointOpposite(OnCurve(s.Edges()[chain.edges[i]], 0.5)); }, line)))
                             continue;
                         const std::optional<Edge> picture = std::visit([&](const auto &l) { return l.PictureOn(s.Faces()[on], from, to); }, line);
                         if (!picture)
                             throw std::invalid_argument("Fillet: the contact line on face " + std::to_string(on) + " could not be drawn (edge " + s.EdgeText(chains[j].edge) + ")");
-                        for (const Edge &piece : OverSeams(s.Faces()[on], *picture))
+                        for (uint32_t x = 0; x < (uint32_t)s.Edges().size(); ++x) {
+                            const Edge3d &border = s.Edges()[x];
+                            if (border.faces.size() != 2 || (border.faces[0] != on && border.faces[1] != on) || std::ranges::count(chain.vertices, border.start) + std::ranges::count(chain.vertices, border.end) > 0 ||
+                                !BoxOf(*picture).Overlaps(BoxOf(PictureOf(s, on, x)), ssi::fitTolerance))
+                                continue;
+                            const std::optional<Vector3> at = LeavesOver(s, on, *picture, x);
+                            if (at && std::min(Norm(*at - from), Norm(*at - to)) > ssi::fitTolerance && IsSmoothJoint(s, x) && IsTowardsBall(s, x, on, *at, chains[j].at.ball, to - from, r)) {
+                                // no feature in the band: the tool would carry this ball on as well
+                                near.reset();
+                                RefuseJointCrossed(s, chains[j].edge, x, *at);
+                            }
+                        }
+                        for (const Edge &piece : InTurnOf(s.Faces()[on], {*picture}))
                             drawn.push_back({on, piece, FaceCurve::Kind::Drawn});
                     }
                     for (size_t k = 0; k < 2; ++k)
@@ -1822,16 +2508,17 @@ namespace planex2d {
                             const Face3d &f = s.Faces()[sides[k][side]];
                             const Vector3 corner = s.Vertices()[corners[k]].point, &contact = ends[j].contact[k][side];
                             const std::optional<Edge> closing = ssi::CutPicture(f.Map(), f.Map(), s.Faces()[*ends[j].endFace[k][side]].Map(), f.Map(),
-                                                                                Line(f.UVOf(corner), f.UVOf(contact)), corner, contact,
-                                                                                f.UVOf(corner * 0.875 + contact * 0.125), ssi::fitTolerance);
+                                                                                Line(f.UVOf(corner), NearestCopy(f.Map(), contact, f.UVOf(corner))), corner, contact,
+                                                                                NearestCopy(f.Map(), corner * 0.875 + contact * 0.125, f.UVOf(corner)), ssi::fitTolerance);
                             if (!closing)
                                 throw std::invalid_argument("Fillet: the end of the strip on face " + std::to_string(sides[k][side]) + " could not be drawn (edge " +
                                                             std::to_string(chains[j].edge) + ")");
-                            for (const Edge &piece : OverSeams(f, *closing))
+                            for (const Edge &piece : InTurnOf(f, {*closing}))
                                 drawn.push_back({sides[k][side], piece, FaceCurve::Kind::Drawn});
                         }
                 }
             }
+            domes.Draw(s, drawn);
             for (const auto &[v, ring] : ringAt)
                 for (size_t i = 0; i < ring.border.size(); ++i)
                     if (!ring.border[i].isArc)
@@ -1847,7 +2534,12 @@ namespace planex2d {
                     drawn.push_back({mitre.own[0], *cutOff, FaceCurve::Kind::Drawn});
                 }
             Shape3d cut = s;
-            const std::vector<uint32_t> made = cut.Imprint(drawn);
+            if (!domes.IsEmpty())
+                cut.ForgetCuts();
+            FaceSources of = EachItself(s);
+            const std::vector<uint32_t> made = cut.Imprint(drawn, {}, {}, {}, &of);
+            if (!domes.IsEmpty())
+                domes.Find(cut, made);
             // a mitre's vertices: q, m (p where isPast) and t
             std::map<uint32_t, std::array<uint32_t, 3>> mitreAt;
             for (const auto &[v, mitre] : mitres)
@@ -1858,25 +2550,31 @@ namespace planex2d {
                     if (!ring.border[i].isArc)
                         conicMiddles.insert(NearestVertex(cut, ring.border[i].PointAt(0.5)));
             std::vector<uint32_t> kept, keptBy, endVertices;
-            for (const ChainFillet &c : chains) {
-                for (size_t i = 0; i < c.chain.edges.size(); ++i) {
-                    const std::optional<uint32_t> p = VertexAt(cut, s.Vertices()[c.chain.vertices[i]].point), q = VertexAt(cut, s.Vertices()[c.chain.vertices[i + 1]].point);
-                    std::optional<uint32_t> found;
-                    for (uint32_t e = 0; e < (uint32_t)cut.Edges().size() && p && q; ++e) {
-                        const Edge3d &x = cut.Edges()[e];
-                        // of several between the two vertices the one that runs where the edge does
-                        const Vector3 middle = OnCurve(s.Edges()[c.chain.edges[i]], 0.5);
-                        if (x.faces.size() == 2 && ((x.start == *p && x.end == *q) || (x.start == *q && x.end == *p)) &&
-                            (!found || Norm(OnCurve(x, 0.5) - middle) < Norm(OnCurve(cut.Edges()[*found], 0.5) - middle)))
-                            found = e;
-                    }
-                    if (!found)
-                        throw std::invalid_argument("Fillet: edge " + s.EdgeText(c.chain.edges[i]) + " was lost in the imprint of its contact lines");
-                    kept.push_back(*found);
-                    keptBy.push_back((uint32_t)(&c - chains.data()));
+            const auto keep = [&](uint32_t edge, uint32_t by) {
+                const Edge3d &own = s.Edges()[edge];
+                const std::optional<uint32_t> p = VertexAt(cut, s.Vertices()[own.start].point), q = VertexAt(cut, s.Vertices()[own.end].point);
+                std::optional<uint32_t> found;
+                for (uint32_t e = 0; e < (uint32_t)cut.Edges().size() && p && q; ++e) {
+                    const Edge3d &x = cut.Edges()[e];
+                    // of several between the two vertices the one that runs where the edge does
+                    const Vector3 middle = OnCurve(own, 0.5);
+                    if (x.faces.size() == 2 && ((x.start == *p && x.end == *q) || (x.start == *q && x.end == *p)) &&
+                        (!found || Norm(OnCurve(x, 0.5) - middle) < Norm(OnCurve(cut.Edges()[*found], 0.5) - middle)))
+                        found = e;
                 }
-                for (const uint32_t v : {c.chain.vertices.front(), c.chain.vertices.back()})
-                    if (!cornerAt.count(v) && !joints.count(v) && !mitres.count(v))
+                if (!found)
+                    throw std::invalid_argument("Fillet: edge " + s.EdgeText(edge) + " was lost in the imprint of its contact lines");
+                kept.push_back(*found);
+                keptBy.push_back(by);
+            };
+            for (uint32_t j = 0; j < (uint32_t)m; ++j) {
+                const ChainFillet &c = chains[j];
+                for (const uint32_t edge : c.chain.edges)
+                    keep(edge, j);
+                if (c.dome[1])
+                    keep(c.dome[1]->arc, j);
+                for (size_t k = 0; k < 2; ++k)
+                    if (const uint32_t v = k == 0 ? c.chain.vertices.front() : c.chain.vertices.back(); !c.dome[k] && !cornerAt.count(v) && !joints.count(v) && !mitres.count(v))
                         endVertices.push_back(*VertexAt(cut, s.Vertices()[v].point));
             }
             // a face holding edges of two chains (a corner's) is no chain's strip
@@ -1894,15 +2592,272 @@ namespace planex2d {
             for (const uint32_t e : kept)
                 for (const uint32_t f : cut.Edges()[e].faces)
                     isDropped[f] = true;
+            for (const auto &[f, beside] : AcrossSeams(cut, made, of, isDropped)) {
+                stripOf[f] = stripOf[beside];
+                isShared[f] = isShared[beside];
+                chainsOn[f] = chainsOn[beside];
+            }
+            std::vector<bool> isKept(cut.Edges().size(), false), isMade(cut.Edges().size(), false);
+            for (const uint32_t e : kept)
+                isKept[e] = true;
+            for (const uint32_t e : made)
+                isMade[e] = true;
+            const auto isBorderOfStrip = [&](uint32_t e) {
+                const Edge3d &x = cut.Edges()[e];
+                return !isKept[e] && !isMade[e] && x.faces.size() == 2 && isDropped[x.faces[0]] != isDropped[x.faces[1]];
+            };
+            const auto keptFaceOf = [&](uint32_t e) { return isDropped[cut.Edges()[e].faces[0]] ? cut.Edges()[e].faces[1] : cut.Edges()[e].faces[0]; };
+            const auto otherFace = [&](uint32_t e, uint32_t f) { return cut.Edges()[e].faces[0] == f ? cut.Edges()[e].faces[1] : cut.Edges()[e].faces[0]; };
+            const auto farEnd = [&](uint32_t e, uint32_t v) { return cut.Edges()[e].start == v ? cut.Edges()[e].end : cut.Edges()[e].start; };
+            const auto pointOf = [&](uint32_t v) { return cut.Vertices()[v].point; };
+            const auto edgeAt = [&](uint32_t v, const auto &isWanted) {
+                std::optional<uint32_t> found;
+                for (uint32_t e = 0; e < (uint32_t)cut.Edges().size(); ++e)
+                    if ((cut.Edges()[e].start == v || cut.Edges()[e].end == v) && isWanted(e))
+                        found = e;
+                return found;
+            };
+            // an end's faces in the order in which the strips' border passes them, from the first contact point to the second; between two of them the edge they
+            // share and its vertex on that border (at a vertex where several faces meet, those in between)
+            struct EndFaces {
+                std::vector<uint32_t> border, faces, between, from;
+                std::array<std::vector<uint32_t>, 2> closing;
+            };
+            const auto cornerOf = [&](size_t j, size_t k) { return *VertexAt(cut, s.Vertices()[k == 0 ? chains[j].chain.vertices.front() : chains[j].chain.vertices.back()].point); };
+            const auto contactsAt = [&](size_t j, size_t k) { return std::array{NearestVertex(cut, ends[j].contact[k][0]), NearestVertex(cut, ends[j].contact[k][1])}; };
+            // the strip's closing cut from the vertex to a contact point, where the outline turns away there: in pieces where it crosses the face's seam
+            const auto closingOf = [&](size_t j, size_t k, size_t side) {
+                const uint32_t corner = cornerOf(j, k);
+                const std::array<uint32_t, 2> contactAt = contactsAt(j, k);
+                for (uint32_t first = 0; first < (uint32_t)cut.Edges().size(); ++first) {
+                    if (!isMade[first] || (cut.Edges()[first].start != corner && cut.Edges()[first].end != corner))
+                        continue;
+                    std::vector<uint32_t> way{first};
+                    uint32_t at = farEnd(first, corner);
+                    while (at != contactAt[side] && at != contactAt[1 - side] && at != corner) {
+                        const std::optional<uint32_t> next = edgeAt(at, [&](uint32_t e) { return isMade[e] && e != way.back(); });
+                        if (!next || way.size() == made.size())
+                            break;
+                        way.push_back(*next);
+                        at = farEnd(*next, at);
+                    }
+                    if (at == contactAt[side])
+                        return way;
+                }
+                return std::vector<uint32_t>{};
+            };
+            // the face beyond a closing cut is what is left of the chain's own, no end face
+            const auto endFacesOf = [&](size_t j, size_t k) -> std::optional<EndFaces> {
+                EndFaces out;
+                const uint32_t corner = cornerOf(j, k);
+                const std::array<uint32_t, 2> contactAt = contactsAt(j, k);
+                for (size_t side = 0; side < 2; ++side)
+                    if (!ends[j].isEnding[k][side]) {
+                        out.closing[side] = closingOf(j, k, side);
+                        if (out.closing[side].empty())
+                            return std::nullopt;
+                    }
+                uint32_t previous = (uint32_t)cut.Edges().size(), at = contactAt[0];
+                std::array<size_t, 2> closed{};
+                while (at != contactAt[1]) {
+                    std::optional<uint32_t> piece;
+                    if (closed[0] < out.closing[0].size())
+                        piece = out.closing[0][out.closing[0].size() - ++closed[0]];
+                    else if (closed[1] > 0 || (at == corner && !out.closing[1].empty()))
+                        piece = out.closing[1][closed[1]++];
+                    else
+                        piece = edgeAt(at, [&](uint32_t e) {
+                            if (e == previous || !isBorderOfStrip(e))
+                                return false;
+                            const uint32_t dropped = isDropped[cut.Edges()[e].faces[0]] ? cut.Edges()[e].faces[0] : cut.Edges()[e].faces[1];
+                            return isShared[dropped] || stripOf[dropped] == (uint32_t)j;
+                        });
+                    if (!piece || out.border.size() == cut.Edges().size())
+                        return std::nullopt;
+                    const uint32_t next = keptFaceOf(*piece);
+                    // the seam of the face reached that begins at this vertex lies between its two border pieces here: the end cut crosses it, the face on both sides;
+                    // not what is left of the chain's own face beyond a closing cut, which has no end cut
+                    const auto passSeam = [&]() {
+                        const uint32_t f = out.faces.back();
+                        if (std::ranges::any_of(out.closing, [&](const std::vector<uint32_t> &way) { return !way.empty() && keptFaceOf(way.front()) == f; }))
+                            return;
+                        const std::optional<uint32_t> seam = edgeAt(at, [&](uint32_t e) {
+                            const Edge3d &x = cut.Edges()[e];
+                            return x.faces.size() == 1 && x.faces[0] == f && !isMade[e] && std::ranges::count(out.between, e) == 0;
+                        });
+                        if (seam && !out.border.empty()) {
+                            out.between.push_back(*seam);
+                            out.from.push_back(at);
+                            out.faces.push_back(f);
+                        }
+                    };
+                    if (out.faces.empty())
+                        out.faces.push_back(next);
+                    passSeam();
+                    for (uint32_t through = previous; out.faces.back() != next;) {
+                        const uint32_t f = out.faces.back();
+                        const std::optional<uint32_t> e = edgeAt(at, [&](uint32_t e) {
+                            const Edge3d &x = cut.Edges()[e];
+                            return e != through && x.faces.size() == 2 && !isMade[e] && (x.faces[0] == f || x.faces[1] == f) && !isDropped[x.faces[0]] && !isDropped[x.faces[1]];
+                        });
+                        if (!e || out.faces.size() > cut.Faces().size())
+                            return std::nullopt;
+                        out.between.push_back(*e);
+                        out.from.push_back(at);
+                        out.faces.push_back(otherFace(*e, f));
+                        passSeam();
+                        through = *e;
+                    }
+                    out.border.push_back(*piece);
+                    previous = *piece;
+                    at = farEnd(*piece, at);
+                }
+                for (const bool isFirst : {true, false})
+                    if (!ends[j].isEnding[k][isFirst ? 0 : 1]) {
+                        if (out.between.empty())
+                            return std::nullopt;
+                        for (std::vector<uint32_t> *list : {&out.faces, &out.between, &out.from})
+                            list->erase(isFirst ? list->begin() : list->end() - 1);
+                    }
+                return out;
+            };
+            // how far a smooth edge between two of an end's faces is run back to the fillet: no fillet reaches further than its contact lines
+            double runBack = 0.0;
+            for (size_t j = 0; j < m; ++j)
+                for (size_t k = 0; k < 2; ++k)
+                    if (ends[j].endFace[k][0])
+                        for (size_t side = 0; side < 2; ++side)
+                            runBack = std::max(runBack, Norm(ends[j].contact[k][side] - pointOf(cornerOf(j, k))));
+            // whether the edge leaves its vertex on a strip's border away from the material the fillet takes off or adds: both its faces gain, and the fillet meets
+            // it run back; none where it leaves along the strips or the two strips there differ
+            const std::vector<bool> isStrip = isDropped;
+            const auto isGainAt = [&](size_t j, uint32_t between, uint32_t from) -> std::optional<bool> {
+                const Edge3d &e = cut.Edges()[between];
+                const Vector3 leaving = Normalized(e.TangentAtFraction(e.start == from ? 0.0 : 1.0)) * (e.start == from ? 1.0 : -1.0);
+                std::optional<bool> isGain;
+                for (const Edge3d &x : cut.Edges())
+                    for (const uint32_t f : x.faces)
+                        if ((x.start == from || x.end == from) && isStrip[f]) {
+                            const double away = Dot(leaving, Normalized(cut.Faces()[f].NormalAt(cut.Faces()[f].UVOf(pointOf(from))))) * (cut.IsTurned(f) ? -1.0 : 1.0);
+                            if (std::abs(away) <= 1e-6)
+                                continue;
+                            if (isGain && *isGain != ((away > 0.0) == chains[j].at.isOuter))
+                                return std::nullopt;
+                            isGain = (away > 0.0) == chains[j].at.isOuter;
+                        }
+                return isGain;
+            };
+            const auto crossingOf = [&](size_t j, uint32_t f, uint32_t g, uint32_t between, uint32_t from) -> std::optional<Vector3> {
+                const SurfaceMap &fillet = fillets[j];
+                const SurfaceMap &a = cut.Faces()[f].Map(), &b = cut.Faces()[g].Map();
+                const Vector3 pu = pointOf(from);
+                if (!IsTouchAt(a, b, pu))
+                    return MeetingPoint(fillet, a, b, pu);
+                return RootFrom(cut, between, from, fillet, isGainAt(j, between, from) == true, runBack);
+            };
+            // where p lies to the fillet: in p's section across it the two contact points, and the side; none where no ball stands there
+            struct Beside {
+                std::array<Vector3, 2> contacts;
+                bool isOutside = false;
+            };
+            const auto besideOf = [&](size_t j, const Vector3 &p) -> std::optional<Beside> {
+                if (const GeneralContact *g = std::get_if<GeneralContact>(&chains[j].lines[0])) {
+                    const std::optional<ssi::CutPoint> c = g->ball->CentreNear(p, g->middle - p);
+                    return c ? std::optional(Beside{{g->ball->OnA(c->x), g->ball->OnB(c->x)}, Norm(p - c->x) > g->ball->Radius()}) : std::nullopt;
+                }
+                Beside out{{}, ssi::EquationNear(fillets[j], p).value > 0.0};
+                for (size_t side = 0; side < 2; ++side) {
+                    const std::optional<Vector3> q = std::visit([&](const auto &l) -> std::optional<Vector3> {
+                        if constexpr (std::is_same_v<std::decay_t<decltype(l)>, BorderContact>)
+                            return l.chamfer->PointOpposite(p, l.side);
+                        else
+                            return l.PointOpposite(p);
+                    }, chains[j].lines[side]);
+                    if (!q)
+                        return std::nullopt;
+                    out.contacts[side] = *q;
+                }
+                return out;
+            };
+            // a first filter: whether an end face can lie whole in the material taken off, by places of its border: on the vertex's side of the fillet, and no
+            // further from the two contact points than the vertex or they from each other. That no new face cuts it is asked of the result
+            const auto isTakenOff = [&](size_t j, uint32_t f, uint32_t corner) {
+                const std::optional<Beside> own = besideOf(j, pointOf(corner));
+                if (!own)
+                    return false;
+                const double reach = std::max({Norm(pointOf(corner) - own->contacts[0]), Norm(pointOf(corner) - own->contacts[1]), Norm(own->contacts[0] - own->contacts[1])});
+                for (const Edge3d &e : cut.Edges())
+                    for (int i = 0; std::ranges::count(e.faces, f) > 0 && i <= 16; ++i) {
+                        const Vector3 p = OnCurve(e, (double)i / 16.0);
+                        const std::optional<Beside> at = besideOf(j, p);
+                        if (!at || at->isOutside != own->isOutside || std::max(Norm(p - at->contacts[0]), Norm(p - at->contacts[1])) > reach + ssi::PointRounding(Norm(p)))
+                            return false;
+                    }
+                return true;
+            };
+            // the fillet meets every edge between two of the end's faces: on it, or on its line before the chain's own vertex or before a smooth edge that leaves away
+            // (walls that gain)
+            const auto isMet = [&](size_t j, uint32_t corner, const EndFaces &around, size_t i) {
+                const std::optional<Vector3> x = crossingOf(j, around.faces[i], around.faces[i + 1], around.between[i], around.from[i]);
+                const std::optional<Along> along = x ? std::optional(WhereAlong(cut, around.faces[i], around.between[i], around.from[i], *x)) : std::nullopt;
+                const bool isGain = around.from[i] == corner || (IsTouchAt(cut.Faces()[around.faces[i]].Map(), cut.Faces()[around.faces[i + 1]].Map(), pointOf(around.from[i])) &&
+                                                                 isGainAt(j, around.between[i], around.from[i]) == true);
+                return along && (*along == Along::On || (*along == Along::Before && isGain));
+            };
+            // while the fillet does not meet an edge between two of the end's faces, the one beside it that is taken off whole goes with the strips; where the rest is
+            // not met in the end, all of them are back
+            std::vector<uint32_t> takenOff;
+            const auto takeOffAt = [&](size_t j, size_t k) {
+                const uint32_t corner = cornerOf(j, k);
+                const size_t before = takenOff.size();
+                while (const std::optional<EndFaces> around = endFacesOf(j, k)) {
+                    size_t i = 0;
+                    while (i < around->between.size() && isMet(j, corner, *around, i))
+                        ++i;
+                    if (i == around->between.size())
+                        return;
+                    std::optional<uint32_t> gone;
+                    for (const size_t w : {i, i + 1})
+                        if (w > 0 && w + 1 < around->faces.size() && around->faces[w] != around->faces.front() && around->faces[w] != around->faces.back() &&
+                            isTakenOff(j, around->faces[w], corner))
+                            gone = around->faces[w];
+                    if (!gone)
+                        break;
+                    isDropped[*gone] = true;
+                    stripOf[*gone] = (uint32_t)j;
+                    takenOff.push_back(*gone);
+                }
+                for (; takenOff.size() > before; takenOff.pop_back()) {
+                    isDropped[takenOff.back()] = false;
+                    stripOf[takenOff.back()].reset();
+                }
+            };
+            for (size_t j = 0; j < m; ++j)
+                for (size_t k = 0; k < 2; ++k)
+                    if (ends[j].endFace[k][0])
+                        takeOffAt(j, k);
             std::vector<uint32_t> index(cut.Faces().size(), 0);
             uint32_t face = 0;
             for (uint32_t f = 0; f < (uint32_t)cut.Faces().size(); ++f)
                 index[f] = isDropped[f] ? 0 : face++;
-            Shape3dBuilder builder(cut, "Fillet", isDropped, cut.Sources(0));
+            Shape3dBuilder builder(cut, "Fillet", isDropped);
+            // a strip of each chain: its fillet face takes that strip's place in the shells
+            std::vector<uint32_t> strip(m, 0);
+            for (size_t i = 0; i < kept.size(); ++i)
+                strip[keptBy[i]] = cut.Edges()[kept[i]].faces[0];
             std::vector<std::vector<Shape3dBuilder::Picture>> pictures(m);
             const auto isOfStrip = [&](const Edge3d &e) { return std::any_of(e.faces.begin(), e.faces.end(), [&](uint32_t f) { return isDropped[f]; }); };
             std::vector<size_t> contacts(m, 0);
+            std::set<uint32_t> closings;
+            for (size_t j = 0; j < m; ++j)
+                for (size_t k = 0; k < 2; ++k)
+                    for (size_t side = 0; side < 2; ++side)
+                        if (ends[j].endFace[k][side] && !ends[j].isEnding[k][side])
+                            for (const uint32_t e : closingOf(j, k, side))
+                                closings.insert(e);
             for (const uint32_t me : made) {
+                if (closings.count(me) || domes.IsBorder(me))
+                    continue;
                 const Edge3d &e = cut.Edges()[me];
                 if (std::any_of(endVertices.begin(), endVertices.end(), [&](uint32_t v) { return e.start == v || e.end == v; }) || !isOfStrip(e) ||
                     conicMiddles.count(e.start) || conicMiddles.count(e.end))
@@ -1937,6 +2892,10 @@ namespace planex2d {
                         std::optional<size_t> owner;
                         double least = std::numeric_limits<double>::infinity(), leastAlong = least;
                         for (const size_t j : chainsOn[f]) {
+                            // a general fillet with no ball near the point: not its contact line
+                            const RollingBallMap *ball = std::get_if<RollingBallMap>(&fillets[j]);
+                            if (ball && !ball->surface->Box().Overlaps(BBox3{middle, middle}, rounding))
+                                continue;
                             const ssi::Implicit g = ssi::EquationNear(fillets[j], middle);
                             const double off = std::abs(g.value) / Norm(g.gradient);
                             double along = std::numeric_limits<double>::infinity();
@@ -1978,27 +2937,9 @@ namespace planex2d {
             for (size_t j = 0; j < m; ++j)
                 if (contacts[j] < 2)
                     throw std::invalid_argument("Fillet: the contact lines did not cut the two faces of edge " + s.EdgeText(chains[j].edge) + " as two strips");
-            std::vector<bool> isKept(cut.Edges().size(), false), isMade(cut.Edges().size(), false);
-            for (const uint32_t e : kept)
-                isKept[e] = true;
-            for (const uint32_t e : made)
-                isMade[e] = true;
-            const auto isBorderOfStrip = [&](uint32_t e) {
-                const Edge3d &x = cut.Edges()[e];
-                return !isKept[e] && !isMade[e] && x.faces.size() == 2 && isDropped[x.faces[0]] != isDropped[x.faces[1]];
-            };
-            const auto keptFaceOf = [&](uint32_t e) { return isDropped[cut.Edges()[e].faces[0]] ? cut.Edges()[e].faces[1] : cut.Edges()[e].faces[0]; };
-            const auto otherFace = [&](uint32_t e, uint32_t f) { return cut.Edges()[e].faces[0] == f ? cut.Edges()[e].faces[1] : cut.Edges()[e].faces[0]; };
-            const auto farEnd = [&](uint32_t e, uint32_t v) { return cut.Edges()[e].start == v ? cut.Edges()[e].end : cut.Edges()[e].start; };
-            const auto pointOf = [&](uint32_t v) { return cut.Vertices()[v].point; };
-            const auto edgeAt = [&](uint32_t v, const auto &isWanted) {
-                std::optional<uint32_t> found;
-                for (uint32_t e = 0; e < (uint32_t)cut.Edges().size(); ++e)
-                    if ((cut.Edges()[e].start == v || cut.Edges()[e].end == v) && isWanted(e))
-                        found = e;
-                return found;
-            };
             std::vector<bool> isCapped(cut.Edges().size(), false);
+            // an edge that a fillet meets at both its ends: what the first end left of it
+            std::map<uint32_t, uint32_t> restOf;
             for (uint32_t e = 0; e < (uint32_t)cut.Edges().size(); ++e)
                 if (isBorderOfStrip(e))
                     builder.TakeOut(e);
@@ -2010,114 +2951,61 @@ namespace planex2d {
                     const std::string where = " at the end of edge " + s.EdgeText(chains[j].edge) + " near " + PointText(pointOf(corner));
                     const SurfaceMap &fillet = fillets[j];
                     const auto onFillet = [&](const Vector3 &p) { return NearestCopy(fillet, p, chains[j].middle); };
-                    std::array<uint32_t, 2> contactAt{}, entry{};
-                    std::array<std::vector<uint32_t>, 2> path, joints;
-                    for (size_t side = 0; side < 2; ++side) {
-                        contactAt[side] = NearestVertex(cut, ends[j].contact[k][side]);
-                        if (contactAt[side] == corner)
-                            throw std::invalid_argument("Fillet: a contact line ends at the vertex itself" + where + ": not built yet");
-                        if (!ends[j].isEnding[k][side]) {
-                            const std::optional<uint32_t> closing = edgeAt(corner, [&](uint32_t e) { return isMade[e] && farEnd(e, corner) == contactAt[side]; });
-                            if (!closing)
-                                throw std::invalid_argument("Fillet: the end of a strip could not be found" + where);
-                            entry[side] = *closing;
-                            continue;
-                        }
-                        for (uint32_t at = contactAt[side], previous = (uint32_t)cut.Edges().size(); at != corner;) {
-                            const std::optional<uint32_t> piece = edgeAt(at, [&](uint32_t e) {
-                                if (e == previous || !isBorderOfStrip(e))
-                                    return false;
-                                const uint32_t dropped = isDropped[cut.Edges()[e].faces[0]] ? cut.Edges()[e].faces[0] : cut.Edges()[e].faces[1];
-                                return isShared[dropped] || stripOf[dropped] == (uint32_t)j;
-                            });
-                            if (!piece || path[side].size() == cut.Edges().size())
-                                throw std::invalid_argument("Fillet: size " + NumberText(r) + ": a strip does not close" + where +
-                                                            ": its band may overlap another rounded edge's on a face, the size too large for the face between them");
-                            isCapped[*piece] = true;
-                            path[side].push_back(keptFaceOf(*piece));
-                            at = farEnd(*piece, at);
-                            if (at != corner)
-                                joints[side].push_back(at);
-                            previous = entry[side] = *piece;
-                        }
-                    }
-                    const auto aroundAt = [&](uint32_t face, uint32_t from) {
-                        return edgeAt(corner, [&](uint32_t e) {
-                            const Edge3d &x = cut.Edges()[e];
-                            return e != from && x.faces.size() == 2 && (x.faces[0] == face || x.faces[1] == face);
-                        });
-                    };
-                    uint32_t face = keptFaceOf(entry[0]), through = entry[0];
-                    if (!ends[j].isEnding[k][0]) {
-                        const std::optional<uint32_t> e = aroundAt(face, through);
-                        if (!e)
-                            throw std::invalid_argument("Fillet: the faces around the vertex could not be followed" + where);
-                        face = otherFace(*e, face);
-                        through = *e;
-                    }
-                    const std::optional<uint32_t> restOfSecond = ends[j].isEnding[k][1] ? std::nullopt : std::optional<uint32_t>(keptFaceOf(entry[1]));
-                    std::vector<uint32_t> fan;
-                    for (;;) {
-                        fan.push_back(face);
-                        const std::optional<uint32_t> e = aroundAt(face, through);
-                        if (!e || fan.size() > cut.Faces().size())
-                            throw std::invalid_argument("Fillet: the faces around the vertex could not be followed" + where);
-                        if (*e == entry[1] || (restOfSecond && otherFace(*e, face) == *restOfSecond))
-                            break;
-                        face = otherFace(*e, face);
-                        through = *e;
-                        if (isDropped[face])
-                            throw std::invalid_argument("Fillet: the faces around the vertex could not be followed" + where);
-                    }
-                    std::vector<uint32_t> faces = path[0];
-                    if ((!path[0].empty() && path[0].back() != fan.front()) || (!path[1].empty() && path[1].back() != fan.back()))
-                        throw std::invalid_argument("Fillet: the faces around the vertex could not be followed" + where);
-                    faces.insert(faces.end(), fan.begin() + (path[0].empty() ? 0 : 1), fan.end());
-                    if (!path[1].empty())
-                        faces.insert(faces.end(), path[1].rbegin() + 1, path[1].rend());
-                    std::vector<uint32_t> junctions{corner};
-                    for (const std::vector<uint32_t> &w : joints)
-                        junctions.insert(junctions.end(), w.begin(), w.end());
+                    const std::array<uint32_t, 2> contactAt = contactsAt(j, k);
+                    if (contactAt[0] == corner || contactAt[1] == corner)
+                        throw std::invalid_argument("Fillet: a contact line ends at the vertex itself" + where + ": not built yet");
+                    const std::optional<EndFaces> around = endFacesOf(j, k);
+                    if (!around)
+                        throw std::invalid_argument("Fillet: size " + NumberText(r) + ": a strip does not close" + where +
+                                                    ": its band may overlap another rounded edge's on a face, the size too large for the face between them");
+                    for (const uint32_t e : around->border)
+                        isCapped[e] = isCapped[e] || !isMade[e];
+                    const std::vector<uint32_t> &faces = around->faces;
                     std::vector<uint32_t> at{contactAt[0]};
                     std::vector<Vector3> atPoint{pointOf(contactAt[0])};
                     for (size_t i = 0; i + 1 < faces.size(); ++i) {
-                        std::optional<uint32_t> between, from;
-                        for (const uint32_t u : junctions)
-                            if (const std::optional<uint32_t> e = edgeAt(u, [&](uint32_t e) {
-                                    const Edge3d &x = cut.Edges()[e];
-                                    return x.faces.size() == 2 && ((x.faces[0] == faces[i] && x.faces[1] == faces[i + 1]) || (x.faces[1] == faces[i] && x.faces[0] == faces[i + 1]));
-                                })) {
-                                between = e;
-                                from = u;
-                            }
-                        if (!between)
-                            throw std::invalid_argument("Fillet: two faces" + where + " meet at no edge there");
-                        const Face3d &f0 = cut.Faces()[faces[i]], &f1 = cut.Faces()[faces[i + 1]];
-                        const Vector3 pu = pointOf(*from);
-                        const std::optional<Vector3> x = IsTouchAt(f0.Map(), f1.Map(), pu) ? RootAlong(cut, *between, *from, fillet) : MeetingPoint(fillet, f0.Map(), f1.Map(), pu);
+                        const uint32_t between = around->between[i], from = around->from[i];
+                        const Vector3 pu = pointOf(from);
+                        const std::optional<Vector3> x = crossingOf(j, faces[i], faces[i + 1], between, from);
                         if (!x)
                             throw std::invalid_argument("Fillet: the fillet face does not cross the edge between two faces" + where);
-                        const Along along = WhereAlong(cut, faces[i], *between, *from, *x);
+                        const Along along = WhereAlong(cut, faces[i], between, from, *x);
                         if (along == Along::Beyond)
                             throw std::invalid_argument("Fillet: the fillet face crosses the edge between two faces" + where + " beyond that edge's end: not built yet");
                         const bool isOn = along == Along::On;
                         uint32_t v = 0;
                         if (isOn) {
-                            v = builder.SplitEdge(*between, *x);
-                            const std::optional<uint32_t> piece = builder.EdgeBetween(*from, v);
+                            const auto before = restOf.find(between);
+                            v = builder.SplitEdge(before == restOf.end() ? between : before->second, *x);
+                            const std::optional<uint32_t> piece = builder.EdgeBetween(from, v);
                             if (!piece)
                                 throw std::invalid_argument("Fillet: the edge between two faces" + where + " could not be split");
                             builder.TakeOut(*piece);
+                            if (const std::optional<uint32_t> rest = builder.EdgeBetween(v, farEnd(between, from)))
+                                restOf[between] = *rest;
                         } else {
                             v = builder.AddVertex(*x);
-                            const uint32_t piece = builder.AddEdge(*from, v, index[faces[i]]);
-                            for (const uint32_t f : {faces[i], faces[i + 1]}) {
+                            const uint32_t piece = builder.AddEdge(from, v, index[faces[i]]);
+                            const bool isSmooth = IsTouchAt(cut.Faces()[faces[i]].Map(), cut.Faces()[faces[i + 1]].Map(), pu);
+                            const std::optional<Round3d> round = cut.Edges()[between].Round();
+                            const std::optional<Vector3> next = i + 1 < around->between.size() ? crossingOf(j, faces[i + 1], faces[i + 2], around->between[i + 1], around->from[i + 1])
+                                                                                               : std::optional(pointOf(contactAt[1]));
+                            for (size_t side = 0; side < 2; ++side) {
+                                const uint32_t f = faces[i + side];
                                 const Face3d &on = cut.Faces()[f];
-                                const std::optional<Edge> drawn = ssi::CutPicture(on.Map(), f0.Map(), f1.Map(), on.Map(), Line(on.UVOf(pu), on.UVOf(*x)), pu, *x,
-                                                                                  on.UVOf(pu * 0.875 + *x * 0.125), ssi::fitTolerance);
+                                const bool isSeam = cut.Edges()[between].faces.size() == 1;
+                                const Vertex start = isSeam ? NearestCopy(on.Map(), pu, on.UVOf(side == 0 ? atPoint.back() : next.value_or(pu))) : on.UVOf(pu);
+                                const auto beside = [&](const Vector3 &p) { return isSeam ? NearestCopy(on.Map(), p, start) : on.UVOf(p); };
+                                // two faces that touch have no cut: each one's with a plane through their line or circle
+                                const SurfaceMap first = isSmooth ? on.Map() : cut.Faces()[faces[i]].Map();
+                                const SurfaceMap second = !isSmooth ? cut.Faces()[faces[i + 1]].Map()
+                                                          : round   ? SurfaceMap(PlaneMap{AxisSystem(round->center, round->axis, round->u)})
+                                                                    : SurfaceMap(PlaneMap{AxisSystem(pu, Cross(*x - pu, on.NormalAt(on.UVOf(pu))), *x - pu)});
+                                const std::optional<Edge> drawn = ssi::CutPicture(on.Map(), first, second, on.Map(), Line(start, beside(*x)), pu, *x, beside(pu * 0.875 + *x * 0.125),
+                                                                                  ssi::fitTolerance);
                                 if (!drawn)
                                     throw std::invalid_argument("Fillet: the edge between two faces" + where + " could not be drawn on to the fillet");
-                                builder.AddPicture(index[f], {*drawn, piece, *from, v});
+                                builder.AddPicture(index[f], {*drawn, piece, from, v});
                             }
                         }
                         at.push_back(v);
@@ -2128,34 +3016,29 @@ namespace planex2d {
                     for (size_t i = 0; i < faces.size(); ++i) {
                         const Face3d &endOn = cut.Faces()[faces[i]];
                         const Vector3 &from = atPoint[i], &to = atPoint[i + 1];
-                        const Edge chord = Line(endOn.UVOf(from), endOn.UVOf(to));
                         // an end on the seam of a neighbouring fillet: both touch the face beside them there
                         const std::array<bool, 2> isTouch{(i == 0 && ends[j].isOnSeam[k][0]) || IsTouchAt(fillet, endOn.Map(), from),
                                                           (i + 1 == faces.size() && ends[j].isOnSeam[k][1]) || IsTouchAt(fillet, endOn.Map(), to)};
-                        const std::optional<Edge> onEnd = ssi::CutPicture(endOn.Map(), fillet, endOn.Map(), endOn.Map(), chord, from, to, endOn.UVOf(from * 0.875 + to * 0.125),
-                                                                          ssi::fitTolerance, isTouch);
-                        const std::optional<Edge> onFace = ssi::CutPicture(fillet, fillet, endOn.Map(), endOn.Map(), chord, from, to, onFillet(from * 0.875 + to * 0.125),
-                                                                           ssi::fitTolerance, isTouch);
-                        if (!onEnd || !onFace)
+                        const std::optional<std::array<Edge, 2>> drawn = EndCut(fillet, endOn.Map(), from, to, onFillet(from), onFillet(to), endOn.UVOf(from * 0.875 + to * 0.125), isTouch);
+                        if (!drawn)
                             throw std::invalid_argument("Fillet: the fillet face's cut with a face" + where + " could not be drawn");
                         const uint32_t arc = builder.AddEdge(at[i], at[i + 1], index[faces[i]]);
-                        builder.AddPicture(index[faces[i]], {*onEnd, arc, at[i], at[i + 1]});
-                        pictures[j].push_back({*onFace, arc, at[i], at[i + 1]});
+                        builder.AddPicture(index[faces[i]], {(*drawn)[0], arc, at[i], at[i + 1]});
+                        pictures[j].push_back({(*drawn)[1], arc, at[i], at[i + 1]});
                     }
-                    for (size_t side = 0; side < 2; ++side) {
-                        if (ends[j].isEnding[k][side])
-                            continue;
-                        // guided by its picture on its own face: a curved strip's closing cut is no line on the end face
-                        const Edge3d &piece = cut.Edges()[entry[side]];
-                        const uint32_t target = side == 0 ? faces.front() : faces.back(), on = piece.faces.front();
-                        const Face3d &endOn = cut.Faces()[target];
-                        const Vector3 p = pointOf(piece.start), q = pointOf(piece.end);
-                        const std::optional<Edge> closing = ssi::CutPicture(endOn.Map(), cut.Faces()[on].Map(), endOn.Map(), cut.Faces()[on].Map(), PictureOf(cut, on, entry[side]),
-                                                                            p, q, endOn.UVOf(p * 0.875 + q * 0.125), ssi::fitTolerance);
-                        if (!closing)
-                            throw std::invalid_argument("Fillet: the end of a strip could not be drawn on the face" + where);
-                        builder.AddPicture(index[target], {*closing, entry[side], piece.start, piece.end});
-                    }
+                    for (size_t side = 0; side < 2; ++side)
+                        for (const uint32_t piece : around->closing[side]) {
+                            // guided by its picture on its own face: a curved strip's closing cut is no line on the end face
+                            const Edge3d &e = cut.Edges()[piece];
+                            const uint32_t target = side == 0 ? faces.front() : faces.back(), on = e.faces.front();
+                            const Face3d &endOn = cut.Faces()[target];
+                            const Vector3 p = pointOf(e.start), q = pointOf(e.end);
+                            const std::optional<Edge> closing = ssi::CutPicture(endOn.Map(), cut.Faces()[on].Map(), endOn.Map(), cut.Faces()[on].Map(), PictureOf(cut, on, piece),
+                                                                                p, q, endOn.UVOf(p * 0.875 + q * 0.125), ssi::fitTolerance);
+                            if (!closing)
+                                throw std::invalid_argument("Fillet: the end of a strip could not be drawn on the face" + where);
+                            builder.AddPicture(index[target], {*closing, piece, e.start, e.end});
+                        }
                 }
             // where isPast: the edge from p to t inside own[0] now
             std::map<uint32_t, uint32_t> gained;
@@ -2168,7 +3051,7 @@ namespace planex2d {
                     gained[v] = keptFaceOf(*e);
                 }
             for (uint32_t e = 0; e < (uint32_t)cut.Edges().size(); ++e)
-                if (isBorderOfStrip(e) && !isCapped[e])
+                if (isBorderOfStrip(e) && !isCapped[e] && !domes.Covers(e))
                     return byTool("an edge near " + PointText(OnCurve(cut.Edges()[e], 0.5)));
             for (const auto &[v, mitre] : mitres) {
                 const auto &[vq, atCrease, vt] = mitreAt.at(v);
@@ -2181,7 +3064,7 @@ namespace planex2d {
                 for (const size_t j : {first, second}) {
                     const Edge guide = RidgeGuide(fillets[j], fillets[j == first ? second : first], on(j, q), on(j, top));
                     const std::optional<Edge> picture = ssi::CutPicture(fillets[j], fillets[first], fillets[second], fillets[j], guide, q, top, ExactPointAtFraction(guide, 0.125),
-                                                                        ssi::fitTolerance, {true, false});
+                                                                        ssi::fitTolerance, {!chains[j].isChamfer, false});
                     if (!picture)
                         refuse();
                     pictures[j].push_back({*picture, ridge, vq, vm});
@@ -2201,7 +3084,11 @@ namespace planex2d {
                     refuse();
                 const uint32_t contact = builder.AddEdge(atCrease, vm, onOwn), end = builder.AddEdge(vm, vt, onOwn);
                 builder.AddPicture(onOwn, {*further, contact, atCrease, vm});
-                pictures[first].push_back({Line(on(first, p), on(first, top)), contact, atCrease, vm});
+                const Vertex alongFrom = on(first, p), alongTo = on(first, top);
+                if (std::holds_alternative<ConeMap>(fillets[first]))
+                    pictures[first].push_back({Arc(alongFrom, alongTo, Vertex{}, Cross(alongFrom, alongTo) > 0.0), contact, atCrease, vm});
+                else
+                    pictures[first].push_back({Line(alongFrom, alongTo), contact, atCrease, vm});
                 builder.AddPicture(onOwn, {*onWall, end, vm, vt});
                 pictures[second].push_back({*onFillet, end, vm, vt});
             }
@@ -2217,6 +3104,7 @@ namespace planex2d {
                 SurfaceMap map;
                 std::vector<Shape3dBuilder::Picture> pictures;
                 bool isReversed = false;
+                size_t chain = 0;
             };
             std::vector<CornerFace> cornerFaces;
             for (const auto &[v, corner] : cornerAt) {
@@ -2268,7 +3156,7 @@ namespace planex2d {
                         const Vertex onArc = border[k].isArc ? Vertex{0.5 * piece.uScale, 0.0} : Vertex{0.0, 0.5 * piece.vScale};
                         const Vector3 along = Normal(fillets[j], NearestCopy(fillets[j], piece.ToXYZ(onArc), chains[j].middle));
                         const bool isFilletReversed = chains[j].at.isOuter != chains[j].isAway;
-                        cornerFaces.push_back({piece, std::move(sides), (Dot(piece.Normal(onArc), along) > 0.0) == isFilletReversed});
+                        cornerFaces.push_back({piece, std::move(sides), (Dot(piece.Normal(onArc), along) > 0.0) == isFilletReversed, j});
                     }
                     continue;
                 }
@@ -2296,29 +3184,102 @@ namespace planex2d {
                     arcs.push_back({*onBall, arc, va, vb});
                 }
                 // a sphere's normal points away from its centre
-                cornerFaces.push_back({sphere, std::move(arcs), !corner.isOuter});
+                cornerFaces.push_back({sphere, std::move(arcs), !corner.isOuter, endsAt.at(v).front().first});
+            }
+            for (size_t d = 0; d < domes.Size(); ++d) {
+                std::array<size_t, 2> of{};
+                for (size_t j = 0; j < m; ++j)
+                    for (size_t k = 0; k < 2; ++k)
+                        if (chains[j].dome[k].get() == &domes[d])
+                            of[domes[d].vertices[0] == (k == 0 ? chains[j].chain.vertices.front() : chains[j].chain.vertices.back()) ? 0 : 1] = j;
+                const auto besideOf = [&](size_t j) {
+                    return CornerFaces::Beside{fillets[j], chains[j].middle, face + (uint32_t)j, chains[j].at.isOuter != chains[j].isAway, chains[j].isChamfer, pictures[j]};
+                };
+                for (CornerFaces::New &x : domes.Build(d, cut, builder, {besideOf(of[0]), besideOf(of[1])}, face + (uint32_t)(m + cornerFaces.size()), isDropped, index))
+                    cornerFaces.push_back({std::move(x.map), std::move(x.pictures), x.isReversed, of[x.side]});
             }
             for (size_t j = 0; j < m; ++j) {
                 builder.AddFace(fillets[j], std::move(pictures[j]));
                 // isAway: the fillet face's normal points away from the ball's centre
-                builder.AddShell(Shell3d{{{face + (uint32_t)j, chains[j].at.isOuter != chains[j].isAway}}});
+                builder.Replace(cut, strip[j], face + (uint32_t)j, chains[j].at.isOuter != chains[j].isAway);
             }
             for (size_t c = 0; c < cornerFaces.size(); ++c) {
                 builder.AddFace(cornerFaces[c].map, std::move(cornerFaces[c].pictures));
-                builder.AddShell(Shell3d{{{face + (uint32_t)(m + c), cornerFaces[c].isReversed}}});
+                builder.Replace(cut, strip[cornerFaces[c].chain], face + (uint32_t)(m + c), cornerFaces[c].isReversed);
             }
-            FaceSources sources;
-            Shape3d out = builder.Build(nullptr, &sources);
-            out.Assemble();
-            out.TakeSolidProps(sources);
+            const Shape3d out = builder.Build();
             // a radius too large for a face between two rounded edges lets their strips overlap: only the result's check sees it
             if (const std::vector<std::string> problems = out.Check(); !problems.empty())
                 throw std::invalid_argument("Fillet: size " + NumberText(r) + " gives no valid solid (" + problems.front() +
                                             "): it may be too large for a face between the rounded edges");
-            const auto openShells = [](const Shape3d &x) { return std::count_if(x.Shells().begin(), x.Shells().end(), [&](const Shell3d &h) { return !h.IsClosed(x); }); };
-            if (openShells(out) > openShells(s))
+            if (IsLeftOpen(out, s))
                 throw std::invalid_argument("Fillet: size " + NumberText(r) + " leaves the solid open at an end of a rounded edge");
+            for (const uint32_t f : takenOff)
+                for (uint32_t g = face; g < (uint32_t)out.Faces().size(); ++g)
+                    if (CutEachOther(cut, f, out, g))
+                        throw std::invalid_argument("Fillet: size " + NumberText(r) + ": the fillet face crosses face near " + PointText(cut.Faces()[f].PointAt(cut.Faces()[f].Domain().Box().Center())) + " at the end of a rounded edge twice: not built yet");
+            if (!suspects.empty())
+                if (const std::optional<uint32_t> f = FaceInBand(s, out, isDropped)) {
+                    near = *f;
+                    return std::nullopt;
+                }
             return out;
+        }
+
+        // the ball opposite the edge's middle touches the surface of both its faces (the one behind a narrow face it covers), run on where a face ends. A cone's or a torus's equation holds on a
+        // second half, on which the ball would lie as well; a free-form surface has none, and ends at its border
+        void RefuseBallOff(const Shape3d &s, uint32_t edge, const ssi::EdgeBall &at) {
+            static Timer timing("planex brep fillet ball check");
+            Region timed(timing);
+            const Edge3d &e = s.Edges()[edge];
+            const std::optional<ssi::CutPoint> c = at.ball.CentreNear(OnCurve(e, 0.5), e.TangentAtFraction(0.5));
+            if (!c)
+                return;
+            for (const uint32_t f : {at.a, at.b}) {
+                const SurfaceMap &map = s.Faces()[f].Map();
+                if (!ssi::IsParametric(map) && !(std::abs(Norm(ToXYZ(map, ToUV(map, c->x)) - c->x) - at.ball.Radius()) <= ssi::fitTolerance))
+                    throw std::invalid_argument("Fillet: the ball of radius " + NumberText(at.ball.Radius()) + " at edge " + s.EdgeText(edge) + " does not touch face " + s.FaceText(f) +
+                                                ": not built yet");
+            }
+        }
+
+        // a face of the body stays or goes: none turns up the other way round (the foot of a boss whose material was taken away)
+        void RefuseTurnedFace(const Shape3d &s, const Shape3d &out, const std::string &call) {
+            static Timer timing("planex brep fillet faces check");
+            Region timed(timing);
+            const auto outwards = [](const Shape3d &x, uint32_t f, const Vector3 &p) { return Normal(x.Faces()[f].Map(), ToUV(x.Faces()[f].Map(), p)) * (x.IsTurned(f) ? -1.0 : 1.0); };
+            for (uint32_t f = 0; f < (uint32_t)out.Faces().size(); ++f) {
+                const Face3d &face = out.Faces()[f];
+                const Vector3 p = face.PointAt(face.Domain().Box().Center());
+                bool isAlong = false, isAgainst = false;
+                for (uint32_t g = 0; g < (uint32_t)s.Faces().size() && !isAlong; ++g)
+                    if (ssi::IsOnOneSurface(face, s.Faces()[g]))
+                        (Dot(outwards(out, f, p), outwards(s, g, p)) > 0.0 ? isAlong : isAgainst) = true;
+                if (isAgainst && !isAlong)
+                    throw std::invalid_argument(call + ": material under a feature beside the edge was taken away, near " + PointText(p) + ": not built yet");
+            }
+        }
+
+        // the tool takes the material only where a face stands in a band, or where one may and the chains cannot be built without it
+        Shape3d FilletedChains(const Shape3d &s, const std::vector<ChainFillet> &chains, double r, const std::set<uint32_t> &joints, const Setbacks &setbacks) {
+            std::optional<uint32_t> near;
+            std::string refused;
+            try {
+                if (std::optional<Shape3d> out = ChainsFilleted(s, chains, r, joints, setbacks, near))
+                    return std::move(*out);
+            } catch (const std::invalid_argument &x) {
+                if (!near)
+                    throw;
+                refused = x.what();
+            }
+            try {
+                return *ChainsFilleted(s, chains, r, joints, setbacks, near);
+            } catch (const std::invalid_argument &x) {
+                if (refused.empty())
+                    throw;
+                const std::string byTool = x.what();
+                throw std::invalid_argument(refused + " (taking the material off with a tool failed as well: " + byTool.substr(byTool.starts_with("Fillet: ") ? 8 : 0) + ")");
+            }
         }
 
         // the seam opposite the arc's middle
@@ -2445,6 +3406,7 @@ namespace planex2d {
         }
 
         ChainFillet ChainOf(const Shape3d &s, uint32_t edge, const Chain &chain, double r, const ssi::EdgeBall &at) {
+            RefuseBallOff(s, edge, at);
             if (const std::optional<Vector3> direction = at.ball.CommonDirection())
                 return CylinderChain(s, edge, chain, r, at, *direction);
             const Edge3d &rounded = s.Edges()[edge];
@@ -2482,6 +3444,34 @@ namespace planex2d {
             return g;
         }
 
+        // the tool route has no closed edges yet
+        void RefuseInBand(const Shape3d &s, const Shape3d &out, const std::vector<bool> &isDropped, uint32_t edge, const std::string &call) {
+            const bool isOpen = IsLeftOpen(out, s);
+            const std::optional<uint32_t> near = isOpen ? std::nullopt : FaceInBand(s, out, isDropped);
+            if (isOpen || near)
+                throw std::invalid_argument(call + ": a feature in the band of closed edge " + s.EdgeText(edge) + (near ? " (face " + s.FaceText(*near) + ")" : "") + ": not built yet");
+        }
+
+        // the contact lines of a closed edge drawn on its faces, with a vertex on each where the band's seam ends (seamEnds): a circle drawn in pieces is
+        // one edge again, its vertex where the face's own seam crosses it. The edges made
+        std::vector<uint32_t> ImprintClosed(Shape3d &cut, const std::vector<FaceCurve> &contacts, const std::array<Vector3, 2> &seamEnds, FaceSources &of) {
+            const std::vector<uint32_t> made = cut.Imprint(contacts, {}, {}, {}, &of);
+            // a vertex's own band, as the builder's
+            constexpr double same = 2.0 * ssi::fitTolerance;
+            std::vector<std::pair<uint32_t, Vector3>> through;
+            for (const Vector3 &x : seamEnds) {
+                const auto isAt = [&](uint32_t v) { return Norm(cut.Vertices()[v].point - x) <= same; };
+                if (std::ranges::any_of(made, [&](uint32_t e) { return isAt(cut.Edges()[e].start) || isAt(cut.Edges()[e].end); }))
+                    continue;
+                for (const uint32_t e : made)
+                    if (const Edge3d &line = cut.Edges()[e]; Norm(line.PointAtFraction(line.NearestFraction(x)) - x) <= same) {
+                        through.push_back({e, x});
+                        break;
+                    }
+            }
+            return through.empty() ? made : cut.Imprint({}, {}, made, through, &of);
+        }
+
         // a closed chain's strips taken out between its two drawn contact lines and the band's face put in, its seam at u = 0
         // from the one's vertex to the other's; middle: (u, v) in the copy the band lies in, contactV: the lines' v there
         Shape3d ClosedBand(const Shape3d &s, uint32_t edge, const Chain &chain, const std::vector<FaceCurve> &contacts, const SurfaceMap &band, const Vertex &middle,
@@ -2491,7 +3481,8 @@ namespace planex2d {
                 return Vertex{uv.x, NearestCopy(band, uv, middle).y};
             };
             Shape3d cut = s;
-            const std::vector<uint32_t> made = cut.Imprint(contacts);
+            FaceSources of = EachItself(s);
+            const std::vector<uint32_t> made = ImprintClosed(cut, contacts, {ToXYZ(band, {0.0, contactV[0]}), ToXYZ(band, {0.0, contactV[1]})}, of);
             if (made.empty())
                 throw std::invalid_argument(call + ": the contact lines cut nothing off (edge " + s.EdgeText(edge) + ")");
             std::vector<bool> isDropped(cut.Faces().size(), false);
@@ -2503,7 +3494,8 @@ namespace planex2d {
                 for (const uint32_t f : cut.Edges()[e].faces)
                     isDropped[f] = true;
             }
-            Shape3dBuilder builder(cut, call, isDropped, cut.Sources(0));
+            AcrossSeams(cut, made, of, isDropped);
+            Shape3dBuilder builder(cut, call, isDropped);
             const uint32_t face = (uint32_t)std::count(isDropped.begin(), isDropped.end(), false);
             const double length = Seams(band).front().t.x;
             std::vector<Shape3dBuilder::Picture> pictures;
@@ -2530,16 +3522,15 @@ namespace planex2d {
             pictures.push_back({Line({0.0, contactV[0]}, {0.0, contactV[1]}), seam, *onA, *onB});
             pictures.push_back({Line({length, contactV[0]}, {length, contactV[1]}), seam, *onA, *onB});
             builder.AddFace(band, std::move(pictures));
-            builder.AddShell(Shell3d{{{face, isReversed}}});
-            FaceSources sources;
-            Shape3d out = builder.Build(nullptr, &sources);
-            out.Assemble();
-            out.TakeSolidProps(sources);
+            builder.Replace(cut, cut.Edges()[chain.edges[0]].faces[0], face, isReversed);
+            const Shape3d out = builder.Build();
+            RefuseInBand(s, out, isDropped, edge, call);
             return out;
         }
 
         // the new face faces out of the material: away from the ball's centre at an outer edge, towards it at an inner one
         Shape3d ClosedFilleted(const Shape3d &s, uint32_t edge, const Chain &chain, double r, const ssi::EdgeBall &at, bool isCurvature) {
+            RefuseBallOff(s, edge, at);
             // the fillet face's seam across from the chain's first vertex
             const uint32_t seamAt = chain.vertices.front();
             const Edge3d &leaving = s.Edges()[chain.edges.front()];
@@ -2578,7 +3569,21 @@ namespace planex2d {
                 return c->x;
             };
             std::vector<FaceCurve> contacts;
-            for (size_t i = 0; i < chain.edges.size(); ++i) {
+            // the chain's faces change along it: each contact circle whole on every one of them, what lies outside a face is none of its
+            const bool isWhole = torus && !curvature && std::ranges::any_of(chain.faces, [&](const std::array<uint32_t, 2> &f) { return f != chain.faces.front(); });
+            for (size_t side = 0; side < 2 && isWhole; ++side) {
+                std::set<uint32_t> on;
+                for (const std::array<uint32_t, 2> &f : chain.faces)
+                    on.insert(f[side]);
+                for (const uint32_t f : on) {
+                    const std::optional<Edge> circle = CircleContact{fillet, contactV[side], -1.0}.ClosedPictureOn(s.Faces()[f], side == 0 ? at.ball.OnA(centre) : at.ball.OnB(centre));
+                    if (!circle)
+                        throw std::invalid_argument("Fillet: the contact line on face " + std::to_string(f) + " could not be drawn (edge " + s.EdgeText(edge) + ")");
+                    for (const Edge &part : InTurnOf(s.Faces()[f], {*circle}))
+                        contacts.push_back({f, part, FaceCurve::Kind::Drawn});
+                }
+            }
+            for (size_t i = 0; i < chain.edges.size() && !isWhole; ++i) {
                 const Edge3d &piece = s.Edges()[chain.edges[i]];
                 const Vector3 from = centreAt(piece.start), to = centreAt(piece.end);
                 for (const bool isA : {true, false}) {
@@ -2591,11 +3596,14 @@ namespace planex2d {
                                                                         ToUV(moved, ToXYZ(base, ExactPointAtFraction(guide, 0.125))), ssi::fitTolerance);
                     if (!onMoved)
                         throw std::invalid_argument("Fillet: the contact line on face " + std::to_string(f) + " could not be drawn (edge " + s.EdgeText(edge) + ")");
-                    for (const Edge &part : OverSeams(s.Faces()[f], as.OnFace(*onMoved)))
+                    for (const Edge &part : InTurnOf(s.Faces()[f], {as.OnFace(*onMoved)}))
                         contacts.push_back({f, part, FaceCurve::Kind::Drawn});
                 }
             }
-            return ClosedBand(s, edge, chain, contacts, fillet, middle, contactV, at.isOuter != (curvature ? IsAwayFrom(*curvature, middle, centre) : (torus || surface->IsAway())), "Fillet");
+            const Shape3d out = ClosedBand(s, edge, chain, contacts, fillet, middle, contactV, at.isOuter != (curvature ? IsAwayFrom(*curvature, middle, centre) : (torus || surface->IsAway())), "Fillet");
+            if (const std::vector<std::string> problems = out.Check(); !problems.empty())
+                throw std::invalid_argument("Fillet: size " + NumberText(r) + " gives no valid solid (" + problems.front() + ")");
+            return out;
         }
 
     }
@@ -2675,12 +3683,36 @@ namespace planex2d {
             };
             const auto isMixed = [&](uint32_t v) { return std::any_of(mixed.begin(), mixed.end(), [&](const MixedCorner &c) { return c.vertex == v; }); };
             const auto isChamfered = [&](const std::vector<size_t> &list) { return std::all_of(list.begin(), list.end(), [&](size_t j) { return chains[j].isChamfer; }); };
+            const auto isRoundPair = [&](const std::vector<size_t> &list) {
+                return list.size() == 2 && list[0] != list[1] && !chains[list[0]].isChamfer && !chains[list[0]].isCurvature && chains[list[0]].at.isOuter == chains[list[1]].at.isOuter;
+            };
+            // the third edge there turning the other way: the first fillet leaves the second no face to end on
+            const auto isMitred = [&](uint32_t v, const std::vector<size_t> &list) {
+                if (joints.count(v) || !isRoundPair(list))
+                    return false;
+                const auto sidesOf = [&](size_t j) { return chains[j].chain.vertices.front() == v ? chains[j].chain.faces.front() : chains[j].chain.faces.back(); };
+                const std::array<uint32_t, 2> a = sidesOf(list[0]), b = sidesOf(list[1]);
+                for (uint32_t e = 0; e < (uint32_t)s.Edges().size(); ++e) {
+                    const Edge3d &x = s.Edges()[e];
+                    if ((x.start != v && x.end != v) || x.faces.size() != 2 || x.faces[0] == x.faces[1])
+                        continue;
+                    for (size_t i = 0; i < 2; ++i)
+                        for (size_t k = 0; k < 2; ++k)
+                            if (a[i] == b[k] && std::minmax(x.faces[0], x.faces[1]) == std::minmax(a[1 - i], b[1 - k]))
+                                return ssi::SideOfEdge(s, e).isOuter != chains[list[0]].at.isOuter;
+                }
+                return false;
+            };
             for (const auto &[v, list] : endsAt)
-                if (joints.count(v) || (list.size() == 3 && !isMixed(v) && !isChamfered(list)))
+                if (joints.count(v) || (list.size() == 3 && !isMixed(v) && !isChamfered(list)) || isMitred(v, list))
                     for (const size_t j : list)
                         join(list.front(), j);
             for (const MixedCorner &c : mixed)
                 join(c.pair[0], c.pair[1]);
+            for (size_t j = 0; j < chains.size(); ++j)
+                for (size_t k = 0; k < chains.size() && chains[j].dome[1]; ++k)
+                    if (chains[k].dome[0] == chains[j].dome[1])
+                        join(j, k);
             std::vector<int> round(chains.size(), 0);
             const auto raise = [&](size_t j, int to) {
                 for (size_t k = 0; k < chains.size(); ++k)
@@ -2700,16 +3732,17 @@ namespace planex2d {
                 }
             };
             settle();
-            const auto isJoined = [&](size_t j) { return joints.count(chains[j].chain.vertices.front()) || joints.count(chains[j].chain.vertices.back()); };
+            const auto isJoined = [&](size_t j) { return chains[j].HasDome() || joints.count(chains[j].chain.vertices.front()) || joints.count(chains[j].chain.vertices.back()); };
             for (const auto &[v, list] : endsAt) {
                 if (joints.count(v) || std::any_of(list.begin(), list.end(), [&](size_t j) { return round[j] != 0; }))
+                    continue;
+                if (isRoundPair(list) && group[list[0]] == group[list[1]])
                     continue;
                 if (list.size() == 2) {
                     // `Mitre`: both in one round
                     if (MitresSingleChains() || (isJoined(list[1]) && isJoined(list[0]))) {
-                        if (chains[list[0]].isChamfer || chains[list[0]].isCurvature)
-                            throw std::invalid_argument((chains[list[0]].isChamfer ? "Chamfer" : "Fillet: continuity = px.Curvature") +
-                                                        std::string(": two tangent chains of several faces meet at ") + PointText(s.Vertices()[v].point) + ": not built yet");
+                        if (chains[list[0]].isCurvature)
+                            throw std::invalid_argument("Fillet: continuity = px.Curvature: two tangent chains of several faces meet at " + PointText(s.Vertices()[v].point) + ": not built yet");
                         continue;
                     }
                     raise(isJoined(list[1]) || (!isAlone(list[1]) && isAlone(list[0])) ? list[0] : list[1], 1);
@@ -2755,7 +3788,7 @@ namespace planex2d {
                 const std::optional<size_t> covered = CoveredSideOf(s, chains[j]);
                 if (!covered)
                     continue;
-                if (joints.count(chains[j].chain.vertices.front()) || joints.count(chains[j].chain.vertices.back()) || !setbacks.empty())
+                if (chains[j].HasDome() || joints.count(chains[j].chain.vertices.front()) || joints.count(chains[j].chain.vertices.back()) || !setbacks.empty())
                     throw std::invalid_argument("Fillet: the band of edge " + s.EdgeText(chains[j].edge) + " covers a face, " +
                                                 (setbacks.empty() ? "within a tangent chain of several faces" : "with setbacks in the call") + ": not built yet");
                 const Shape3d done = CoveredFilleted(s, chains[j], *covered, r);
@@ -2849,6 +3882,51 @@ namespace planex2d {
 
         // the chamfer face along the chain by its borders (`EdgeChamfer`): eight points of the edge per piece, marched on beyond
         // an open chain's ends by eight lengths, as `GeneralChain`
+        // the directions from the edge's point p, along its tangent, into its two faces, square to it: into the material's side of the other face at an outer edge
+        std::array<Vector3, 2> IntoFaces(const Shape3d &s, uint32_t edge, const ssi::EdgeBall &at, const Vector3 &p, const Vector3 &tangent) {
+            const auto outAt = [&](uint32_t f) { return s.Faces()[f].NormalAt(s.Faces()[f].UVOf(p)) * (s.IsTurned(f) ? -1.0 : 1.0); };
+            const std::array<Vector3, 2> out{outAt(at.a), outAt(at.b)};
+            if (IsTouchAt(s.Faces()[at.a].Map(), s.Faces()[at.b].Map(), p))
+                throw std::invalid_argument("Chamfer: the faces of edge " + s.EdgeText(edge) + " meet at no angle a chamfer can cut near " + PointText(p));
+            std::array<Vector3, 2> into;
+            for (size_t side = 0; side < 2; ++side) {
+                const Vector3 across = Normalized(Cross(out[side], tangent));
+                into[side] = across * ((Dot(across, out[1 - side]) < 0.0) == at.isOuter ? 1.0 : -1.0);
+            }
+            return into;
+        }
+
+        // the point of the surface the length away from the edge's point p, straight, in the plane square to the edge there: along `into`, or on the circle that the
+        // surface has in that plane
+        Vector3 ChamferFoot(const Shape3d &s, uint32_t edge, const SurfaceMap &map, const Vector3 &p, const Vector3 &tangent, const Vector3 &into, double length) {
+            const std::optional<Vector3> centre = std::visit([&](const auto &m) -> std::optional<Vector3> {
+                using M = std::decay_t<decltype(m)>;
+                if constexpr (std::is_same_v<M, CylinderMap>)
+                    return std::abs(Dot(m.frame.Normal(), tangent)) > 0.5 ? std::optional(m.frame.Origin() + m.frame.Normal() * m.frame.Height(p)) : std::nullopt;
+                else if constexpr (std::is_same_v<M, SphereMap>)
+                    return m.frame.Origin();
+                else if constexpr (std::is_same_v<M, TorusMap>)
+                    return m.frame.Origin() + Normalized(p - m.frame.Origin() - m.frame.Normal() * m.frame.Height(p)) * m.majorRadius;
+                else
+                    return std::nullopt;
+            }, map);
+            if (!centre)
+                return p + into * length;
+            const Vector3 out = p - *centre;
+            const double radius = Norm(out);
+            if (!(length < 2.0 * radius))
+                throw std::invalid_argument("Chamfer: length " + NumberText(length) + " at edge " + s.EdgeText(edge) + " is larger than its face, of radius " + NumberText(radius) + ", is across");
+            const double turn = 2.0 * std::asin(0.5 * length / radius);
+            return *centre + out * std::cos(turn) + Normalized(into - out * (Dot(into, out) / (radius * radius))) * (radius * std::sin(turn));
+        }
+
+        // a rim about an axis: its foot stays on the edge's side of it
+        void RefusePastAxis(const Shape3d &s, uint32_t edge, const AxisSystem &frame, const Vector3 &p, const Vector3 &foot, double length) {
+            if (!(Dot(frame.ToHV(p), frame.ToHV(foot)) > 0.0))
+                throw std::invalid_argument("Chamfer: length " + NumberText(length) + " at edge " + s.EdgeText(edge) + " near " + PointText(p) +
+                                            " reaches past the edge's centre of curvature: the chamfer would fold there");
+        }
+
         std::shared_ptr<const EdgeChamfer> EdgeChamferOf(const Shape3d &s, uint32_t edge, const Chain &chain, const ssi::EdgeBall &at, double dA, double dB) {
             const std::string named = "edge " + s.EdgeText(edge);
             std::vector<ssi::CutPoint> points;
@@ -2864,10 +3942,7 @@ namespace planex2d {
                     points.push_back(*p);
                 }
             }
-            const std::optional<ssi::CutPoint> centre = at.ball.CentreNear(points.front().x, points.front().tangent);
-            if (!centre)
-                throw std::invalid_argument("Chamfer: the faces of " + named + " meet at no angle a chamfer can cut");
-            const std::array<Vector3, 2> into{at.ball.OnA(centre->x) - points.front().x, at.ball.OnB(centre->x) - points.front().x};
+            const std::array<Vector3, 2> into = IntoFaces(s, edge, at, points.front().x, points.front().tangent);
             if (chain.isClosed) {
                 points.back() = points.front();
                 return std::make_shared<const EdgeChamfer>(at.ball.A(), at.ball.B(), std::array{dA, dB}, into, points, 0, 0, true, named);
@@ -2928,7 +4003,7 @@ namespace planex2d {
                     const std::optional<Edge> picture = from && to ? chamfer->PictureOn(s.Faces()[f].Map(), side, *from, *to, chain.edges.size() == 1) : std::nullopt;
                     if (!picture)
                         throw std::invalid_argument("Chamfer: the border on face " + std::to_string(f) + " could not be drawn (edge " + s.EdgeText(edge) + ")");
-                    for (const Edge &part : OverSeams(s.Faces()[f], *picture))
+                    for (const Edge &part : InTurnOf(s.Faces()[f], {*picture}))
                         borders.push_back({f, part, FaceCurve::Kind::Drawn});
                 }
             const Vertex first{0.0, 0.5 * face.vScale};
@@ -2954,21 +4029,9 @@ namespace planex2d {
             }
             const Vector3 first = s.Vertices()[chain.vertices.front()].point, last = s.Vertices()[chain.vertices.back()].point;
             const Vector3 along = Normalized(last - first);
-            // any ball of the edge's gives the directions into its faces
-            const std::optional<ssi::CutPoint> centre = at.ball.CentreNear(first, along);
-            if (!centre)
-                throw std::invalid_argument("Chamfer: the faces of edge " + s.EdgeText(edge) + " meet at no angle a chamfer can cut");
-            const Vector3 intoA = Normalized(at.ball.OnA(centre->x) - first), intoB = Normalized(at.ball.OnB(centre->x) - first);
+            const std::array<Vector3, 2> into = IntoFaces(s, edge, at, first, along);
             const double dA = at.a < at.b ? d : d2, dB = at.a < at.b ? d2 : d;
-            const auto footOn = [&](const SurfaceMap &map, const Vector3 &into, double length) {
-                const CylinderMap *c = std::get_if<CylinderMap>(&map);
-                if (!c)
-                    return first + into * length;
-                const Vector3 axis = c->frame.Origin() + c->frame.Normal() * c->frame.Height(first), out = first - axis, side = Cross(c->frame.Normal(), out);
-                const double turn = 2.0 * std::asin(0.5 * length / c->radius) * (Dot(into, side) > 0.0 ? 1.0 : -1.0);
-                return axis + out * std::cos(turn) + side * std::sin(turn);
-            };
-            const Vector3 footA = footOn(at.ball.A(), intoA, dA), footB = footOn(at.ball.B(), intoB, dB);
+            const Vector3 footA = ChamferFoot(s, edge, at.ball.A(), first, along, into[0], dA), footB = ChamferFoot(s, edge, at.ball.B(), first, along, into[1], dB);
             const SurfaceMap face = PlaneMap{AxisSystem(footA, Cross(along, footB - footA), along)};
             const double length = Norm(last - first), reach = 8.0 * std::max(dA, dB);
             // the chamfer face faces out of the material: towards the edge at an outer one
@@ -2983,12 +4046,13 @@ namespace planex2d {
             const Vector3 toMiddle = ToChainMiddle(s, chain, about);
             const AxisSystem frame(about.Origin(), about.Normal(), toMiddle * -1.0);
             const Vector3 mid = OnCurve(s.Edges()[edge], 0.5);
-            const std::optional<ssi::CutPoint> centre = at.ball.CentreNear(mid, OnCurve(s.Edges()[edge], 0.5 + 1.0 / 64.0) - mid);
-            if (!centre)
-                throw std::invalid_argument("Chamfer: the faces of edge " + s.EdgeText(edge) + " meet at no angle a chamfer can cut");
-            const Vector3 footA = mid + Normalized(at.ball.OnA(centre->x) - mid) * dA, footB = mid + Normalized(at.ball.OnB(centre->x) - mid) * dB;
+            const Vector3 tangent = Normalized(Cross(frame.Normal(), mid - frame.Origin()));
+            const std::array<Vector3, 2> into = IntoFaces(s, edge, at, mid, tangent);
+            const Vector3 footA = ChamferFoot(s, edge, at.ball.A(), mid, tangent, into[0], dA), footB = ChamferFoot(s, edge, at.ball.B(), mid, tangent, into[1], dB);
+            RefusePastAxis(s, edge, frame, mid, footA, dA);
+            RefusePastAxis(s, edge, frame, mid, footB, dB);
             const double ra = Norm(frame.ToHV(footA)), rb = Norm(frame.ToHV(footB)), ha = frame.Height(footA), hb = frame.Height(footB);
-            if (!(ra != rb) || !(ha != hb))
+            if (std::min(std::abs(ra - rb), std::abs(ha - hb)) <= ssi::PointRounding(Norm(mid)))
                 return CurvedChamferChain(s, edge, chain, at, dA, dB);
             // the generating line through the two circles' points meets the axis at the tip; the cone opens where the radius grows
             const double tip = ha - ra * (hb - ha) / (rb - ra), open = (hb - ha) * (rb - ra) > 0.0 ? 1.0 : -1.0;
@@ -3010,32 +4074,44 @@ namespace planex2d {
         Shape3d ClosedChamfered(const Shape3d &s, uint32_t edge, const Chain &chain, const ssi::EdgeBall &at, double dA, double dB) {
             const Edge3d &rim = s.Edges()[edge];
             const Vector3 corner = s.Vertices()[rim.start].point;
-            const std::optional<ssi::CutPoint> centre = at.ball.CentreNear(corner, OnCurve(rim, 1.0 / 64.0) - corner);
-            const std::optional<TorusMap> about = centre ? at.ball.TorusAt(centre->x) : std::nullopt;
+            const std::optional<Axis> about = at.ball.CommonAxis();
             if (!about || at.ball.CommonDirection() || ChamfersByBorders())
                 return ClosedCurvedChamfered(s, edge, chain, at, dA, dB);
-            const Vector3 axis = about->frame.Normal(), out = about->frame.ToXYZ(about->frame.ToHV(corner)) - about->frame.Origin();
-            const AxisSystem frame(about->frame.Origin(), axis, out);
-            const Vector3 footA = corner + Normalized(at.ball.OnA(centre->x) - corner) * dA, footB = corner + Normalized(at.ball.OnB(centre->x) - corner) * dB;
+            const Vector3 axis = about->direction, foot = about->origin + axis * Dot(corner - about->origin, axis);
+            const AxisSystem frame(foot, axis, corner - foot);
+            const Vector3 tangent = Normalized(Cross(axis, corner - foot));
+            const std::array<Vector3, 2> into = IntoFaces(s, edge, at, corner, tangent);
+            const Vector3 footA = ChamferFoot(s, edge, at.ball.A(), corner, tangent, into[0], dA), footB = ChamferFoot(s, edge, at.ball.B(), corner, tangent, into[1], dB);
+            RefusePastAxis(s, edge, frame, corner, footA, dA);
+            RefusePastAxis(s, edge, frame, corner, footB, dB);
             const double ra = Norm(frame.ToHV(footA)), rb = Norm(frame.ToHV(footB)), ha = frame.Height(footA), hb = frame.Height(footB);
-            if (!(ra != rb) || !(ha != hb))
+            const bool isStraight = std::abs(ra - rb) <= ssi::PointRounding(Norm(corner));
+            if (std::abs(ha - hb) <= ssi::PointRounding(Norm(corner)))
                 return ClosedCurvedChamfered(s, edge, chain, at, dA, dB);
             const double tip = ha - ra * (hb - ha) / (rb - ra), open = (hb - ha) * (rb - ra) > 0.0 ? 1.0 : -1.0;
             // the vertex at the angle 0, the window from 0 to a full turn: its middle half a turn on
-            const SurfaceMap cone = ConeMap{AxisSystem(frame.Origin() + axis * tip, axis * open, frame.XDirection()), std::atan(std::abs(rb - ra) / std::abs(hb - ha)),
-                                            std::numbers::pi};
+            const SurfaceMap cone = isStraight ? SurfaceMap(CylinderMap{frame, ra})
+                                               : SurfaceMap(ConeMap{AxisSystem(frame.Origin() + axis * tip, axis * open, frame.XDirection()),
+                                                                    std::atan(std::abs(rb - ra) / std::abs(hb - ha)), std::numbers::pi});
             const std::array<CircleContact, 2> circles{CircleContact{CylinderMap{frame, ra}, ha, -1.0}, CircleContact{CylinderMap{frame, rb}, hb, -1.0}};
             std::vector<FaceCurve> drawn;
             for (size_t side = 0; side < 2; ++side) {
-                const uint32_t f = side == 0 ? at.a : at.b;
-                const std::optional<Edge> circle = circles[side].ClosedPictureOn(s.Faces()[f], side == 0 ? footA : footB);
-                if (!circle)
-                    throw std::invalid_argument("Chamfer: the border on face " + std::to_string(f) + " could not be drawn (edge " + s.EdgeText(edge) + ")");
-                drawn.push_back({f, *circle, FaceCurve::Kind::Drawn});
+                // whole on each of the chain's faces there: what lies outside a face is none of its
+                std::set<uint32_t> on;
+                for (const std::array<uint32_t, 2> &f : chain.faces)
+                    on.insert(f[side]);
+                for (const uint32_t f : on) {
+                    const std::optional<Edge> circle = circles[side].ClosedPictureOn(s.Faces()[f], side == 0 ? footA : footB);
+                    if (!circle)
+                        throw std::invalid_argument("Chamfer: the border on face " + std::to_string(f) + " could not be drawn (edge " + s.EdgeText(edge) + ")");
+                    for (const Edge &piece : InTurnOf(s.Faces()[f], {*circle}))
+                        drawn.push_back({f, piece, FaceCurve::Kind::Drawn});
+                }
             }
             Shape3d cut = s;
-            const std::vector<uint32_t> made = cut.Imprint(drawn);
-            if (made.size() != 2 || std::any_of(chain.edges.begin(), chain.edges.end(), [&](uint32_t e) {
+            FaceSources of = EachItself(s);
+            const std::vector<uint32_t> made = ImprintClosed(cut, drawn, {footA, footB}, of);
+            if (made.size() < 2 || std::any_of(chain.edges.begin(), chain.edges.end(), [&](uint32_t e) {
                     return cut.Edges().size() <= e || !(cut.Vertices()[cut.Edges()[e].start].point == s.Vertices()[s.Edges()[e].start].point);
                 }))
                 throw std::invalid_argument("Chamfer: the border circles of edge " + s.EdgeText(edge) + " did not cut its two faces as two strips");
@@ -3043,21 +4119,28 @@ namespace planex2d {
             for (const uint32_t e : chain.edges)
                 for (const uint32_t f : cut.Edges()[e].faces)
                     isDropped[f] = true;
-            Shape3dBuilder builder(cut, "Chamfer", isDropped, cut.Sources(0));
+            AcrossSeams(cut, made, of, isDropped);
+            Shape3dBuilder builder(cut, "Chamfer", isDropped);
             const uint32_t face = (uint32_t)std::count(isDropped.begin(), isDropped.end(), false);
             // a border's ends in the copies at the window's two borders: next to its point just after its start, just before
             // its end
             std::vector<Shape3dBuilder::Picture> pictures;
-            std::array<std::array<Vertex, 2>, 2> ends;
-            std::array<uint32_t, 2> vertexOf{};
-            for (size_t k = 0; k < 2; ++k) {
-                const Edge3d &e = cut.Edges()[made[k]];
+            std::array<std::vector<Vertex>, 2> ends;
+            const std::array<uint32_t, 2> vertexOf{NearestVertex(cut, footA), NearestVertex(cut, footB)};
+            for (const uint32_t m : made) {
+                const Edge3d &e = cut.Edges()[m];
                 const Vertex from = NearestCopy(cone, cut.Vertices()[e.start].point, ToUV(cone, OnCurve(e, 1.0 / 64.0)));
                 const Vertex to = NearestCopy(cone, cut.Vertices()[e.end].point, ToUV(cone, OnCurve(e, 63.0 / 64.0)));
-                pictures.push_back({Arc(from, to, Vertex{}, Cross(from, ToUV(cone, OnCurve(e, 0.5))) > 0.0), made[k], e.start, e.end});
-                ends[k] = {from, to};
-                vertexOf[k] = e.start;
+                pictures.push_back({isStraight ? Edge(Line(from, to)) : Edge(Arc(from, to, Vertex{}, Cross(from, ToUV(cone, OnCurve(e, 0.5))) > 0.0)), m, e.start, e.end});
+                for (size_t side = 0; side < 2; ++side) {
+                    if (e.start == vertexOf[side])
+                        ends[side].push_back(from);
+                    if (e.end == vertexOf[side])
+                        ends[side].push_back(to);
+                }
             }
+            if (ends[0].size() != 2 || ends[1].size() != 2)
+                throw std::invalid_argument("Chamfer: a border circle has no vertex where the edge has its own (edge " + s.EdgeText(edge) + ")");
             const uint32_t seam = builder.AddEdge(vertexOf[0], vertexOf[1], face);
             // the seam at each border of the window: the second circle's end nearest each end of the first's
             for (const Vertex &a : ends[0]) {
@@ -3067,11 +4150,9 @@ namespace planex2d {
             builder.AddFace(cone, std::move(pictures));
             const Vector3 onFace = (footA + footB) * 0.5;
             const bool isAway = Dot(Normal(cone, ToUV(cone, onFace)), corner - onFace) > 0.0;
-            builder.AddShell(Shell3d{{{face, at.isOuter != isAway}}});
-            FaceSources sources;
-            Shape3d result = builder.Build(nullptr, &sources);
-            result.Assemble();
-            result.TakeSolidProps(sources);
+            builder.Replace(cut, cut.Edges()[chain.edges[0]].faces[0], face, at.isOuter != isAway);
+            const Shape3d result = builder.Build();
+            RefuseInBand(s, result, isDropped, edge, "Chamfer");
             if (const std::vector<std::string> problems = result.Check(); !problems.empty())
                 throw std::invalid_argument("Chamfer: lengths " + NumberText(dA) + " and " + NumberText(dB) + " give no valid solid (" + problems.front() + ")");
             return result;
@@ -3080,6 +4161,30 @@ namespace planex2d {
     }
 
     namespace {
+
+        // the corners between the chains made of stretches, the first at from; lengths: per stretch on its ball's two surfaces
+        void AddDomes(const Shape3d &s, std::vector<ChainFillet> &chains, size_t from, const std::vector<Stretch> &stretches, const std::vector<std::array<double, 2>> &lengths) {
+            for (size_t i = 0; i < stretches.size(); ++i) {
+                if (!stretches[i].domeAfter)
+                    continue;
+                const uint32_t arc = *stretches[i].domeAfter;
+                const Edge3d &e = s.Edges()[arc];
+                ChainFillet &before = chains[from + i], &after = chains[from + (i + 1) % stretches.size()];
+                // the side of the common face
+                const auto commonOf = [&](const std::array<uint32_t, 2> &sides) {
+                    const auto isOfArc = [&](uint32_t f) { return std::ranges::count(e.faces, f) > 0; };
+                    if (isOfArc(sides[0]) == isOfArc(sides[1]))
+                        throw std::invalid_argument("Fillet: the size is not below the radius of the rounding that edge " + s.EdgeText(arc) + " runs over, and the face changes there: not built yet");
+                    return (size_t)(isOfArc(sides[0]) ? 0 : 1);
+                };
+                const std::array<uint32_t, 2> &last = before.chain.faces.back(), &first = after.chain.faces.front();
+                const size_t common = commonOf(last);
+                std::array<uint32_t, 2> walls{last[1 - common], first[1 - commonOf(first)]};
+                if (e.start != before.chain.vertices.back())
+                    std::swap(walls[0], walls[1]);
+                before.dome[1] = after.dome[0] = std::make_shared<const CornerDome>(CornerDomeOf(s, arc, walls, lengths[i][common], lengths[i][1 - common], before.isChamfer));
+            }
+        }
 
         // d on an edge's first face, d2 on the other, the side carried along the chain. dFaces: an edge of a later round, the face that takes d (on the surface of
         // the face that took it before the earlier round)
@@ -3091,28 +4196,36 @@ namespace planex2d {
             std::vector<uint32_t> dFaceOf;
             std::vector<bool> isTaken(s.Edges().size(), false);
             std::set<uint32_t> joints;
-            for (const uint32_t edge : edges) {
-                if (edge >= s.Edges().size())
-                    throw std::invalid_argument("Chamfer: the shape has no edge " + std::to_string(edge));
-                if (isTaken[edge])
+            for (const uint32_t picked : edges) {
+                if (picked >= s.Edges().size())
+                    throw std::invalid_argument("Chamfer: the shape has no edge " + std::to_string(picked));
+                if (isTaken[picked])
                     continue;
+                const auto given = dFaces.find(picked);
+                const std::vector<uint32_t> &on = s.Edges()[picked].faces;
+                const uint32_t dFace = given != dFaces.end() ? given->second : on.empty() ? 0 : *std::min_element(on.begin(), on.end());
+                const uint32_t edge = on.size() == 2 && IsDomed(s, picked, {on[0] == dFace ? d : d2, on[1] == dFace ? d : d2}) ? BesideDome(s, picked) : picked;
                 const ssi::EdgeBall at = BallOf(s, edge, std::max(d, d2), "Chamfer");
                 if (ssi::IsOnOneSurface(s.Faces()[at.a], s.Faces()[at.b]))
                     throw std::invalid_argument("Chamfer: edge " + s.EdgeText(edge) + " lies between two faces of one surface: there is no corner to cut");
-                const std::vector<Stretch> stretches = TangentStretchesOf(s, edge, at, std::max(d, d2), avoided, isTaken, joints, "Chamfer");
+                // beside an arc its plane is the face both edges share
+                const bool isDOnA = at.a == dFace || (at.b != dFace && std::ranges::count(on, at.b) > 0);
+                const double dA = isDOnA ? d : d2, dB = isDOnA ? d2 : d;
+                const std::vector<Stretch> stretches = TangentStretchesOf(s, edge, at, std::max(d, d2), {dA, dB}, avoided, isTaken, joints, "Chamfer");
                 if (stretches.size() == 1 && stretches.front().chain.isClosed) {
-                    return RestAfterClosed(s, ClosedChamfered(s, edge, stretches.front().chain, at, at.a < at.b ? d : d2, at.a < at.b ? d2 : d), edges, stretches.front().chain.edges,
+                    return RestAfterClosed(s, ClosedChamfered(s, edge, stretches.front().chain, at, dA, dB), edges, stretches.front().chain.edges,
                                            std::max(d, d2), "Chamfer", avoided,
                                            [&](const Shape3d &x, const std::vector<uint32_t> &e, const Avoided &avoid) { return ChamferedAvoiding(x, e, d, d2, avoid); });
                 }
-                const auto given = dFaces.find(edge);
-                const bool isDOnA = given == dFaces.end() ? at.a < at.b : given->second == at.a;
-                const double dA = isDOnA ? d : d2, dB = isDOnA ? d2 : d;
+                const size_t from = chains.size();
+                std::vector<std::array<double, 2>> onAB;
                 for (const Stretch &x : stretches) {
                     const double onA = x.isFlipped ? dB : dA, onB = x.isFlipped ? dA : dB;
                     chains.push_back(ChamferChain(s, x.edge, x.chain, x.at, x.at.a < x.at.b ? onA : onB, x.at.a < x.at.b ? onB : onA));
                     dFaceOf.push_back(onA == d ? x.at.a : x.at.b);
+                    onAB.push_back({onA, onB});
                 }
+                AddDomes(s, chains, from, stretches, onAB);
             }
             return InRounds(s, chains, std::max(d, d2), joints, Setbacks{}, avoided,
                             [&](const Shape3d &x, const std::vector<uint32_t> &e, const Avoided &avoid, const std::vector<size_t> &from) {
@@ -3134,6 +4247,8 @@ namespace planex2d {
             if (!joints.empty())
                 throw std::invalid_argument("Fillet: continuity = px.Curvature: the tangent chain turns into another face at " + PointText(s.Vertices()[*joints.begin()].point) +
                                             ", where a face's normal curvature may jump: not built yet; fillet the pieces one at a time, or use px.Tangent");
+            if (std::ranges::any_of(chains, [](const ChainFillet &c) { return c.HasDome(); }))
+                throw std::invalid_argument("Fillet: continuity = px.Curvature: the size is not below the radius of a rounding the edge runs over: not built yet; use px.Tangent");
             if (!setbacks.empty())
                 throw std::invalid_argument("Fillet: continuity = px.Curvature: a setback corner is not built yet; use px.Tangent");
             std::set<uint32_t> ends;
@@ -3149,15 +4264,16 @@ namespace planex2d {
             std::vector<ChainFillet> chains;
             std::vector<bool> isTaken(s.Edges().size(), false);
             std::set<uint32_t> joints;
-            for (const uint32_t edge : edges) {
-                if (edge >= s.Edges().size())
-                    throw std::invalid_argument("Fillet: the shape has no edge " + std::to_string(edge));
-                if (isTaken[edge])
+            for (const uint32_t given : edges) {
+                if (given >= s.Edges().size())
+                    throw std::invalid_argument("Fillet: the shape has no edge " + std::to_string(given));
+                if (isTaken[given])
                     continue;
+                const uint32_t edge = IsDomed(s, given, {r, r}) ? BesideDome(s, given) : given;
                 const ssi::EdgeBall at = BallOf(s, edge, r, "Fillet");
                 if (ssi::IsOnOneSurface(s.Faces()[at.a], s.Faces()[at.b]))
                     throw std::invalid_argument("Fillet: edge " + s.EdgeText(edge) + " lies between two faces of one surface: there is no corner to round");
-                const std::vector<Stretch> stretches = TangentStretchesOf(s, edge, at, r, avoided, isTaken, joints, "Fillet");
+                const std::vector<Stretch> stretches = TangentStretchesOf(s, edge, at, r, {r, r}, avoided, isTaken, joints, "Fillet");
                 if (stretches.size() == 1 && stretches.front().chain.isClosed) {
                     if (!setbacks.empty())
                         throw std::invalid_argument("Fillet: edge " + s.EdgeText(edge) + " closes on itself: it has no corner to take a setback");
@@ -3166,8 +4282,10 @@ namespace planex2d {
                                                return FilletedAvoiding(x, e, r, avoid, Setbacks{}, isCurvature);
                                            });
                 }
+                const size_t from = chains.size();
                 for (const Stretch &x : stretches)
                     chains.push_back(isCurvature ? CurvatureChain(s, ChainOf(s, x.edge, x.chain, r, x.at)) : ChainOf(s, x.edge, x.chain, r, x.at));
+                AddDomes(s, chains, from, stretches, std::vector<std::array<double, 2>>(stretches.size(), {r, r}));
             }
             if (isCurvature)
                 RefuseCurvatureCorners(s, chains, joints, setbacks);
@@ -3184,7 +4302,9 @@ namespace planex2d {
             throw std::invalid_argument("Chamfer: no edge given");
         // the steps a chamfer shares with the fillet name the fillet
         try {
-            return ChamferedAvoiding(s, edges, d, d2, Avoided{std::vector<bool>(s.Faces().size(), false), {}});
+            Shape3d out = ChamferedAvoiding(s, WithCorners(s, edges, "Chamfer"), d, d2, Avoided{std::vector<bool>(s.Faces().size(), false), {}});
+            RefuseTurnedFace(s, out, "Chamfer");
+            return out;
         } catch (const std::invalid_argument &x) {
             const std::string message = x.what();
             throw std::invalid_argument(message.starts_with("Fillet: ") ? "Chamfer: " + message.substr(8) : message);
@@ -3234,7 +4354,9 @@ namespace planex2d {
         s.RefuseInner("Fillet");
         if (edges.empty())
             throw std::invalid_argument("Fillet: no edge given");
-        return FilletedAvoiding(s, edges, r, Avoided{std::vector<bool>(s.Faces().size(), false), {}}, setbacks, continuity == Continuity::Curvature);
+        Shape3d out = FilletedAvoiding(s, WithCorners(s, edges, "Fillet"), r, Avoided{std::vector<bool>(s.Faces().size(), false), {}}, setbacks, continuity == Continuity::Curvature);
+        RefuseTurnedFace(s, out, "Fillet");
+        return out;
     }
 
     Shape3d Filleted(const Shape3d &s, uint32_t edge, double r) { return Filleted(s, std::vector<uint32_t>{edge}, r); }

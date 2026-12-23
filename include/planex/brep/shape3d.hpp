@@ -118,7 +118,8 @@ namespace planex2d {
             // other's entities after this shape's, nothing shared (a compound)
             void Add(const Shape3d &other);
             Shape3d &Translate(const Vector3 &v);
-            Shape3d &Rotate(const Axis &axis, double degrees);
+            Shape3d &Move(const RigidMotion &g);
+            Shape3d &Rotate(const Axis &axis, double degrees) { return Move(RigidMotion::About(axis, degrees)); }
             // the shells' flags stay: the outward side is mirrored with the material
             Shape3d &Mirror(const AxisSystem &plane) {
                 for (Vertex3d &p : vertices)
@@ -204,6 +205,8 @@ namespace planex2d {
             // no material side: its first face's way kept); a shell that cannot be (a one-sided band) kept as it is
             void OrientSheets();
             bool RunsAlong(uint32_t face, const Edge &picture) const;
+            // the face's normal out of the material is minus its map's: by its first use in a shell, and that shell's in a solid
+            bool IsTurned(uint32_t face) const;
             std::optional<double> ShellVolume(uint32_t shell) const { return shells[shell].Volume(*this); }
             std::optional<double> SolidVolume(uint32_t solid) const { return solids[solid].Volume(*this); }
             const std::vector<Edge3d> &Edges() const { return edges; }

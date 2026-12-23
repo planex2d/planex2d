@@ -23,12 +23,15 @@ namespace planex2d::ssi {
 
     // folds: the line coordinate where two roots meet; forks (saddles) and touches (extrema): where the normals are parallel;
     // forkBoxes: per fork the search's proven box across the lines about it, below and above (the quadratic lines': 0, 0);
-    // foundFolds: against a B-spline surface each fold as its search found it (its box's stretch and its point's v), by u
+    // foundFolds: against a B-spline surface each fold as its search found it (its box's stretch and its point's v), by u;
+    // mayTouchAlong: false where the search proved every point with parallel normals alone in its box, so that the two surfaces touch
+    // along no line
     struct SpecialPoints {
         std::vector<double> folds;
         std::vector<Vector3> forks, touches;
         std::vector<std::array<double, 2>> forkBoxes;
         std::vector<FoundEvent> foundFolds;
+        bool mayTouchAlong = true;
     };
 
     // a fork of a pair's cut among its seeds: seed its index there, isSeed where it is one (else on neither face, its point
@@ -72,10 +75,10 @@ namespace planex2d::ssi {
 
     // unplacedAt: the first point off the other surface by more than the band or with no place along the face (both slopes 0);
     // unresolvedAt: a point next to a fork whose place on its line is not resolved, outside the fork's proven box or with no
-    // branch known
+    // branch known; alongAt: a point of a cut that runs along the lines it is looked for on
     struct SeededCut {
         std::optional<std::vector<SeededPiece>> pieces;
-        std::optional<Vector3> unplacedAt, unresolvedAt;
+        std::optional<Vector3> unplacedAt, unresolvedAt, alongAt;
     };
 
     // the angular (u, v): angles about the axis, heights, a sphere's latitude, a torus's tube angle, a cone's distance from its
@@ -194,6 +197,9 @@ namespace planex2d::ssi {
             SeededCut BallPieces(const std::vector<Vertex> &seeds) const;
 
             Vector3 Local(double u, double v) const;
+            // its first two derivatives; not a B-spline's or a fillet face's
+            SurfacePartials SlopesAt(const Vertex &uv) const;
+            Vertex ForkNear(const Vertex &uv) const;
             bool IsRuled() const { return !torus && (kind == Kind::plane || kind == Kind::cylinder || kind == Kind::cone); }
             Quadratic AcrossRulings(double u) const;
             double TorusEquation(const Vector3 &p) const;
@@ -211,6 +217,9 @@ namespace planex2d::ssi {
             // the flat surface's own range along U or V, and whether it closes there
             std::array<double, 2> RangeOf(bool isU) const;
             bool IsClosedAlong(bool isU) const;
+            // `SeededPieces`; isAnywhere: a B-spline patch's pieces outside the faces and on their borders as well
+            SeededCut PiecesOn(const std::vector<Vertex> &seeds, const std::vector<double> &folds, const std::vector<SeedFork> &forks,
+                               const std::vector<FoundEvent> &foundFolds, bool isAnywhere) const;
             SeededCut SplinePieces(const std::vector<Vertex> &seeds, const std::vector<double> &folds, const std::vector<SeedFork> &forks,
                                    const std::vector<FoundEvent> &foundFolds) const;
             std::vector<LineFork> LineForksOf(const Lines &l, const std::vector<SeedFork> &forks, const std::vector<Vertex> &placed,
@@ -240,7 +249,7 @@ namespace planex2d::ssi {
                 bool isPeriodic = false;
             };
             ContactSampling ContactSamples() const;
-            std::vector<ContactCurve> ContactRuns(bool isInsideFacesOnly) const;
+            std::vector<ContactCurve> ContactRuns(bool isInsideFacesOnly, bool isOffLeftOut = false) const;
 
         public:
             static std::optional<FlatCut> Of(const Face3d &flat, const Face3d &other, size_t cells);
@@ -262,6 +271,10 @@ namespace planex2d::ssi {
             SeededCut SeededPieces(const std::vector<Vertex> &seeds, const std::vector<double> &folds, const std::vector<SeedFork> &forks,
                                    const std::vector<FoundEvent> &foundFolds = {}) const;
             std::vector<ContactCurve> Contacts() const { return ContactRuns(true); }
+            // the Booleans': a sample off the other surface is no contact (a node of its equation, as on a spindle's axis)
+            std::vector<ContactCurve> SurfaceContacts() const { return ContactRuns(true, true); }
+            // none of a B-spline face or of two fillet faces yet
+            bool HasContactLines() const { return kind != Kind::bspline && kind != Kind::ball; }
             bool IsAcrossCircles() const;
             // across the lines: u, or v where the lines are the circles about the face's axis
             double LineCoordinateOf(const Vertex &uv) const { return IsAcrossCircles() ? uv.y : uv.x; }

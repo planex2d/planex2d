@@ -72,7 +72,7 @@ namespace planex2d {
         double tolerance = 0.0;
 
         Edge3d &Translate(const Vector3 &v);
-        Edge3d &Rotate(const Axis &axis, double degrees);
+        Edge3d &Move(const RigidMotion &g);
         Edge3d &Mirror(const AxisSystem &plane);
         Edge3d &Scale(const Vector3 &p, double s);
         std::optional<Vector3> Center() const;

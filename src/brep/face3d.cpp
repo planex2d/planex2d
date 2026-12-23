@@ -48,6 +48,22 @@ namespace planex2d {
             return box;
         }
 
+        // where a ray over [0, far] runs in a box, from and to; the box wider by a hundredth of itself: it only leaves out what is far off
+        std::optional<std::array<double, 2>> StretchIn(const BBox3 &box, const Vector3 &origin, const Vector3 &direction, double far) {
+            const double margin = 0.01 * Norm(box.hi - box.lo) + Tol(Norm(origin));
+            std::array<double, 2> out{0.0, far};
+            for (const Vector3 &axis : axes) {
+                const double d = Dot(axis, direction), below = Dot(axis, box.lo - origin) - margin, above = Dot(axis, box.hi - origin) + margin;
+                if (d == 0.0) {
+                    if (below > 0.0 || above < 0.0)
+                        return std::nullopt;
+                    continue;
+                }
+                out = {std::max(out[0], std::min(below / d, above / d)), std::min(out[1], std::max(below / d, above / d))};
+            }
+            return out[0] < out[1] ? std::optional(out) : std::nullopt;
+        }
+
         // the picture's box where it is a line or a circle's arc in space, as the 2D curves find theirs: a plane's lines,
         // arcs and circles; a cylinder's and a cone's rulings and circles about the axis; a sphere's parallels and
         // meridians; a torus's two families of circles. None for any other picture
@@ -266,7 +282,32 @@ namespace planex2d {
         if (std::holds_alternative<ConeMap>(map))
             return ToUV(map, p);
         const BBox box = domain.Box();
-        return NearestCopy(map, p, {0.5 * (box.x0 + box.x1), 0.5 * (box.y0 + box.y1)});
+        return UVOf(NearestCopy(map, p, {0.5 * (box.x0 + box.x1), 0.5 * (box.y0 + box.y1)}));
+    }
+
+    Vertex Face3d::UVOf(const Vertex &uv) const {
+        if (std::holds_alternative<ConeMap>(map))
+            return uv;
+        const BBox box = domain.Box();
+        const Vertex near = NearestCopy(map, uv, {0.5 * (box.x0 + box.x1), 0.5 * (box.y0 + box.y1)});
+        // a picture longer than one turn (a face wound round a torus or a cylinder) may have several of the point's copies in its box: the one it holds
+        std::vector<Vertex> copies{near};
+        for (const Affine2 &seam : Seams(map)) {
+            const double turn = Norm(seam.t);
+            const Vertex d = seam.t * (1.0 / turn);
+            const double from = Dot(d, Vertex{box.x0, box.y0}), to = Dot(d, Vertex{box.x1, box.y1}), lo = std::min(from, to), hi = std::max(from, to);
+            if (hi - lo <= turn)
+                continue;
+            for (size_t k = 0, n = copies.size(); k < n; ++k)
+                for (const double side : {-1.0, 1.0})
+                    for (Vertex q = copies[k] + seam.t * side; Dot(d, q) >= lo && Dot(d, q) <= hi; q = q + seam.t * side)
+                        copies.push_back(q);
+        }
+        if (copies.size() > 1)
+            for (const Vertex &q : copies)
+                if (LocateAt(q) != Where::Outside)
+                    return q;
+        return near;
     }
 
     // exact in 3D (a spline picture's own distance is its arcs' approximation, about 1e-6): 64 samples, then golden section to
@@ -364,21 +405,25 @@ namespace planex2d {
     std::vector<RayHit> Face3d::Hits(const Vector3 &origin, const Vector3 &direction, double far) const {
         static Timer timing("planex brep ray hits");
         Region timed(timing);
+        const std::optional<std::array<double, 2>> stretch = StretchIn(Box(), origin, direction, far);
+        if (!stretch)
+            return {};
+        const double from = (*stretch)[0], to = (*stretch)[1];
         // an offset face's crossings by its own search (the normal's length an unknown more)
         const auto searched = [&](const auto &m, double uScale, double vScale) {
             const auto ray = [&](double t) { return origin + direction * t; };
             BBox3 reach;
-            reach.Grow(origin);
-            reach.Grow(ray(far));
-            const BSplineMap::Crossings found = m.CrossingsOf(ray, 1, 0.0, far, reach);
+            reach.Grow(ray(from));
+            reach.Grow(ray(to));
+            const BSplineMap::Crossings found = m.CrossingsOf(ray, 1, from, to, reach);
             if (!found.isSettled)
                 return std::vector<RayHit>{RayHit{far, Where::Boundary, true}};
             std::vector<RayHit> out;
-            for (const BSplineMap::Crossing &c : found.at)
-                if (const Where where = Locate(ray(c.t)); where != Where::Outside) {
-                    const Vector3 n = m.Normal({c.U * uScale, c.V * vScale});
-                    out.push_back({c.t, where, std::abs(Dot(n, direction)) <= 1e-6 * Norm(direction)});
-                }
+            for (const BSplineMap::Crossing &c : found.at) {
+                const Vertex uv{c.U * uScale, c.V * vScale};
+                if (const Where where = LocateAt(UVOf(uv)); where != Where::Outside)
+                    out.push_back({c.t, where, std::abs(Dot(m.Normal(uv), direction)) <= 1e-6 * Norm(direction)});
+            }
             return out;
         };
         if (const BSplineMap *m = std::get_if<BSplineMap>(&map))
@@ -391,9 +436,9 @@ namespace planex2d {
         if (const RollingBallMap *m = std::get_if<RollingBallMap>(&map)) {
             const auto ray = [&](double t) { return origin + direction * t; };
             BBox3 reach;
-            reach.Grow(origin);
-            reach.Grow(ray(far));
-            const BSplineMap::Crossings found = ssi::BallCrossingsOf(*m->surface, ray, 1, 0.0, far, reach);
+            reach.Grow(ray(from));
+            reach.Grow(ray(to));
+            const BSplineMap::Crossings found = ssi::BallCrossingsOf(*m->surface, ray, 1, from, to, reach);
             if (!found.isSettled)
                 return {RayHit{far, Where::Boundary, true}};
             std::vector<RayHit> out;

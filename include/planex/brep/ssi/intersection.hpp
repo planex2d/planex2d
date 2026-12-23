@@ -66,6 +66,13 @@ namespace planex2d::ssi {
     // the (u, v) on the face among a point's uvs, where known
     std::optional<Vertex> UVOn(const std::vector<FaceUV> &uvs, bool isOfA, uint32_t face);
 
+    // an edge of one shape through the inside of a face of the other. isCorner: the edge's two faces meet at an angle there (no
+    // seam, no smooth joint), so the point is a vertex of whatever the two shapes are combined to
+    struct Pierce {
+        Vector3 point;
+        bool isCorner = false;
+    };
+
     // precision: what each junction is known to (a fitted edge's point to its fit, any other to rounding)
     // touches (with the contacts): an edge's graze inside a face off every contact curve
     struct Cuts {
@@ -79,6 +86,7 @@ namespace planex2d::ssi {
         std::vector<EdgeAtFork> atForks;
         std::vector<PairContacts> contacts;
         std::vector<FaceTouch> touches;
+        std::vector<Pierce> pierces;
         // per junction the edges it was found on: (a's, the edge's index)
         std::vector<std::vector<std::pair<bool, uint32_t>>> foundOn;
         // per junction its (u, v)s on B-spline faces where its search gave them (a pierce's)
@@ -112,6 +120,7 @@ namespace planex2d::ssi {
         std::vector<EdgeAtFork> atForks;
         std::vector<ContactEdge> contacts;
         std::vector<FaceTouch> touches;
+        std::vector<Pierce> pierces;
         // per point the edges it was found on: (a's, the edge's index)
         std::vector<std::vector<std::pair<bool, uint32_t>>> foundOn;
         // per point its (u, v) on each B-spline face of the pairs whose edges end there
@@ -122,11 +131,14 @@ namespace planex2d::ssi {
     std::vector<BSplineMap::Crossing> BSplinePiercesAlong(const Edge3d &e, const BSplineMap &map);
     // the fractions along the edge where it crosses the face's surface inside the face, in order
     std::vector<double> FaceCrossings(const Edge3d &e, const Face3d &face);
-    // withContacts: the pairs' contacts too (the Booleans leave them out)
-    Cuts CutsOf(const Shape3d &a, const Shape3d &b, bool withContacts = false);
+    // the contacts of two faces that become edges: none (a union: what touches from outside shares nothing), every one with
+    // the touches at points (Glue), or those that leave the result's material no thickness: b's surface inside a's
+    // material on both sides of the line, b's outward normal along a's where b is taken off (`thinTakenOff`), against it
+    // where the two are intersected (`thinShared`)
+    enum class Contacts { leftOut, every, thinShared, thinTakenOff };
+    Cuts CutsOf(const Shape3d &a, const Shape3d &b, Contacts contacts = Contacts::leftOut);
     bool IsOnOneSurface(const Face3d &a, const Face3d &b);
-    // withContacts: the contact curves as edges and the touches too (Glue's)
-    CutEdges Intersection(const Shape3d &a, const Shape3d &b, bool withContacts = false);
+    CutEdges Intersection(const Shape3d &a, const Shape3d &b, Contacts contacts = Contacts::leftOut);
     // none where a picture is not within the fit tolerance; the contacts' pictures after the cuts', of the kind Contact
     // and with the cut indices following the edges'
     std::optional<std::array<std::vector<FaceCurve>, 2>> FaceCurvesOf(const Shape3d &a, const Shape3d &b, const CutEdges &cuts);

@@ -11,6 +11,7 @@
 #include <numbers>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <variant>
@@ -92,6 +93,14 @@ namespace planex2d::ssi {
             if (ruled.kind == FlatCut::Kind::cylinder)
                 return std::abs(Dot(n, ruled.z));
             return std::cos(ruled.r2) * std::abs(Dot(n, ruled.z)) - std::sin(ruled.r2) * Norm(Cross(n, ruled.z));
+        }
+
+        // every ruling of the cone at 45 degrees or more to its cut with a plane of this normal, measured on the cone: at the
+        // angle u about the axis (cos(alpha) nz + sin(alpha) nr cos(u))^2 >= (nr sin(u))^2, nz and nr the normal's parts along
+        // and across the axis; for all u where the square's least value over cos(u) holds it
+        bool IsCrossingRulings(const Vector3 &n, const Placed &cone) {
+            const double nz = Dot(n, cone.z), nr = Norm(Cross(n, cone.z)), along = std::cos(cone.r2) * nz, across = std::sin(cone.r2) * nr;
+            return along * along - across * across >= nr * nr;
         }
 
         double DistanceToSurface(const SurfaceMap &map, const Vector3 &p) { return Norm(p - ToXYZ(map, ToUV(map, p))); }
@@ -932,24 +941,10 @@ namespace planex2d::ssi {
         };
 
         // det(S_t, B_U, B_V) 0 within its rounding over the box lo to hi of (s, t, U, V): at every node of the tensor of
-        // Chebyshev points of its degrees (a polynomial of those degrees zero at all of them is zero). Each slope known to the
-        // rounding of its poles' sum (64 eps, the basis' slope p / span, the hull's corner size, the weights squared), the
-        // determinant to the sum of each factor's rounding times the other two
+        // Chebyshev points of its degrees (a polynomial of those degrees zero at all of them is zero)
         bool IsTangentAlong(const SplinePair &pair, const std::vector<double> &lo, const std::vector<double> &hi) {
             const FoldSystem system{pair};
-            const auto size = [](const BBox3 &b) {
-                return Norm(Vector3{std::max(std::abs(b.lo.x), std::abs(b.hi.x)), std::max(std::abs(b.lo.y), std::abs(b.hi.y)), std::max(std::abs(b.lo.z), std::abs(b.hi.z))});
-            };
-            const auto heaviest = [](const BSplineMap &m) {
-                double w = 1.0;
-                for (const double x : m.weights)
-                    w = std::max(w, x * x);
-                return w;
-            };
-            const double eps = 64.0 * std::numeric_limits<double>::epsilon();
-            const double a = eps * size(pair.flatPatch.box) * heaviest(pair.flat), b = eps * size(pair.otherPatch.box) * heaviest(pair.other);
-            const double alongT = a * (double)pair.AlongDegree() / (hi[1] - lo[1]), alongU = b * (double)pair.other.uDegree / (hi[2] - lo[2]),
-                         alongV = b * (double)pair.other.vDegree / (hi[3] - lo[3]);
+            const TangentRounding rounding(pair.flat, pair.flatPatch, pair.AlongDegree(), hi[1] - lo[1], pair.other, pair.otherPatch, hi[2] - lo[2], hi[3] - lo[3]);
             std::array<size_t, 4> count{};
             size_t total = 1;
             for (size_t j = 0; j < 4; ++j)
@@ -961,9 +956,7 @@ namespace planex2d::ssi {
                     x[j] = 0.5 * (lo[j] + hi[j]) + (d == 0 ? 0.0 : 0.5 * (hi[j] - lo[j]) * std::cos(std::numbers::pi * (double)i / (double)d));
                 }
                 const SplinePair::At at = pair.Of(x);
-                const double t = Norm(at.alongT), u = Norm(at.alongU), v = Norm(at.alongV);
-                const double rounding = alongT * u * v + t * alongU * v + t * u * alongV;
-                if (!(std::abs(Dot(at.alongT, Cross(at.alongU, at.alongV))) <= rounding))
+                if (!rounding.IsZero(at.alongT, at.alongU, at.alongV))
                     return false;
             }
             return true;
@@ -1401,7 +1394,7 @@ namespace planex2d::ssi {
     }
 
     // a cylinder against a surface the same all along each ruling (a cylinder on a parallel axis), a cone against a plane
-    // some ruling crosses within 45 degrees, a torus against a plane within 45 degrees of its axis: the face's own lines run
+    // whose cut some ruling crosses within 45 degrees, a torus against a plane within 45 degrees of its axis: the face's own lines run
     // along the cut. A cylinder against a torus whose axis lies within 45 degrees of its rulings' normal plane: along a
     // ruling across the axis the torus's quartic is even about the plane through its centre across the ruling (a quadratic
     // in |q|^2), so the cut crosses that plane along the rulings and a root pair leaves the face's mirrored window at both
@@ -1416,7 +1409,7 @@ namespace planex2d::ssi {
                 return std::abs(q.a) <= q.errA && std::abs(q.b) <= q.errB;
             }
             case Kind::cone:
-                return cut.IsPlane() && ShallowestRuling(Normalized(cut.b), Placed{kind, origin, x, y, z, r1, r2}) < std::sqrt(0.5);
+                return cut.IsPlane() && !IsCrossingRulings(Normalized(cut.b), Placed{kind, origin, x, y, z, r1, r2});
             case Kind::torus:
                 return cut.IsPlane() && std::abs(Dot(Normalized(cut.b), z)) < std::sqrt(0.5);
             default:
@@ -1981,6 +1974,14 @@ namespace planex2d::ssi {
                 }
                 continue;
             }
+            // a point of the cut with parallel normals is a fold as well: none, and no fold, where the fold search ends with nothing
+            if (!otherOffset) {
+                timed.emplace(folding);
+                const Searched f = SearchedBy(FoldSystem{pair}, from, to, budget / 4);
+                if (f.isComplete && f.unsettled.empty() && f.solutions.empty())
+                    continue;
+                timed.emplace(normals);
+            }
             if (!clear[1]) {
                 const Searched n = otherOffset ? SearchedBy(movedNormal, movedFrom, movedTo, budget) : SearchedBy(normal, from, to, budget);
                 if (!n.isComplete || !n.unsettled.empty())
@@ -1990,7 +1991,21 @@ namespace planex2d::ssi {
             }
             timed.emplace(folding);
             const FoldSystem fold{pair};
-            const Searched f = otherOffset ? SearchedBy(MovedFoldSystem{moved}, movedFrom, movedTo, budget) : SearchedBy(fold, from, to, budget);
+            // a point of the cut with parallel normals is a double root of the fold's system by nature: known, left out with the box it is alone in
+            const auto folded = [&]() -> Searched {
+                if (otherOffset)
+                    return SearchedBy(MovedFoldSystem{moved}, movedFrom, movedTo, budget);
+                BoxSearch<FoldSystem> search(fold, from, to);
+                for (const Found &p : points)
+                    if (p.patch == k) {
+                        const Vector3 x = isAlongU ? Point(p.x[1], p.x[0]) : Point(p.x[0], p.x[1]);
+                        if (Norm(x - otherAt(p.x[2], p.x[3])) <= PointRounding(Norm(x)))
+                            search.ExcludeDouble(p.x);
+                    }
+                auto g = search.Solutions(budget);
+                return {std::move(g.solutions), std::move(g.bounds), std::move(g.unsettled), g.isComplete};
+            };
+            const Searched f = folded();
             if (!f.isComplete)
                 throw contact();
             unsettled.insert(unsettled.end(), f.unsettled.begin(), f.unsettled.end());
@@ -2017,7 +2032,14 @@ namespace planex2d::ssi {
         std::sort(out.foundFolds.begin(), out.foundFolds.end(), [](const FoundEvent &a, const FoundEvent &b) { return a.u < b.u; });
         kept.clear();
         const double along0 = isAlongU ? u0 : v0, along1 = isAlongU ? u1 : v1;
-        for (const Found &p : points) {
+        for (Found p : points) {
+            // a point within its rounding of the patch's border is on it: the patch across finds it a rounding past it as well, and neither kept it
+            const Vector3 at = isAlongU ? Point(p.x[1], p.x[0]) : Point(p.x[0], p.x[1]);
+            const double s = std::clamp(p.x[0], l.first, l.first + l.span), t = std::clamp(p.x[1], along0, along1);
+            if ((s != p.x[0] || t != p.x[1]) && Norm((isAlongU ? Point(t, s) : Point(s, t)) - at) <= PointRounding(Norm(at))) {
+                p.x[0] = s;
+                p.x[1] = t;
+            }
             if (p.x[0] < l.first || p.x[0] > l.first + l.span || p.x[1] < along0 || p.x[1] > along1 ||
                 std::any_of(kept.begin(), kept.end(), [&](const Found &g) { return isOne(p, g); }))
                 continue;
@@ -2057,13 +2079,16 @@ namespace planex2d::ssi {
         const double grow = near + (flatOffset ? std::abs(flatOffset->distance) : 0.0);
         reach.lo = reach.lo - Vector3{grow, grow, grow};
         reach.hi = reach.hi + Vector3{grow, grow, grow};
-        std::optional<Region> timed(std::in_place, normals);
-        const BallPatchPoints points = BallPatchPointsOf(ball, BallPatchKind::normals, *spline, *patch, isAlongU, {lo, l.w0}, {hi, l.w1}, reach, 4096, flatOffset);
-        if (!points.isComplete || !points.unsettled.empty())
-            throw contact();
-        timed.emplace(folding);
+        // a point of the cut with parallel normals is a fold as well: none where the fold search ends with nothing
+        std::optional<Region> timed(std::in_place, folding);
         const BallPatchPoints folds = BallPatchPointsOf(ball, BallPatchKind::fold, *spline, *patch, isAlongU, {lo, l.w0}, {hi, l.w1}, reach, budget, flatOffset);
         if (!folds.isComplete)
+            throw contact();
+        if (folds.found.empty() && folds.unsettled.empty())
+            return SpecialPoints{};
+        timed.emplace(normals);
+        const BallPatchPoints points = BallPatchPointsOf(ball, BallPatchKind::normals, *spline, *patch, isAlongU, {lo, l.w0}, {hi, l.w1}, reach, 4096, flatOffset);
+        if (!points.isComplete || !points.unsettled.empty())
             throw contact();
         for (const std::vector<double> &x : folds.unsettled)
             if (std::none_of(points.found.begin(), points.found.end(), [&](const BallPatchPoint &p) {
@@ -2414,6 +2439,7 @@ namespace planex2d::ssi {
         const auto tolerance = [&](double s, double t) { return LineTolerance(l, s, t); };
         const PolynomialBox box(value, rounding, tolerance, Across{l.acrossDegree, l.isAcrossAngle, 0.5 * (lo + hi)}, Across{l.degree, false}, lo, hi, l.w0, l.w1);
         auto found = box.SolvedTogether(fold, isClearOfFolds, slopes, isClearOfPoints);
+        out.mayTouchAlong = !found;
         // the budget spent along contacts: each traced one over the whole window (not clipped to the faces) in the search's
         // (across, t), split where it jumps across a seam (a closed one then opened there), and searched again about them;
         // none traced: the points not isolated
@@ -2471,11 +2497,79 @@ namespace planex2d::ssi {
                 const Vertex uv = l.kind == Lines::Kind::circles || l.isAlongU ? Vertex{v, p.u} : Vertex{p.u, v};
                 if (patch && !(uv.x >= u0 && uv.x <= u1 && uv.y >= v0 && uv.y <= v1))
                     continue;
-                (p.det < 0.0 ? out.forks : out.touches).push_back(Point(uv.x, uv.y));
+                const Vertex at = p.det < 0.0 ? ForkNear(uv) : uv;
+                (p.det < 0.0 ? out.forks : out.touches).push_back(Point(at.x, at.y));
                 if (p.det < 0.0)
                     out.forkBoxes.push_back({p.uLo - p.u, p.uHi - p.u});
             }
         return out;
+    }
+
+    SurfacePartials FlatCut::SlopesAt(const Vertex &uv) const {
+        const Vector3 round = x * std::cos(uv.x) + y * std::sin(uv.x), side = y * std::cos(uv.x) - x * std::sin(uv.x);
+        const double cv = std::cos(uv.y), sv = std::sin(uv.y);
+        SurfacePartials out;
+        switch (kind) {
+            case Kind::plane:
+                out.u = x;
+                out.v = y;
+                break;
+            case Kind::cylinder:
+                out.u = side * r1;
+                out.v = z;
+                out.uu = round * -r1;
+                break;
+            case Kind::cone:
+                out.u = side * (uv.y * std::sin(r2));
+                out.v = round * std::sin(r2) + z * std::cos(r2);
+                out.uu = round * (-uv.y * std::sin(r2));
+                out.uv = side * std::sin(r2);
+                break;
+            case Kind::sphere:
+                out.u = side * (r1 * cv);
+                out.v = round * (-r1 * sv) + z * (r1 * cv);
+                out.uu = round * (-r1 * cv);
+                out.uv = side * (-r1 * sv);
+                out.vv = round * (-r1 * cv) + z * (-r1 * sv);
+                break;
+            default:
+                out.u = side * (r1 + r2 * cv);
+                out.v = round * (-r2 * sv) + z * (r2 * cv);
+                out.uu = round * -(r1 + r2 * cv);
+                out.uv = side * (-r2 * sv);
+                out.vv = round * (-r2 * cv) + z * (-r2 * sv);
+        }
+        return out;
+    }
+
+    // a fork from the two surfaces themselves: there the other's equation has no slope along the face, by Newton from uv until
+    // the step no longer shrinks. The search's own place is the zero of polynomials fitted over its box, known to their values'
+    // rounding over their second slope (4e-12 to 8e-12 on a wheel of 19)
+    Vertex FlatCut::ForkNear(const Vertex &uv) const {
+        if (kind == Kind::bspline || kind == Kind::ball)
+            return uv;
+        Vertex out = uv;
+        double last = std::numeric_limits<double>::infinity();
+        for (int k = 0; k < 8; ++k) {
+            const SurfacePartials at = SlopesAt(out);
+            const Vector3 p = Local(out.x, out.y), g = torus ? TorusGradient(p) : cut.Gradient(p);
+            // the gradient's change along d
+            const auto bend = [&](const Vector3 &d) {
+                if (!torus)
+                    return cut.Gradient(p + d) - g;
+                const Vector3 q = p - torus->at, a = torus->axis;
+                const double big = torus->major, s = Dot(q, q) + big * big - torus->minor * torus->minor;
+                return d * (4.0 * s) + q * (8.0 * Dot(q, d)) - (d - a * Dot(d, a)) * (8.0 * big * big);
+            };
+            const Vector3 bu = bend(at.u), bv = bend(at.v);
+            const double fu = Dot(g, at.u), fv = Dot(g, at.v), a = Dot(at.u, bu) + Dot(g, at.uu), b = Dot(at.u, bv) + Dot(g, at.uv), c = Dot(at.v, bv) + Dot(g, at.vv);
+            const double det = a * c - b * b, du = (c * fu - b * fv) / det, dv = (a * fv - b * fu) / det, step = Norm(at.u * du + at.v * dv);
+            if (!std::isfinite(step) || step >= last)
+                break;
+            out = {out.x - du, out.y - dv};
+            last = step;
+        }
+        return Norm(Point(out.x, out.y) - Point(uv.x, uv.y)) <= fitTolerance ? out : uv;
     }
 
     // a curve with no point inside both faces cuts nothing (two caps' planes meet in a line that only touches both discs);
@@ -2603,7 +2697,7 @@ namespace planex2d::ssi {
     // every sample of the window (the prism chains of the search). Runs meeting one fold, and round a periodic
     // face the last line's run and the first line's of the same track (one line), joined by knowing. An end between two
     // samples is an edge's touch (E4, `CutsOf`); a run of one sample is an isolated contact point, E3's
-    std::vector<ContactCurve> FlatCut::ContactRuns(bool isInsideFacesOnly) const {
+    std::vector<ContactCurve> FlatCut::ContactRuns(bool isInsideFacesOnly, bool isOffLeftOut) const {
         if (kind == Kind::bspline)
             throw Touching("a contact of a B-spline face with another face");
         if (kind == Kind::ball)
@@ -2620,9 +2714,11 @@ namespace planex2d::ssi {
         std::vector<ContactCurve> runs;
         std::vector<Span> spans;
         const auto step = [&](Track &track, const Vertex &p, size_t k, size_t j) {
-            if (const double off = std::abs(DistanceToOther(p.x, p.y)); !(off <= fitTolerance))
+            const double off = std::abs(DistanceToOther(p.x, p.y));
+            const bool isOff = !(off <= fitTolerance);
+            if (isOff && !isOffLeftOut)
                 throw std::invalid_argument("a contact line at " + PointText(Point(p.x, p.y)) + " lies " + NumberText(off, 2) + " off the other surface");
-            const Where where = isInsideFacesOnly ? IsOnBothFaces({p}) : Where::Inside;
+            const Where where = isOff ? Where::Outside : isInsideFacesOnly ? IsOnBothFaces({p}) : Where::Inside;
             if (where == Where::Inside && !track.run) {
                 track.run = runs.size();
                 runs.emplace_back();
@@ -2782,6 +2878,9 @@ namespace planex2d::ssi {
                                                const std::vector<size_t> &sourceOf, bool isSwapped) const {
         std::vector<LineFork> out;
         for (const SeedFork &f : forks) {
+            // a fork on the border of two patches, found from both: once
+            if (std::any_of(out.begin(), out.end(), [&](const LineFork &x) { return x.seed != SeededPiece::none && sourceOf[x.seed] == f.seed; }))
+                continue;
             std::optional<std::array<std::array<double, 2>, 2>> branches;
             const SurfaceMap &a = flatFace->Map(), &b = otherFace->Map();
             const bool isOwn = kind == Kind::bspline || kind == Kind::ball;
@@ -2789,40 +2888,8 @@ namespace planex2d::ssi {
             const std::optional<CutPoint> first = isOwn ? std::nullopt : ForkBranch(a, b, f.x, f.x + n);
             const std::optional<CutPoint> second = first ? ForkBranch(a, b, f.x, f.x + Cross(n, first->tangent)) : std::nullopt;
             if (second) {
-                const Vertex q = ParametersOf(f.x);
-                const Vector3 round = x * std::cos(q.x) + y * std::sin(q.x), side = y * std::cos(q.x) - x * std::sin(q.x);
-                const double cv = std::cos(q.y), sv = std::sin(q.y);
-                Vector3 pu, pv, puu, puv, pvv;
-                switch (kind) {
-                    case Kind::plane:
-                        pu = x;
-                        pv = y;
-                        break;
-                    case Kind::cylinder:
-                        pu = side * r1;
-                        pv = z;
-                        puu = round * -r1;
-                        break;
-                    case Kind::cone:
-                        pu = side * (q.y * std::sin(r2));
-                        pv = round * std::sin(r2) + z * std::cos(r2);
-                        puu = round * (-q.y * std::sin(r2));
-                        puv = side * std::sin(r2);
-                        break;
-                    case Kind::sphere:
-                        pu = side * (r1 * cv);
-                        pv = round * (-r1 * sv) + z * (r1 * cv);
-                        puu = round * (-r1 * cv);
-                        puv = side * (-r1 * sv);
-                        pvv = round * (-r1 * cv) + z * (-r1 * sv);
-                        break;
-                    default:
-                        pu = side * (r1 + r2 * cv);
-                        pv = round * (-r2 * sv) + z * (r2 * cv);
-                        puu = round * -(r1 + r2 * cv);
-                        puv = side * (-r2 * sv);
-                        pvv = round * (-r2 * cv) + z * (-r2 * sv);
-                }
+                const SurfacePartials at = SlopesAt(ParametersOf(f.x));
+                const Vector3 &pu = at.u, &pv = at.v, &puu = at.uu, &puv = at.uv, &pvv = at.vv;
                 const double e = Dot(pu, pu), g = Dot(pu, pv), h = Dot(pv, pv), det = e * h - g * g;
                 const auto solved = [&](const Vector3 &r) {
                     const double ru = Dot(pu, r), rv = Dot(pv, r);
@@ -2839,6 +2906,25 @@ namespace planex2d::ssi {
                 if ((*branches)[0][0] < (*branches)[1][0])
                     std::swap((*branches)[0], (*branches)[1]);
             }
+            // two B-spline faces: the directions the two second forms agree in, as v along u of the lines, the steeper first
+            if (kind == Kind::bspline && otherSpline && !otherOffset && !otherSweep && !flatOffset && !flatSwept) {
+                const SurfacePartials pa = FlatPartials(ParametersOf(f.x)), pb = otherSpline->Partials(otherSpline->ToUV(f.x));
+                const Vector3 n = Normalized(Cross(pa.u, pa.v)), e1 = Normalized(pa.u), e2 = Cross(n, e1);
+                const std::array<double, 3> fa = SecondFormIn(pa, n, e1, e2), fb = SecondFormIn(pb, n, e1, e2);
+                const double d11 = fa[0] - fb[0], d12 = fa[1] - fb[1], d22 = fa[2] - fb[2], root = std::sqrt(std::max(0.0, d12 * d12 - d11 * d22));
+                // d11 x^2 + 2 d12 x y + d22 y^2 = 0
+                const double m = -(d12 + (d12 < 0.0 ? -root : root));
+                std::array<Vertex, 2> at{Vertex{m, d11}, Vertex{d22, m}};
+                branches.emplace();
+                for (size_t i = 0; i < 2; ++i) {
+                    const Vector3 t = e1 * at[i].x + e2 * at[i].y;
+                    const double e = Dot(pa.u, pa.u), g = Dot(pa.u, pa.v), h = Dot(pa.v, pa.v), ru = Dot(pa.u, t), rv = Dot(pa.v, t);
+                    const double du = (h * ru - g * rv) / spline->uScale, dv = (e * rv - g * ru) / spline->vScale;
+                    (*branches)[i] = {isSwapped ? du / dv : dv / du, 0.0};
+                }
+                if ((*branches)[0][0] < (*branches)[1][0])
+                    std::swap((*branches)[0], (*branches)[1]);
+            }
             for (size_t j = 0; j < placed.size(); ++j)
                 if (sourceOf[j] == f.seed)
                     out.push_back({placed[j].x, placed[j].y, LineT(l, placed[j].y), j, f.isSeed, f.below, f.above, branches});
@@ -2849,6 +2935,11 @@ namespace planex2d::ssi {
     // none where the pair has no lines of known degree or the cut is not clean; its forks events of the polynomial lines
     SeededCut FlatCut::SeededPieces(const std::vector<Vertex> &seeds, const std::vector<double> &folds, const std::vector<SeedFork> &forks,
                                     const std::vector<FoundEvent> &foundFolds) const {
+        return PiecesOn(seeds, folds, forks, foundFolds, false);
+    }
+
+    SeededCut FlatCut::PiecesOn(const std::vector<Vertex> &seeds, const std::vector<double> &folds, const std::vector<SeedFork> &forks,
+                                const std::vector<FoundEvent> &foundFolds, bool isAnywhere) const {
         if (kind == Kind::bspline && !patch)
             return SplinePieces(seeds, folds, forks, foundFolds);
         std::vector<size_t> itself(seeds.size());
@@ -2867,6 +2958,16 @@ namespace planex2d::ssi {
             return std::numeric_limits<double>::infinity();
         };
         const auto at = [&](double u, double v) { return Point(u, v); };
+        // the equation's rounding at the point at (u, v)
+        const auto roundingAt = [&](double u, double v) {
+            const Vector3 p = Local(u, v);
+            return kind == Kind::bspline ? SplineRounding(p) : torus ? TorusRounding(p) : QuadricRounding(p);
+        };
+        const auto ended = [&](std::optional<std::vector<SeededPiece>> pieces, const auto &lines, const auto &pointOf) {
+            const auto placeOf = [&](const std::optional<Vertex> &x) { return !pieces && x ? std::optional(pointOf(x->x, x->y)) : std::nullopt; };
+            const std::optional<Vector3> unresolvedAt = placeOf(lines.UnresolvedAt()), alongAt = placeOf(lines.AlongAt());
+            return SeededCut{std::move(pieces), unplacedAt, unresolvedAt, alongAt};
+        };
         if (kind == Kind::ball)
             return BallPieces(seeds);
         const bool isPeriodic = IsPeriodic();
@@ -2898,14 +2999,14 @@ namespace planex2d::ssi {
             const auto placedToAcross = [&](double v, double u) { return placedTo(u, v); };
             const auto atAcross = [&](double v, double u) { return Point(u, v); };
             const auto equationAcross = [&](double v, double u) { return torus ? TorusEquation(Local(u, v)) : cut.Value(Local(u, v)); };
+            const auto roundingAcross = [&](double v, double u) { return roundingAt(u, v); };
             const auto isOnce = [&](const std::vector<Vertex> &probes) {
                 std::vector<Vertex> uv;
                 for (const Vertex &p : probes)
                     uv.push_back({p.y, p.x});
                 return !isRound || (probes[1].y >= u0 && probes[1].y < u0 + turn) ? IsOnBothFaces(uv) : Where::Outside;
             };
-            std::optional<std::vector<SeededPiece>> pieces = LineCut(circles, placedToAcross, atAcross, equationAcross).Pieces(placed, lineForks, isOnce);
-            const std::optional<Vertex> unresolved = pieces ? std::nullopt : circles.UnresolvedAt();
+            std::optional<std::vector<SeededPiece>> pieces = LineCut(circles, placedToAcross, atAcross, equationAcross, roundingAcross).Pieces(placed, lineForks, isOnce);
             if (pieces)
                 for (SeededPiece &piece : *pieces) {
                     piece.start = piece.start == SeededPiece::none ? piece.start : sourceOf[piece.start];
@@ -2916,7 +3017,7 @@ namespace planex2d::ssi {
                         for (Vertex &p : spanned)
                             p = {p.y, p.x};
                 }
-            return {pieces, unplacedAt, unresolved ? std::optional(Point(unresolved->y, unresolved->x)) : std::nullopt};
+            return ended(std::move(pieces), circles, atAcross);
         }
         if (IsRuled()) {
             const auto along = [&](double u) {
@@ -2932,7 +3033,7 @@ namespace planex2d::ssi {
             std::vector<LineFork> seedsOnly;
             for (const SeedFork &f : forks)
                 seedsOnly.push_back({0.0, 0.0, 0.0, f.seed, f.isSeed});
-            return {LineCut(lines, placedTo, at, equation).Pieces(seeds, seedsOnly, isInside), unplacedAt};
+            return {LineCut(lines, placedTo, at, equation, roundingAt).Pieces(seeds, seedsOnly, isInside), unplacedAt};
         }
         // a ruled face against a torus: a quartic along each ruling, over the face's v and a line's width beyond
         if (torus && (kind == Kind::plane || kind == Kind::cylinder || kind == Kind::cone)) {
@@ -2943,9 +3044,7 @@ namespace planex2d::ssi {
             const std::vector<LineFork> lineForks = LineForksOf(l, forks, seeds, itself, false);
             const PolynomialLines lines(value, rounding, toV, l.degree, Across{l.acrossDegree, l.isAcrossAngle}, l.w0, l.w1, l.first, l.span, l.isPeriodic, l.n, false,
                                         folds, lineForks);
-            const std::optional<std::vector<SeededPiece>> pieces = LineCut(lines, placedTo, at, value).Pieces(seeds, lineForks, isInside);
-            const std::optional<Vertex> unresolved = pieces ? std::nullopt : lines.UnresolvedAt();
-            return {pieces, unplacedAt, unresolved ? std::optional(Point(unresolved->x, unresolved->y)) : std::nullopt};
+            return ended(LineCut(lines, placedTo, at, value, rounding).Pieces(seeds, lineForks, isInside), lines, at);
         }
         // a sphere against a sphere or a torus: along each meridian, t = tan(v / 2), the other's equation times (1 + t^2)^2 (a
         // quadric) or ^4 (a torus) is a polynomial of degree 4 or 8 in t; the window the face's v as t, within the poles
@@ -2961,9 +3060,7 @@ namespace planex2d::ssi {
                 const Vector3 p = Local(u, v);
                 return torus ? TorusEquation(p) : cut.Value(p);
             };
-            const std::optional<std::vector<SeededPiece>> pieces = LineCut(lines, placedTo, at, equation).Pieces(seeds, lineForks, isInside);
-            const std::optional<Vertex> unresolved = pieces ? std::nullopt : lines.UnresolvedAt();
-            return {pieces, unplacedAt, unresolved ? std::optional(Point(unresolved->x, unresolved->y)) : std::nullopt};
+            return ended(LineCut(lines, placedTo, at, equation, roundingAt).Pieces(seeds, lineForks, isInside), lines, at);
         }
         // a torus against a torus (or one of their mirror planes): along each tube circle, v = c + 4 atan(t) about the middle c
         // of the face's v, the other's equation times (1 + t^2)^8 a polynomial of degree 16 in t; the window the face's v and a
@@ -2996,14 +3093,13 @@ namespace planex2d::ssi {
                 const Vector3 p = Local(u, v);
                 return torus ? TorusEquation(p) : cut.Value(p);
             };
-            std::optional<std::vector<SeededPiece>> pieces = LineCut(lines, placedTo, at, equation).Pieces(placed, lineForks, isOnce);
-            const std::optional<Vertex> unresolved = pieces ? std::nullopt : lines.UnresolvedAt();
+            std::optional<std::vector<SeededPiece>> pieces = LineCut(lines, placedTo, at, equation, roundingAt).Pieces(placed, lineForks, isOnce);
             if (pieces)
                 for (SeededPiece &piece : *pieces) {
                     piece.start = piece.start == SeededPiece::none ? piece.start : sourceOf[piece.start];
                     piece.end = piece.end == SeededPiece::none ? piece.end : sourceOf[piece.end];
                 }
-            return {pieces, unplacedAt, unresolved ? std::optional(Point(unresolved->x, unresolved->y)) : std::nullopt};
+            return ended(std::move(pieces), lines, at);
         }
         // a B-spline patch: along V the other's equation times w^d, a polynomial of degree d times the surface's, over the
         // patch's V and a line's width beyond; against a B-spline surface its crossings along each line (`CrossingLines`); a
@@ -3028,6 +3124,10 @@ namespace planex2d::ssi {
                 const Vector3 p = Local(q.x, q.y);
                 return torus ? TorusEquation(p) : cut.Value(p);
             };
+            const auto roundingLine = [&](double a, double b) {
+                const Vertex q = own(a, b);
+                return roundingAt(q.x, q.y);
+            };
             const auto isInPatch = [&](const std::vector<Vertex> &probes) {
                 std::vector<Vertex> uv;
                 for (const Vertex &p : probes)
@@ -3041,21 +3141,21 @@ namespace planex2d::ssi {
                     const auto on = [&](double at) { return lying.Has(isAlongV, at) && isAt(isAlongV ? Vertex{at, m.y} : Vertex{m.x, at}); };
                     return (x >= lo || on(lo)) && x <= hi && !on(hi);
                 };
-                return isBetween(true, m.x, u0, u1) && isBetween(false, m.y, v0, v1) ? IsOnBothFaces(uv) : Where::Outside;
+                return !isBetween(true, m.x, u0, u1) || !isBetween(false, m.y, v0, v1) ? Where::Outside : isAnywhere ? Where::Inside : IsOnBothFaces(uv);
             };
             std::optional<std::vector<SeededPiece>> pieces;
             std::optional<Vertex> unresolved;
             if (otherSpline || otherBall) {
                 const CrossingLines lines(*spline, *patch, isAlongU, otherSpline, otherOffset, flatOffset, otherSweep, flatSwept, basePatch, otherBall ? otherBall->surface.get() : nullptr,
-                                          otherFace->Box(), l.w0, l.w1, l.first, l.span, l.n, foundFolds);
-                pieces = LineCut(lines, placedLine, atLine, equation).Pieces(placed, lineForks, isInPatch);
+                                          otherFace->Box(), l.w0, l.w1, l.first, l.span, l.n, foundFolds, lineForks);
+                pieces = LineCut(lines, placedLine, atLine, equation, roundingLine).Pieces(placed, lineForks, isInPatch);
             } else {
                 const auto value = [&](double u, double t) { return LineValue(l, u, t); };
                 const auto rounding = [&](double u, double t) { return LineRounding(l, u, t); };
                 const auto toV = [](double t) { return t; };
                 const PolynomialLines lines(value, rounding, toV, l.degree, Across{l.acrossDegree, false}, l.w0, l.w1, l.first, l.span, false, l.n, false, folds,
                                             lineForks);
-                pieces = LineCut(lines, placedLine, atLine, equation).Pieces(placed, lineForks, isInPatch);
+                pieces = LineCut(lines, placedLine, atLine, equation, roundingLine).Pieces(placed, lineForks, isInPatch);
                 unresolved = pieces ? std::nullopt : lines.UnresolvedAt();
             }
             if (pieces)
@@ -3112,6 +3212,15 @@ namespace planex2d::ssi {
                 static const Timer timer("planex brep spline pair borders");
                 Region timed(timer);
                 const BSplineMap::PatchLine curve{s, p, isAlongV, at};
+                // the cut's forks on this knot line
+                std::vector<BSplineMap::KnownRoot> knownOn;
+                for (const SeedFork &f : forks)
+                    if (f.isSeed) {
+                        const double t = isAlongV ? seeds[f.seed].y : seeds[f.seed].x;
+                        if (Norm(Point(isAlongV ? at : t, isAlongV ? t : at) - f.x) <= PointRounding(Norm(f.x)) &&
+                            std::none_of(knownOn.begin(), knownOn.end(), [&](const BSplineMap::KnownRoot &k) { return k.t == t; }))
+                            knownOn.push_back({t, f.x, true});
+                    }
                 const BSplineMap::Crossings found = flatSwept ? otherSweep->CrossingsOf([&](double w) { return Point(at, w); }, 1, from, to, otherFace->Box())
                                                     : otherBall && flatOffset ? BallCrossingsOf(*otherBall->surface, *flatOffset, curve, from, to, otherFace->Box())
                                                     : otherBall     ? BallCrossingsOf(*otherBall->surface, curve, isAlongV ? s.vDegree : s.uDegree, from, to, otherFace->Box())
@@ -3119,7 +3228,7 @@ namespace planex2d::ssi {
                                                     : otherSweep  ? otherSweep->CrossingsOf(curve, isAlongV ? s.vDegree : s.uDegree, from, to, otherFace->Box())
                                                     : flatOffset  ? otherOffset->CrossingsOf(*flatOffset, curve, from, to, otherFace->Box())
                                                     : otherOffset ? otherOffset->CrossingsOf(curve, isAlongV ? s.vDegree : s.uDegree, from, to, otherFace->Box())
-                                                                  : otherSpline->CrossingsOf(curve, isAlongV ? s.vDegree : s.uDegree, from, to, otherFace->Box());
+                                                                  : otherSpline->CrossingsOf(curve, isAlongV ? s.vDegree : s.uDegree, from, to, otherFace->Box(), knownOn);
                 // (none found is no proof of none where the line lies in the other surface: asked of its points then)
                 if ((!found.isSettled || found.at.empty()) && IsKnotLying(isAlongV, at, from, to)) {
                     for (size_t j = 0; j < patches.size(); ++j)
@@ -3204,6 +3313,16 @@ namespace planex2d::ssi {
                 pieces.push_back(std::move(piece));
             }
         }
+        // what each patch was asked, and the points its pieces end at
+        struct Asked {
+            std::vector<Vertex> in;
+            std::vector<size_t> sourceOf;
+            std::vector<double> folds;
+            std::vector<SeedFork> forks;
+            std::vector<FoundEvent> found;
+            std::set<size_t> ends;
+        };
+        std::vector<Asked> asked;
         for (size_t patchAt = 0; patchAt < patches.size(); ++patchAt) {
             const BSplineMap::Patch &p = patches[patchAt];
             const FlatCut &onPatch = onPatches[patchAt];
@@ -3254,15 +3373,49 @@ namespace planex2d::ssi {
             for (const FoundEvent &f : foundFolds)
                 if (f.u >= l.first - h && f.u <= l.first + l.span + h)
                     ownFound.push_back(f);
+            // a cut in the patch ends on its rectangle (a shared point, a knot line's crossing) or turns back inside it (a fold): neither, no cut
+            if ((otherSpline || otherBall) && in.empty() && own.empty() && ownFound.empty())
+                continue;
             const SeededCut found = onPatch.SeededPieces(in, own, ownForks, ownFound);
             if (!found.pieces)
                 return found;
+            std::set<size_t> ends;
             for (SeededPiece piece : *found.pieces) {
                 piece.start = piece.start == SeededPiece::none ? piece.start : sourceOf[piece.start];
                 piece.end = piece.end == SeededPiece::none ? piece.end : sourceOf[piece.end];
+                ends.insert({piece.start, piece.end});
                 pieces.push_back(std::move(piece));
             }
+            asked.push_back({std::move(in), std::move(sourceOf), std::move(own), std::move(ownForks), std::move(ownFound), std::move(ends)});
         }
+        // a cut that runs on a face's border lies inside on one patch and on the border on the next by its last digits only: a chain between two
+        // shared points is wholly the one or the other. The next patch's piece from a crossing, left out there, where it runs on a border
+        const auto leftOut = [&](size_t crossing) -> std::optional<SeededPiece> {
+            for (size_t k = 0; k < asked.size(); ++k) {
+                Asked &x = asked[k];
+                if (x.ends.contains(crossing) || std::ranges::find(x.sourceOf, crossing) == x.sourceOf.end())
+                    continue;
+                const SeededCut found = onPatches[k].PiecesOn(x.in, x.folds, x.forks, x.found, true);
+                if (!found.pieces)
+                    continue;
+                for (SeededPiece piece : *found.pieces) {
+                    piece.start = piece.start == SeededPiece::none ? piece.start : x.sourceOf[piece.start];
+                    piece.end = piece.end == SeededPiece::none ? piece.end : x.sourceOf[piece.end];
+                    if (piece.start != crossing && piece.end != crossing)
+                        continue;
+                    const auto isOnBorder = [&](const Vertex &uv) {
+                        const Vector3 at = Point(uv.x, uv.y);
+                        return flatFace->IsOnBorder(at, 2.0 * fitTolerance) || otherFace->IsOnBorder(at, 2.0 * fitTolerance);
+                    };
+                    const size_t last = piece.uv.size() - 1;
+                    if (!isOnBorder(piece.uv[last / 4]) || !isOnBorder(piece.uv[last / 2]) || !isOnBorder(piece.uv[3 * last / 4]))
+                        continue;
+                    x.ends.insert({piece.start, piece.end});
+                    return piece;
+                }
+            }
+            return std::nullopt;
+        };
         const auto reverse = [](SeededPiece &piece) {
             std::reverse(piece.uv.begin(), piece.uv.end());
             std::reverse(piece.spans.begin(), piece.spans.end());
@@ -3290,8 +3443,13 @@ namespace planex2d::ssi {
             size_t j = 0;
             while (j < pieces.size() && (j == i || (pieces[j].start != crossing && pieces[j].end != crossing)))
                 ++j;
-            if (j == pieces.size())
-                return {};
+            if (j == pieces.size()) {
+                std::optional<SeededPiece> next = leftOut(crossing);
+                if (!next)
+                    return {};
+                pieces.push_back(std::move(*next));
+                continue;
+            }
             if (pieces[j].end == crossing)
                 reverse(pieces[j]);
             SeededPiece &b = pieces[j];

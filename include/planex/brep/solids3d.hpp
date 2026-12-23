@@ -36,9 +36,14 @@ namespace planex2d {
     Shape3d BoxSolid(const AxisSystem &corner, double l, double w, double h);
     // a square face of the plane about its origin, its normal the plane's: px3's cutter of a plane
     Shape3d PlaneSheet(const AxisSystem &plane, double size);
-    Shape3d CylinderSolid(const AxisSystem &base, double radius, double height);
-    Shape3d SphereSolid(const AxisSystem &frame, double radius);
-    Shape3d ConeSolid(const AxisSystem &base, double baseRadius, double topRadius, double height);
+    // degrees below 360: the sector from the frame's x direction counterclockwise about its normal, its two cut faces the
+    // first and the last
+    Shape3d CylinderSolid(const AxisSystem &base, double radius, double height, double degrees = 360.0);
+    Shape3d SphereSolid(const AxisSystem &frame, double radius, double degrees = 360.0);
+    Shape3d ConeSolid(const AxisSystem &base, double baseRadius, double topRadius, double height, double degrees = 360.0);
+    Shape3d TorusSolid(const AxisSystem &frame, double radius, double tubeRadius, double degrees = 360.0);
+    // a box whose top is only topLength long along x from the same corner; 0 for a ramp
+    Shape3d WedgeSolid(const AxisSystem &corner, double l, double w, double h, double topLength);
     // carriesProps: px3.Revolve's properties from the profile; call: the name its refusals start with
     Shape3d RevolvedSolid(const Face &profile, const AxisSystem &plane, const Vertex &axisPoint, const Vertex &axisDirection, double degrees,
                           bool carriesProps = false, const std::string &call = "RevolvedSolid");

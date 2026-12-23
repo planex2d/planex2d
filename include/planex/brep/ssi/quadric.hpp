@@ -74,6 +74,9 @@ namespace planex2d::ssi {
         // the largest coefficients it was computed from (a difference keeps the larger of the two): the scale of its rounding
         double qSize = 0.0, bSize = 0.0, kSize = 0.0;
         Vector3 c;
+        // a cone written about its tip c: its axis and the tangent of its half angle; 0 for any other form (a difference, one about another point)
+        Vector3 axis;
+        double slope = 0.0;
 
         double Value(const Vector3 &x) const {
             const Vector3 y = x - c;

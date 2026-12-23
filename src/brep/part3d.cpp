@@ -146,7 +146,7 @@ namespace planex2d {
     }
 
     void Part3d::SetProps(Kind3d kind, uint32_t i, Properties p) {
-        exported.reset();
+        Changed();
         switch (kind) {
             case Kind3d::Solid:
                 shape.SetSolidProps(i, std::move(p));
@@ -273,6 +273,8 @@ namespace planex2d {
             taken.insert(given.begin(), given.end());
         }
         Shape3d shape = parts.empty() ? Shape3d() : std::move(parts[0].shape);
+        if (how == Combination::Unify && parts.size() == 1 && shape.Solids().size() > 1)
+            shape = Unite(shape, Shape3d());
         for (size_t k = 1; k < parts.size(); ++k) {
             if (how != Combination::Compound && (shape.Faces().empty() || parts[k].shape.Faces().empty())) {
                 if (how == Combination::Intersect)
@@ -346,7 +348,7 @@ namespace planex2d {
     // the mesh sizes of its solids, faces, edges and vertices scaled on request, as px3's on OCC
     Part3d &Part3d::Scale(const Vector3 &p, double s, bool scaleMaxh, bool scaleMinh) {
         shape.Scale(p, s);
-        exported.reset();
+        Changed();
         if (scaleMaxh || scaleMinh)
             for (Kind3d k : {Kind3d::Solid, Kind3d::Face, Kind3d::Edge, Kind3d::Vertex})
                 for (uint32_t i = 0; i < Count(k); ++i)
@@ -432,33 +434,18 @@ namespace planex2d {
         return out;
     }
 
-    // by the face's first use in a shell, and that shell's in a solid
-    bool Part3d::IsTurned(uint32_t face) const {
-        for (uint32_t h = 0; h < (uint32_t)shape.Shells().size(); ++h)
-            for (const OrientedFace &o : shape.Shells()[h].faces)
-                if (o.face == face) {
-                    bool turned = o.isReversed;
-                    for (const Solid3d &s : shape.Solids())
-                        for (const OrientedShell &l : s.shells)
-                            if (l.shell == h)
-                                return turned != l.isReversed;
-                    return turned;
-                }
-        return false;
-    }
-
     // a planar face's plane through its map's origin along the outward normal
     std::optional<Axis> Part3d::PlaneAt(uint32_t face) const {
         const PlaneMap *plane = std::get_if<PlaneMap>(&shape.Faces()[face].Map());
         if (!plane)
             return std::nullopt;
-        return Axis{plane->frame.Origin(), IsTurned(face) ? plane->frame.Normal() * -1.0 : plane->frame.Normal()};
+        return Axis{plane->frame.Origin(), shape.IsTurned(face) ? plane->frame.Normal() * -1.0 : plane->frame.Normal()};
     }
 
     Vector3 Part3d::OutwardNormal(uint32_t face, const Vector3 &p) const {
         const Face3d &f = shape.Faces()[face];
         const Vector3 n = f.NormalAt(f.UVOf(p));
-        return IsTurned(face) ? n * -1.0 : n;
+        return shape.IsTurned(face) ? n * -1.0 : n;
     }
 
     std::optional<double> Part3d::FirstHit(const Vector3 &origin, const Vector3 &direction, const std::vector<uint32_t> &faces) const {
@@ -738,7 +725,7 @@ namespace planex2d {
             std::visit([&](const auto &map) {
                 using M = std::decay_t<decltype(map)>;
                 if constexpr (std::is_same_v<M, PlaneMap>)
-                    m.normal = IsTurned(i) ? map.frame.Normal() * -1.0 : map.frame.Normal();
+                    m.normal = shape.IsTurned(i) ? map.frame.Normal() * -1.0 : map.frame.Normal();
                 else if constexpr (std::is_same_v<M, CylinderMap> || std::is_same_v<M, SphereMap>) {
                     m.axis = std::array<Vector3, 2>{map.frame.Origin(), map.frame.Normal()};
                     m.radius = map.radius;

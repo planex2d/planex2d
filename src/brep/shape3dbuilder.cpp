@@ -20,6 +20,8 @@
 #include "planex/brep/face3d.hpp"
 #include "planex/brep/ssi/intersection.hpp"
 #include "planex/brep/ssi/lines.hpp"
+#include "planex/brep/ssi/seamintheway.hpp"
+#include "planex/core/config.hpp"
 #include "planex/core/disjointsets.hpp"
 #include "planex/core/properties.hpp"
 #include "planex/core/timer.hpp"
@@ -56,23 +58,33 @@ namespace planex2d {
             return e;
         }
 
+        // where a picture cut at a vertex ends, uv the vertex's image: there for a fitted one, else its foot on the curve
+        Vertex EndOn(const Edge &e, const Vertex &uv) { return std::holds_alternative<Spline>(e) ? uv : ExactNearestOn(e, uv); }
+
     }
 
     // a picture added to a face meets the face's pictures at its two vertices where they are: each end is moved onto the
     // point another picture of the face has at that vertex (the copy nearest the end, on a face with seams). A split edge's
     // picture ends on its own exact curve, off the vertex's image by the picture's fit, so the two are joined by the vertex
-    // they share, not by nearness
+    // they share, not by nearness. An end ten times as far off as the fit and an approximation's tolerance leave it lies on another copy of the vertex, across a
+    // seam: refused, the picture would jump there
     void Shape3dBuilder::AddPicture(uint32_t face, Picture p) {
+        // a seam's second picture is another copy of the first: not joined to it where no other picture of the face ends at the vertex yet
+        const double tolerance = 10.0 * (ssi::fitTolerance + config::state->spline_tol * Norm(BoxOf(p.edge).Size()));
+        const bool isSecond = std::ranges::any_of(faces[face], [&](const Picture &q) { return p.link && q.link == p.link; });
         const auto endAt = [&](uint32_t vertex, const Vertex &own) {
             std::optional<Vertex> best;
             for (const Picture &q : faces[face])
                 for (const auto &[v, at] : {std::pair{q.from, StartOf(q.edge)}, std::pair{q.to, EndOf(q.edge)}})
-                    if (v == vertex && (!best || Norm(at - own) < Norm(*best - own)))
+                    if (v == vertex && !(isSecond && q.link == p.link) && (!best || Norm(at - own) < Norm(*best - own)))
                         best = at;
             return best ? *best : own;
         };
         const Vertex start = endAt(p.from, StartOf(p.edge)), end = endAt(p.to, EndOf(p.edge));
-        if (!(start == StartOf(p.edge)) || !(end == EndOf(p.edge))) {
+        const double moved = std::max(Norm(start - StartOf(p.edge)), Norm(end - EndOf(p.edge)));
+        if (moved > tolerance)
+            throw std::invalid_argument(call + ": an edge drawn on a face ends " + NumberText(moved, 2) + " beside its vertex near " + PointText(points[start == StartOf(p.edge) ? p.to : p.from]));
+        if (moved > 0.0) {
             p.edge = WithEnds(p.edge, start, end);
             p.box.reset();
         }
@@ -231,12 +243,12 @@ namespace planex2d {
                         continue;
                     Vertex own = NearestCopy(maps[g], points[v], middle);
                     // where the cleanup found the cut, its own point: that face's next cleanup finds the pieces meeting
-                    // there. Else the vertex's image through the map, which lies off the picture by the picture's fit, put
-                    // on the picture's exact curve
+                    // there. Else the vertex's image through the map, which lies off a fitted picture by its fit: that picture's end
+                    // moves to it (the lines and arcs that meet it there stay exact), any other's it is put on
                     const auto found = std::find_if(cuts.begin(), cuts.end(), [&](const auto &c) {
                         return g == f && c.second == v && own.IsClose(c.first, TolAt(c.first));
                     });
-                    own = found != cuts.end() ? found->first : ExactNearestOn(p.edge, own);
+                    own = found != cuts.end() ? found->first : EndOn(p.edge, own);
                     here.emplace_back(own, v);
                     at.push_back(own);
                 }
@@ -334,7 +346,7 @@ namespace planex2d {
 
     // each edge made by the first of its kept faces by CreatorRank, as the import makes them; a free edge, or one only
     // dropped faces used, keeps an empty course so that the links stay the shape's edge indices; an unlinked picture's
-    // ends take the vertices nearest them. A shell left empty goes; a solid goes when one of its shells lost a face
+    // ends take the vertices nearest them. The shells and solids keep their indices
     Shape3dBuilder::Shape3dBuilder(const Shape3d &s, std::string call, const std::vector<bool> &isDropped, const FaceSources &sources) : call(std::move(call)) {
         static Timer timing("planex brep builder take");
         Region timed(timing);
@@ -390,24 +402,23 @@ namespace planex2d {
             isUsed[e.start] = isUsed[e.end] = true;
         for (size_t v = 0; v < points.size(); ++v)
             isMerged[v] = !isUsed[v];
-        std::vector<std::optional<uint32_t>> shellId;
-        std::vector<bool> isChanged;
         for (const Shell3d &shell : s.Shells()) {
             Shell3d kept;
             for (const OrientedFace &o : shell.faces)
                 if (isKept(o.face))
                     kept.faces.push_back({faceId[o.face], o.isReversed});
-            isChanged.push_back(kept.faces.size() != shell.faces.size());
-            shellId.push_back(kept.faces.empty() ? std::nullopt : std::optional(AddShell(std::move(kept))));
+            const bool isLost = kept.faces.size() != shell.faces.size();
+            isOpened[AddShell(std::move(kept))] = isLost;
         }
-        for (const Solid3d &solid : s.Solids()) {
-            Solid3d kept{{}, solid.props};
-            for (const OrientedShell &l : solid.shells)
-                if (!isChanged[l.shell])
-                    kept.shells.push_back({*shellId[l.shell], l.isReversed});
-            if (kept.shells.size() == solid.shells.size())
-                AddSolid(std::move(kept));
-        }
+        solids = s.Solids();
+    }
+
+    void Shape3dBuilder::Replace(const Shape3d &s, uint32_t dropped, uint32_t face, bool isReversed) {
+        const bool isTurned = isReversed != s.IsTurned(dropped);
+        for (uint32_t h = 0; h < (uint32_t)s.Shells().size(); ++h)
+            for (const OrientedFace &o : s.Shells()[h].faces)
+                if (o.face == dropped)
+                    shells[h].faces.push_back({face, o.isReversed != isTurned});
     }
 
     // the other shape's kept faces added. Its vertices at this one's points (within the band, as the cut takes its points:
@@ -654,6 +665,7 @@ namespace planex2d {
             joined[sets.Find(k)].faces.insert(joined[sets.Find(k)].faces.end(), shells[k].faces.begin(), shells[k].faces.end());
         std::erase_if(joined, [](const Shell3d &s) { return s.faces.empty(); });
         shells = std::move(joined);
+        isOpened.assign(shells.size(), false);
     }
 
     // a picture's end of the face, else a vertex at the point in 3D (a cut another face's cut ends at), else a new one
@@ -673,6 +685,8 @@ namespace planex2d {
 
     // x on the edge's course
     uint32_t Shape3dBuilder::SplitEdge(uint32_t edge, const Vector3 &x) {
+        if (!edges[edge])
+            throw std::invalid_argument(call + ": an edge is met twice near " + PointText(x) + ": not built yet");
         const uint32_t face = edges[edge]->creator;
         const Picture &p = *std::find_if(faces[face].begin(), faces[face].end(), [&](const Picture &q) { return q.link == edge; });
         const Vertex middle = std::visit([](const auto &c) { return c.PointAtFraction(0.5); }, p.edge);
@@ -728,8 +742,14 @@ namespace planex2d {
                 if (!boxes[e]->Overlaps(BBox3{x, x}, ssi::fitTolerance + 2.0 * ssi::fitTolerance) || OffCourse(maps[face], p.edge, x) > 2.0 * ssi::fitTolerance)
                     continue;
                 const Vertex middle = std::visit([](const auto &c) { return c.PointAtFraction(0.5); }, p.edge);
-                const Vertex uv = ExactNearestOn(p.edge, NearestCopy(maps[face], x, middle));
-                Split(e, {{uv, VertexAt(face, uv)}}, face, pending);
+                // the vertex the shared point itself, the same for both shapes
+                const auto vertexAt = [&] {
+                    for (uint32_t v = 0; v < (uint32_t)points.size(); ++v)
+                        if (!isMerged[v] && Norm(points[v] - x) <= Tol(Norm(x)))
+                            return v;
+                    return AddVertex(x);
+                };
+                Split(e, {{EndOn(p.edge, NearestCopy(maps[face], x, middle)), vertexAt()}}, face, pending);
                 isSplit = true;
             }
         return isSplit;
@@ -737,7 +757,9 @@ namespace planex2d {
 
     // the first stage of a face's cut. A cutter that runs along one of the face's edges is that edge and goes (decision
     // 0566): two fits of one curve cross each other at stray points. Along: 17 points of it within twice the band of the
-    // edge's course (each within the band of the one exact curve, as Join pairs two shapes' edges).
+    // edge's course (each within the band of the one exact curve, as Join pairs two shapes' edges) where one of the two is
+    // a fitted picture; two in closed form are one within rounding only: a gap above it is real, the strip between them
+    // not built yet.
     // A cutter's end on the outline becomes a vertex of the outline: the end is the cut point's
     // image through the map, which lies off the edge's picture by the picture's fit, so it is not looked for on the
     // picture's lines and arcs. Within twice the band of a vertex it is that vertex; within twice the band of an edge's
@@ -748,7 +770,7 @@ namespace planex2d {
         static Timer timing("planex brep imprint split outline");
         Region timed(timing);
         constexpr int samples = 16;
-        std::vector<Edge> crossing;
+        std::vector<Edge> crossing, along;
         std::map<uint32_t, std::vector<std::pair<Vertex, uint32_t>>> inside;
         const auto isNear = [&](const Vertex &uv, uint32_t v) { return Norm(ToXYZ(maps[face], uv) - points[v]) <= 2.0 * ssi::fitTolerance; };
         const auto vertexOn = [&](const Picture &p, const Vertex &uv) {
@@ -762,28 +784,54 @@ namespace planex2d {
                 box = CourseBox(maps[face], p.edge);
             return !box->Overlaps(BBox3{x, x}, ssi::fitTolerance + 2.0 * ssi::fitTolerance);
         };
+        // how far two courses of one curve may lie apart: in closed form each is known to the rounding of its (u, v) (`ClosedForm`)
+        const auto apart = [&](const Picture &p, const Edge &c, const Vector3 &x) {
+            const auto sizeOf = [](const Edge &e) {
+                const BBox box = BoxOf(e);
+                return std::max(NormInf(Vertex{box.x0, box.y0}), NormInf(Vertex{box.x1, box.y1}));
+            };
+            const bool isFitted = std::holds_alternative<Spline>(p.edge) || std::holds_alternative<Spline>(c);
+            return isFitted ? 2.0 * ssi::fitTolerance
+                            : 2.0 * ssi::PointRounding(std::max(Norm(x), std::max(sizeOf(p.edge), sizeOf(c)))) + edges[*p.link]->tolerance + faceTolerance[face];
+        };
         for (const Edge &c : cutter.Edges()) {
             std::array<Vector3, samples + 1> points;
             for (int k = 0; k <= samples; ++k)
                 points[(size_t)k] = ToXYZ(maps[face], ExactPointAtFraction(c, (double)k / samples));
             const auto at = [&](int k) { return points[(size_t)k]; };
-            static const Timer along("planex brep imprint along rule");
-            std::optional<Region> alongTimed(std::in_place, along);
+            double beside = 0.0;
+            bool isBesideSeam = false;
+            static const Timer ruling("planex brep imprint along rule");
+            std::optional<Region> alongTimed(std::in_place, ruling);
             const auto same = std::find_if(faces[face].begin(), faces[face].end(), [&](const Picture &p) {
                 if (!p.link || isClear(p, at(samples / 2)) || OffCourse(maps[face], p.edge, at(samples / 2)) > 2.0 * ssi::fitTolerance)
                     return false;
-                for (int k = 0; k <= samples; ++k)
-                    if (OffCourse(maps[face], p.edge, at(k)) > 2.0 * ssi::fitTolerance)
+                double off = 0.0;
+                for (int k = 0; k <= samples; ++k) {
+                    off = std::max(off, OffCourse(maps[face], p.edge, at(k)));
+                    if (off > 2.0 * ssi::fitTolerance)
                         return false;
-                return true;
+                }
+                if (off <= apart(p, c, at(samples / 2)))
+                    return true;
+                beside = off;
+                isBesideSeam = std::ranges::count_if(faces[face], [&](const Picture &q) { return q.link == p.link; }) == 2;
+                return false;
             });
             alongTimed.reset();
+            if (same == faces[face].end() && beside > 0.0) {
+                const std::string why = call + ": a cut runs " + NumberText(beside, 2) + " beside an edge of its face, at " + PointText(at(samples / 2)) + ": the strip between them is not built yet";
+                if (isBesideSeam)
+                    throw ssi::SeamInTheWay(why, true, face, at(samples / 2));
+                throw std::invalid_argument(why);
+            }
             if (same == faces[face].end()) {
                 crossing.push_back(c);
                 continue;
             }
             for (const Vertex &uv : {StartOf(c), EndOf(c)})
                 vertexOn(*same, uv);
+            along.push_back(c);
         }
         const auto isOnPole = [&](const Vertex &uv) {
             return std::any_of(faces[face].begin(), faces[face].end(), [&](const Picture &p) { return !p.link && (isNear(uv, p.from) || isNear(uv, p.to)); });
@@ -805,6 +853,19 @@ namespace planex2d {
             if (!ends.empty()) {
                 Split(link, ends, face, pending);
             }
+        // the outline's pieces a cut runs along are the cut there, asked only of those whose middle lies at the cut's box
+        for (const Edge &c : along) {
+            const BBox box = BoxOf(c);
+            const double beside = 0.01 * Norm(box.Size()) + 2.0 * ssi::fitTolerance;
+            for (const Picture &p : faces[face]) {
+                if (!p.link)
+                    continue;
+                const Vertex middle = NearestCopy(maps[face], ExactPointAtFraction(p.edge, 0.5), box.Center());
+                const Vector3 x = ToXYZ(maps[face], middle);
+                if (box.Overlaps(BBox::Of(middle, middle), beside) && OffCourse(maps[face], c, x) <= apart(p, c, x))
+                    MarkLying(*p.link);
+            }
+        }
         Wire left;
         for (const Edge &c : crossing)
             left.Add(c);
@@ -824,11 +885,22 @@ namespace planex2d {
         constexpr int samples = 16;
         if (outlines.Size() == 0)
             return cuts;
-        const auto isNear = [&](const Vertex &uv, uint32_t v) { return Norm(ToXYZ(maps[face], uv) - points[v]) <= 2.0 * ssi::fitTolerance; };
-        const auto isAlong = [&](const Edge &c, const std::vector<const Edge *> &courses) {
+        // an edge with its box in space, wider by the band and a hundredth of itself: a point outside lies on it nowhere
+        struct Course {
+            const Edge *edge = nullptr;
+            BBox3 box;
+        };
+        const auto courseOf = [&](const Edge &e) {
+            Course out{&e, CourseBox(maps[face], e)};
+            const double wider = 2.0 * ssi::fitTolerance + 0.01 * Norm(out.box.hi - out.box.lo);
+            out.box.lo = out.box.lo - Vector3{wider, wider, wider};
+            out.box.hi = out.box.hi + Vector3{wider, wider, wider};
+            return out;
+        };
+        const auto isAlong = [&](const Edge &c, const std::vector<Course> &courses) {
             const auto isOn = [&](int k) {
                 const Vector3 x = ToXYZ(maps[face], ExactPointAtFraction(c, (double)k / samples));
-                return std::any_of(courses.begin(), courses.end(), [&](const Edge *e) { return OffCourse(maps[face], *e, x) <= 2.0 * ssi::fitTolerance; });
+                return std::any_of(courses.begin(), courses.end(), [&](const Course &e) { return e.box.Holds(x) && OffCourse(maps[face], *e.edge, x) <= 2.0 * ssi::fitTolerance; });
             };
             if (!isOn(samples / 2))
                 return false;
@@ -837,61 +909,75 @@ namespace planex2d {
                     return false;
             return true;
         };
-        std::vector<const Edge *> own, accepted;
+        std::vector<Course> own, accepted;
         Wire border;
         for (const Picture &p : faces[face]) {
             border.Add(p.edge);
             if (p.link)
-                own.push_back(&p.edge);
+                own.push_back(courseOf(p.edge));
         }
         const Face domain(border);
         const Vertex centre = border.Box().Center();
-        for (const Edge &e : outlines.Edges())
+        // the vertex's copy at the edge: on a closed surface the edge's picture may lie a seam's motion from the face's own
+        const auto splitAt = [&](const Course &course, const Vector3 &p, std::vector<Vertex> &at) {
+            if (!course.box.Holds(p))
+                return;
+            const Edge &e = *course.edge;
+            const auto isAt = [&](const Vertex &uv) { return Norm(ToXYZ(maps[face], uv) - p) <= 2.0 * ssi::fitTolerance; };
+            const Vertex q = ExactNearestOn(e, NearestCopy(maps[face], p, ExactPointAtFraction(e, 0.5)));
+            if (isAt(q) && !isAt(StartOf(e)) && !isAt(EndOf(e)) && std::none_of(at.begin(), at.end(), isAt))
+                at.push_back(q);
+        };
+        std::vector<Edge> pieces;
+        for (const Edge &e : outlines.Edges()) {
+            std::vector<Vertex> at;
+            const Course course = courseOf(e);
+            for (const Picture &p : faces[face])
+                if (p.link)
+                    for (const uint32_t v : {p.from, p.to})
+                        splitAt(course, points[v], at);
+            for (const Edge &other : outlines.Edges())
+                if (&other != &e)
+                    for (const Vertex &uv : {StartOf(other), EndOf(other)})
+                        splitAt(course, ToXYZ(maps[face], uv), at);
+            for (Edge &piece : at.empty() ? std::vector<Edge>{e} : Pieces(e, at)) {
+                SetProps(piece, PropsOf(e));
+                pieces.push_back(std::move(piece));
+            }
+        }
+        for (const Edge &e : pieces)
             if (!isAlong(e, accepted))
-                accepted.push_back(&e);
+                accepted.push_back(courseOf(e));
         Wire out;
         for (const Edge &c : cuts.Edges())
             if (!isAlong(c, accepted))
                 out.Add(c);
-        for (const Edge *e : accepted) {
-            std::vector<Vertex> at;
-            for (const Picture &p : faces[face])
-                if (p.link)
-                    for (const uint32_t v : {p.from, p.to}) {
-                        // the vertex's copy at the edge: on a closed surface the edge's picture may lie a seam's motion
-                        // from the face's own
-                        const Vertex q = ExactNearestOn(*e, NearestCopy(maps[face], points[v], ExactPointAtFraction(*e, 0.5)));
-                        if (isNear(q, v) && !isNear(StartOf(*e), v) && !isNear(EndOf(*e), v) &&
-                            std::none_of(at.begin(), at.end(), [&](const Vertex &a) { return isNear(a, v); }))
-                            at.push_back(q);
+        for (const Course &e : accepted) {
+            Edge piece = *e.edge;
+            if (isAlong(piece, own))
+                continue;
+            // the piece's copy at the face: between two vertices it crosses no seam. Not on a cone
+            //: its turns lie over each other in the plane, where the nearer copy is not
+            // the face's, and its pieces arrive placed through the two maps
+            if (!std::holds_alternative<ConeMap>(maps[face]))
+                for (const Affine2 &seam : Seams(maps[face]))
+                    for (const Affine2 &g : {seam, seam.Inverse()}) {
+                        const Vertex middle = ExactPointAtFraction(piece, 0.5);
+                        if (Norm(g(middle) - centre) < Norm(middle - centre))
+                            std::visit([&](auto &x) {
+                                x.Rotate(Vertex{0.0, 0.0}, g.m[0], g.m[2]);
+                                x.Translate(g.t);
+                            }, piece);
                     }
-            for (Edge &piece : at.empty() ? std::vector<Edge>{*e} : Pieces(*e, at)) {
-                if (isAlong(piece, own))
-                    continue;
-                // the piece's copy at the face: between two vertices it crosses no seam. Not on a cone
-                //: its turns lie over each other in the plane, where the nearer copy is not
-                // the face's, and its pieces arrive placed through the two maps
-                if (!std::holds_alternative<ConeMap>(maps[face]))
-                    for (const Affine2 &seam : Seams(maps[face]))
-                        for (const Affine2 &g : {seam, seam.Inverse()}) {
-                            const Vertex middle = ExactPointAtFraction(piece, 0.5);
-                            if (Norm(g(middle) - centre) < Norm(middle - centre))
-                                std::visit([&](auto &x) {
-                                    x.Rotate(Vertex{0.0, 0.0}, g.m[0], g.m[2]);
-                                    x.Translate(g.t);
-                                }, piece);
-                        }
-                int inside = 0;
-                for (int k = 1; k < samples; ++k)
-                    inside += domain.Edges().Contains(ExactPointAtFraction(piece, (double)k / samples));
-                if (inside != 0 && inside != samples - 1)
-                    throw std::invalid_argument(call + ": two faces on one surface whose outlines cross near " +
-                                                PointText(ToXYZ(maps[face], ExactPointAtFraction(piece, 0.5))) + " where no edge passes through a face");
-                if (inside == 0)
-                    continue;
-                SetProps(piece, PropsOf(*e));
-                out.Add(std::move(piece));
-            }
+            int inside = 0;
+            for (int k = 1; k < samples; ++k)
+                inside += domain.Edges().Contains(ExactPointAtFraction(piece, (double)k / samples));
+            if (inside != 0 && inside != samples - 1)
+                throw std::invalid_argument(call + ": two faces on one surface whose outlines cross near " +
+                                            PointText(ToXYZ(maps[face], ExactPointAtFraction(piece, 0.5))) + " where no edge passes through a face");
+            if (inside == 0)
+                continue;
+            out.Add(std::move(piece));
         }
         return out;
     }
@@ -1273,10 +1359,18 @@ namespace planex2d {
         }
         if (sources)
             *sources = faceSources;
+        // a shell left empty goes; a solid stays where each of its shells that lost a face is closed again
+        std::vector<std::optional<uint32_t>> shellId;
         for (const Shell3d &s : shells)
-            out.AddShell(s);
-        for (const Solid3d &s : solids)
-            out.AddSolid(s);
+            shellId.push_back(s.faces.empty() ? std::nullopt : std::optional(out.AddShell(s)));
+        for (const Solid3d &s : solids) {
+            Solid3d kept{{}, s.props};
+            for (const OrientedShell &l : s.shells)
+                if (shellId[l.shell] && (!isOpened[l.shell] || shells[l.shell].IsClosed(out)))
+                    kept.shells.push_back({*shellId[l.shell], l.isReversed});
+            if (kept.shells.size() == s.shells.size())
+                out.AddSolid(std::move(kept));
+        }
         return out;
     }
 

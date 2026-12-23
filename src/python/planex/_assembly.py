@@ -121,10 +121,12 @@ class Assembly:
         asm.Constrain("pin1.shaft", "plate.bore", px3.Concentric).Constrain("pin1.collar", "plate.top", px3.Contact)
     """
 
+    _kernel = _m
+
     def __init__(self, *, id: str | None = None) -> None:
         if id is not None:
             px._CheckUserId(id)
-        self._asm = _m._Assembly()
+        self._asm = self._kernel._Assembly()
         self._asm.id = id if id is not None else px._NextId("Assembly")
         self._parts = []
         self._counts = []
@@ -212,12 +214,12 @@ class Assembly:
     def _indices(self, instances, call):
         return [self._index(i, call) for i in ([instances] if isinstance(instances, str) else instances)]
 
-    @staticmethod
-    def _body(part, call):
+    @classmethod
+    def _body(cls, part, call):
         if isinstance(part, Assembly):
             return part._asm
         body = part._exported if hasattr(type(part), "_exported") else getattr(part, "_shape3", part)
-        if not isinstance(body, _m.Shape):
+        if not isinstance(body, cls._kernel.Shape):
             raise TypeError(f"{call}: {part!r} is no px3.Part, px3.Shape or px3.Assembly")
         return body
 
@@ -266,7 +268,8 @@ class Assembly:
         else:
             same = sum(1 for p in self._parts if p is part)
             instance = part.id if same == 0 else f"{part.id}.{same + 1}"
-        self._asm._Add(instance, body, self._placement(at, "Add"))
+        like = next((k for k, p in enumerate(self._parts) if p is part and self._counts[k] == self._count(part)), -1)
+        self._asm._Add(instance, body, self._placement(at, "Add"), like)
         self._parts.append(part)
         self._counts.append(self._count(part))
         self._version += 1
@@ -323,7 +326,8 @@ class Assembly:
         elif not isinstance(orientation, _m.Orientation):
             raise TypeError("Constrain(orientation=): px3.Same, px3.Opposite or px3.Auto")
         value = float(rest[0]) if rest else 0.0
-        self._asm._Constrain(a, b, kind, value, orientation, "" if id is None else id, dir)
+        self._asm._Constrain(a, b, getattr(self._kernel.Constraint, kind.name), value, getattr(self._kernel.Orientation, orientation.name),
+                             "" if id is None else id, dir)
         self._version += 1
         return self
 
@@ -539,3 +543,9 @@ class Assembly:
 
         self._warn_changed("Plot3d")
         return _plot3d(self._asm._Exported([]), **kwargs)
+
+
+class _OwnAssembly(Assembly):
+    """test hook: px3.Assembly with its parts on the own kernel, until px3's calls move there"""
+
+    _kernel = px._px3own

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <numbers>
 #include <optional>
 #include <type_traits>
@@ -25,7 +26,16 @@ namespace planex2d {
 
     namespace {
 
-        // each piece halved until the rules agree to KronrodRule::relative of size (a bound of |g|) per unit of t
+        // the rounding in g's values about t, seen: over places 64 roundings of t apart a smooth g is a straight line, what the fourth difference leaves is rounding
+        template <class G>
+        double RoundingAt(const G &g, double t) {
+            constexpr double step = 64.0 * std::numeric_limits<double>::epsilon();
+            return 0.125 * std::abs(g(t - 2.0 * step) - 4.0 * g(t - step) + 6.0 * g(t) - 4.0 * g(t + step) + g(t + 2.0 * step));
+        }
+
+        // each piece halved until the rules agree to KronrodRule::relative of size (a bound of |g|) per unit of t, or to a hundredth of that of the whole (about a cusp or a
+        // slender ellipse's end, where |x'| is a kink down to the slenderness and halving takes only half of what is left per unit), or until what they differ by is the values'
+        // rounding (on a slender cone that of places measured from a far tip; a fitted picture's slope over a short span)
         template <class G>
         double Integral(const G &g, double a, double b, double size, int depth = 0) {
             const double c = 0.5 * (a + b), h = 0.5 * (b - a);
@@ -36,9 +46,14 @@ namespace planex2d {
                 if (i % 2 == 0)
                     gs += KronrodRule::gauss[i / 2] * x;
             }
-            if (std::abs(h * (k - gs)) > KronrodRule::relative * size * std::abs(b - a) && depth < KronrodRule::maxDepth)
-                return Integral(g, a, c, size, depth + 1) + Integral(g, c, b, size, depth + 1);
-            return h * k;
+            const double off = 0.5 * std::abs(k - gs), target = KronrodRule::relative * size;
+            if (!(off > target) || !(off * (b - a) > 0.01 * target) || depth >= KronrodRule::maxDepth)
+                return h * k;
+            const double at = h * KronrodRule::node[4];
+            // eight times the largest of three: a chance small one does not send it on
+            if (!(off > 8.0 * std::max({RoundingAt(g, c), RoundingAt(g, c - at), RoundingAt(g, c + at)})))
+                return h * k;
+            return Integral(g, a, c, size, depth + 1) + Integral(g, c, b, size, depth + 1);
         }
 
     }
@@ -54,15 +69,13 @@ namespace planex2d {
         return *this;
     }
 
-    Edge3d &Edge3d::Rotate(const Axis &axis, double degrees) {
-        const double rad = Radians(degrees), c = std::cos(rad), s = std::sin(rad);
-        const Vector3 k = Normalized(axis.direction);
+    Edge3d &Edge3d::Move(const RigidMotion &g) {
         std::visit([&](auto &x) {
             if constexpr (std::is_same_v<std::decay_t<decltype(x)>, FreeSpline3d>) {
                 for (Vector3 &p : x.curve.poles)
-                    p = axis.origin + Rotated(p - axis.origin, k, c, s);
+                    p = g.Point(p);
             } else
-                planex2d::Rotate(x.map, axis, degrees);
+                planex2d::Move(x.map, g);
         }, curve);
         return *this;
     }
@@ -277,10 +290,23 @@ namespace planex2d {
     double Edge3d::FractionAtLength(double share) const {
         if (IsLine() || Round())
             return share;
-        const double speed = CourseBounds(*this).first, wanted = share * Length();
-        double lo = 0.0, hi = 1.0;
-        for (double mid = 0.5; mid > lo && mid < hi; mid = 0.5 * (lo + hi))
-            (AlongCourse(*this, [](const Vector3 &, double s) { return s; }, speed, mid) < wanted ? lo : hi) = mid;
+        const double speed = CourseBounds(*this).first;
+        const auto lengthOf = [&](double a, double b) { return Integral([&](double t) { return Norm(TangentAtFraction(t)); }, a, b, speed); };
+        const std::vector<double> at = SpansOf(curve);
+        std::vector<double> before{0.0};
+        for (size_t k = 0; k + 1 < at.size(); ++k)
+            before.push_back(before.back() + lengthOf(at[k], at[k + 1]));
+        const double wanted = share * before.back();
+        size_t span = 0;
+        while (span + 2 < at.size() && before[span + 1] < wanted)
+            ++span;
+        double lo = at[span], hi = at[span + 1], upTo = before[span];
+        for (double mid = 0.5 * (lo + hi); mid > lo && mid < hi; mid = 0.5 * (lo + hi))
+            if (const double more = lengthOf(lo, mid); upTo + more < wanted) {
+                upTo += more;
+                lo = mid;
+            } else
+                hi = mid;
         return 0.5 * (lo + hi);
     }
 

@@ -63,7 +63,7 @@ namespace planex2d {
 
         // the part's shape scaled, a label of its own; its named solids and faces, scaled, into names
         TDF_Label PartLabel(const Handle(XCAFDoc_ShapeTool) &tool, const Shape3 &part, double scale, const std::string &name,
-                            ShapeNames &names) {
+                            std::vector<std::pair<TopoDS_Shape, std::string>> &names) {
             gp_Trsf t;
             t.SetScale(gp_Pnt(0.0, 0.0, 0.0), scale);
             BRepBuilderAPI_Transform scaled(part.Exported(), t, true);
@@ -306,35 +306,57 @@ namespace planex2d {
 
     Shape3 Assembly3::Placed(size_t i) const { return instances[i].part.Transformed(TrsfOf(placements.PoseOf(i))).Prefixed(instances[i].id); }
 
-    // the assembly as a label of OCC's XCAF: one label per part (instances of the same part share it), a sub-assembly a
-    // label of its own, one component per instance at its placement named by its id; the coordinates multiplied by scale
-    TDF_Label Assembly3::Label(const Handle(XCAFDoc_ShapeTool) &tool, double scale, ShapeNames &names) const {
-        const TDF_Label top = tool->NewShape();
-        Name(top, id.id.empty() ? std::string("Assembly") : id.id);
-        std::vector<TDF_Label> labels(instances.size());
-        for (size_t i = 0; i < instances.size(); ++i) {
-            for (size_t j = 0; j < i && labels[i].IsNull(); ++j)
-                if (instances[j].part.OCC().IsSame(instances[i].part.OCC()))
-                    labels[i] = labels[j];
-            if (labels[i].IsNull())
-                labels[i] = instances[i].sub.empty() ? PartLabel(tool, instances[i].part, scale, instances[i].id, names)
-                                                     : instances[i].sub[0].Label(tool, scale, names);
-            Pose p = placements.PoseOf(i);
-            p.t = p.t * scale;
-            Name(tool->AddComponent(top, labels[i], TopLoc_Location(TrsfOf(p))), instances[i].id);
-        }
-        return top;
+    std::vector<Product3> Assembly3::Products() const {
+        std::vector<Product3> out;
+        AddProducts(out);
+        return out;
     }
 
-    // the caller sets the file's unit; OCC's XCAF writes the names of products only, so the named solids and faces are
+    size_t Assembly3::AddProducts(std::vector<Product3> &products) const {
+        Product3 own{id.id.empty() ? std::string("Assembly") : id.id, std::nullopt, {}};
+        for (size_t i = 0; i < instances.size(); ++i) {
+            size_t of = products.size();
+            if (instances[i].sub.empty()) {
+                for (size_t j = 0; j < products.size() && of == products.size(); ++j)
+                    if (products[j].part && products[j].part->OCC().IsSame(instances[i].part.OCC()))
+                        of = j;
+                if (of == products.size())
+                    products.push_back({instances[i].id, instances[i].part, {}});
+            } else {
+                size_t j = 0;
+                while (j < i && (instances[j].sub.empty() || !instances[j].part.OCC().IsSame(instances[i].part.OCC())))
+                    ++j;
+                of = j < i ? own.components[j].product : instances[i].sub[0].AddProducts(products);
+            }
+            own.components.push_back({of, instances[i].id, PlacementOf(i)});
+        }
+        products.push_back(std::move(own));
+        return products.size() - 1;
+    }
+
+    // one label of OCC's XCAF per product, one component per instance at its placement named by its id; OCC's XCAF writes the names of products only, so the named solids and faces are
     // named in the file's items after the transfer; OCC's writer binds some located faces without their location (a
     // circle padded up), so the search repeats without it
-    void Assembly3::WriteStep(const std::string &path, double scale) const {
+    void WriteProducts(const std::vector<Product3> &products, const std::string &path, double scale) {
         Handle(TDocStd_Document) doc;
         XCAFApp_Application::GetApplication()->NewDocument("MDTV-XCAF", doc);
         const Handle(XCAFDoc_ShapeTool) tool = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
-        ShapeNames names;
-        Label(tool, scale, names);
+        std::vector<std::pair<TopoDS_Shape, std::string>> names;
+        std::vector<TDF_Label> labels;
+        for (const Product3 &p : products) {
+            if (p.part) {
+                labels.push_back(PartLabel(tool, *p.part, scale, p.name, names));
+                continue;
+            }
+            const TDF_Label top = tool->NewShape();
+            Name(top, p.name);
+            for (const Product3::Component &c : p.components) {
+                Pose at = PoseOf(c.at);
+                at.t = at.t * scale;
+                Name(tool->AddComponent(top, labels[c.product], TopLoc_Location(TrsfOf(at))), c.name);
+            }
+            labels.push_back(top);
+        }
         tool->UpdateAssemblies();
         STEPCAFControl_Writer writer;
         writer.SetNameMode(true);

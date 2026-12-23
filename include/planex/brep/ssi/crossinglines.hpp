@@ -18,6 +18,22 @@
 
 namespace planex2d::ssi {
 
+    // det(S_t, B_U, B_V) of a patch's lines (their slope S_t of the degree given over span) and another patch, 0 within its rounding: each slope known to the
+    // rounding of its poles' sum (64 eps, the basis' slope p / span, the hull's corner size, the weights squared), the determinant to the sum of each
+    // factor's rounding times the other two
+    class TangentRounding {
+        private:
+            double alongT, alongU, alongV;
+
+        public:
+            TangentRounding(const BSplineMap &flat, const BSplineMap::Patch &patch, size_t degree, double span, const BSplineMap &other, const BSplineMap::Patch &on,
+                            double spanU, double spanV);
+            bool IsZero(const Vector3 &t, const Vector3 &u, const Vector3 &v) const {
+                const double nt = Norm(t), nu = Norm(u), nv = Norm(v);
+                return std::abs(Dot(t, Cross(u, v))) <= alongT * nu * nv + nt * alongU * nv + nt * nu * alongV;
+            }
+    };
+
     // a B-spline patch's lines against another B-spline surface (the shearing): the line at s across
     // runs along t from w0 to w1 on the patch's own polynomial (along U where isAlongU), its roots the other surface's
     // crossings by the box search in (t, U, V) on the other's patches within the line's own hull, in order along it. Events:
@@ -55,6 +71,8 @@ namespace planex2d::ssi {
             double w0, w1;
             BBox3 reach;
             std::vector<FoundEvent> folds, borders, leaving;
+            // the cut's forks on the lines, each an event at its own u
+            std::vector<LineFork> forks;
             // each line's crossings by its s, once: a line asked again (a seed against each run, a probe at a span's node, a
             // halved span's ends) read from here
             mutable std::map<double, BSplineMap::Crossings> asked;
@@ -79,13 +97,19 @@ namespace planex2d::ssi {
             size_t Count(double s) const { return Roots(s).size(); }
             std::optional<Line> CleanLine(double s) const;
             std::vector<double> EventUs() const;
+            // two forks at one u (each known to its point's rounding): a fork keeps the count, no line is needed between them, and none settles there
+            bool IsBetweenForks(double ua, double ub) const;
+            // a fork's pair the two adjacent roots, on the lines a small step either side of it, nearest to where its branches lie there by their slopes; false
+            // where refused
+            bool ForkEvents(const std::vector<Line> &lines, std::vector<EventLines<CrossingLines>::Event> &events) const;
             // at a fold given: its point's t; else the two meeting roots' middle
             double CriticalNear(double u, double t) const;
 
         public:
             CrossingLines(const BSplineMap &flat, const BSplineMap::Patch &patch, bool isAlongU, const BSplineMap *other, const OffsetMap *moved,
                           const OffsetMap *flatMoved, const NormalSweepMap *swept, const NormalSweepMap *flatSwept, const std::optional<BSplineMap::Patch> &basePatch,
-                          const RollingBallSurface *ball, const BBox3 &reach, double w0, double w1, double first, double span, size_t n, std::vector<FoundEvent> folds);
+                          const RollingBallSurface *ball, const BBox3 &reach, double w0, double w1, double first, double span, size_t n, std::vector<FoundEvent> folds,
+                          std::vector<LineFork> forks);
             bool IsAtFold(double, double) const { return false; }
             // the one u of the folds and border crossings between ua and ub (the first there); none where they are at several
             std::optional<FoundEvent> Found(double ua, double ub) const;

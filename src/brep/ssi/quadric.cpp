@@ -109,6 +109,18 @@ namespace planex2d::ssi {
             out.rounding = rounding0;
             out.discriminant = b0 * b0 - 4.0 * out.a * c0;
         }
+        // a cone's about its tip: with m = y x d 4 (slope^2 |axis x m|^2 - (axis . m)^2); b * b and 4 a c share the more digits the nearer the
+        // cone is to flat or to a line
+        if (slope != 0.0) {
+            const Vector3 m = Cross(y, d), w = Cross(axis, m);
+            // the bound above: of the points' own rounding too, by which a place beside a fold is known
+            const double err = eps * (Norm(p) + Norm(c)) * ld, s = slope * slope, along = Dot(axis, m);
+            const double tipRounding = 4.0 * (s * (2.0 * Norm(w) * err + eps * Dot(w, w)) + 2.0 * std::abs(along) * err + eps * along * along);
+            if (tipRounding < out.rounding) {
+                out.rounding = tipRounding;
+                out.discriminant = 4.0 * (s * Dot(w, w) - along * along);
+            }
+        }
         return out;
     }
 
@@ -166,6 +178,8 @@ namespace planex2d::ssi {
     Quadric ConeAboutApex(const ConeMap &c, const Vector3 &origin) {
         Quadric out = Sized(AboutAxis(Vector3{0.0, 0.0, 0.0}, c.frame.Normal(), 0.0, std::tan(c.halfAngle)));
         out.c = c.frame.Origin() - origin;
+        out.axis = c.frame.Normal();
+        out.slope = std::tan(c.halfAngle);
         return out;
     }
 
@@ -173,8 +187,11 @@ namespace planex2d::ssi {
     // axis nearest the origin: written about the origin their terms grow with the distance to it and cancel on the surface
     std::optional<Quadric> QuadricOf(const SurfaceMap &map, const Vector3 &origin) {
         if (const PlaneMap *p = std::get_if<PlaneMap>(&map)) {
-            const Vector3 n = p->frame.Normal();
-            return Sized(Quadric{Matrix3{}, n * 0.5, -Dot(n, p->frame.Origin() - origin), 0.0});
+            const Vector3 n = p->frame.Normal(), d = p->frame.Origin() - origin;
+            Quadric out = Sized(Quadric{Matrix3{}, n * 0.5, -Dot(n, d), 0.0});
+            // the constant's rounding is that of its terms, which cancel where the plane passes close to the origin
+            out.kSize = Norm(d);
+            return out;
         }
         if (const SphereMap *s = std::get_if<SphereMap>(&map)) {
             Quadric out = Sized(Quadric{Matrix3::Identity(), Vector3{}, 0.0, s->radius});

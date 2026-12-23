@@ -481,12 +481,15 @@ namespace planex2d {
     // along S_u x S_v, as every map's
     Vector3 BSplineMap::Normal(const Vertex &uv) const {
         // on a pole row S_U is 0 (S_V on a row along V): the limit from inside, its derivative across the row in its place
-        for (const PoleRow &r : poleRows)
-            if (r.at == (r.isAlongU ? uv.y : uv.x)) {
-                const Derivatives d = DerivativesAt(uv.x / uScale, uv.y / vScale, 2);
-                const bool isLow = r.at == (r.isAlongU ? vScale * vKnots[vDegree] : uScale * uKnots[uDegree]);
+        // (a point on it to the last digits of its place: beside it by less S_U is the poles' rounding alone)
+        for (const PoleRow &r : poleRows) {
+            const double low = r.isAlongU ? vScale * vKnots[vDegree] : uScale * uKnots[uDegree], high = r.isAlongU ? vScale * vKnots[VCount()] : uScale * uKnots[UCount()];
+            if (std::abs((r.isAlongU ? uv.y : uv.x) - r.at) <= 4.0 * std::numeric_limits<double>::epsilon() * (std::abs(low) + std::abs(high))) {
+                const Derivatives d = r.isAlongU ? DerivativesAt(uv.x / uScale, r.at / vScale, 2) : DerivativesAt(r.at / uScale, uv.y / vScale, 2);
+                const bool isLow = r.at == low;
                 return Normalized(r.isAlongU ? Cross(d[1][1], d[0][1]) : Cross(d[1][0], d[1][1])) * (isLow ? 1.0 : -1.0);
             }
+        }
         const Derivatives d = DerivativesAt(uv.x / uScale, uv.y / vScale, 1, uv.x / uScale, uv.y / vScale);
         return Normalized(Cross(d[1][0], d[0][1]));
     }
@@ -975,8 +978,11 @@ namespace planex2d {
     // (S - p).S_U = (S - p).S_V = 0 by the box search, then (p not yet on the surface) on each of its borders not on a pole
     // row (one point: its corners) every point where the slope along the border is across S - p (one unknown), the nearest
     // kept. Where the search cannot end (p equally far from a whole curve of the surface: a sphere's centre) any of its
-    // nearest points is the foot: the boxes it left the best of them
-    Vertex BSplineMap::ToUV(const Vector3 &p) const {
+    // nearest points is the foot: the boxes it left the best of them. A point found by Newton on the nearest patches first
+    // bounds how far to ask, no more
+    Vertex BSplineMap::ToUV(const Vector3 &p) const { return *FootWithin(p, std::numeric_limits<double>::infinity()); }
+
+    std::optional<Vertex> BSplineMap::FootWithin(const Vector3 &p, double reach) const {
         static const Timer timing("planex brep ToUV", false), cornering("planex brep ToUV corners", false), ordering("planex brep ToUV order", false);
         Region timed(timing);
         std::optional<Region> phase(std::in_place, cornering);
@@ -1014,15 +1020,37 @@ namespace planex2d {
         phase.emplace(ordering);
         std::vector<size_t> order(patches.size());
         std::iota(order.begin(), order.end(), size_t{0});
-        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return boxDistance(patches[a].hull) < boxDistance(patches[b].hull); });
-        phase.reset();
+        std::vector<double> away;
+        for (const Patch &patch : patches)
+            away.push_back(boxDistance(patch.hull));
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return away[a] < away[b]; });
         const double rounding = 1e3 * std::numeric_limits<double>::epsilon() * (1.0 + Norm(p));
+        // a point of the surface by Newton on the nearest patches: the foot lies no farther, so only the patches as near are searched. It is no
+        // answer itself: the search's own digits stay
+        double bound = std::min(nearest, reach);
+        for (size_t i = 0; i < std::min(order.size(), size_t{4}) && bound > rounding && away[order[i]] <= bound; ++i) {
+            const Patch &patch = patches[order[i]];
+            const auto share = [&](const Vector3 &to) {
+                const Vector3 d = to - patch.corners[0];
+                const double length = Dot(d, d);
+                return length > 0.0 ? std::clamp(Dot(p - patch.corners[0], d) / length, 0.0, 1.0) : 0.5;
+            };
+            const Vertex foot = FootPolished(patch, p, {std::lerp(patch.U0, patch.U1, share(patch.corners[2])), std::lerp(patch.V0, patch.V1, share(patch.corners[1]))});
+            const Lifted l = LiftedAt(patch, foot.x, foot.y, 0);
+            bound = std::min(bound, Norm(l.p[0] / l.w[0] - p));
+        }
+        bound = bound * (1.0 + 1e-9) + rounding;
+        BBox3 point;
+        point.Grow(p);
+        phase.reset();
         const std::vector<PoleRow> computedRows = spans.empty() ? PoleRows() : std::vector<PoleRow>{};
         const std::vector<PoleRow> &rows = spans.empty() ? computedRows : poleRows;
         for (const size_t k : order) {
             const Patch &patch = patches[k];
-            if (nearest <= rounding || boxDistance(patch.hull) > nearest)
+            if (nearest <= rounding || away[k] > std::min(nearest, bound))
                 break;
+            if (patch.IsClearOf(point, bound))
+                continue;
             const FootSystem system{*this, patch, p};
             const ssi::BoxSearch<FootSystem>::Found found = ssi::BoxSearch<FootSystem>(system, {patch.U0, patch.V0}, {patch.U1, patch.V1}).Solutions(budget);
             for (const std::vector<std::vector<double>> *xs : {&found.solutions, &found.unsettled})
@@ -1033,7 +1061,7 @@ namespace planex2d {
             for (const size_t along : {size_t{0}, size_t{1}})
                 for (const size_t side : {size_t{0}, size_t{1}}) {
                     const double fixed = along == 0 ? (side == 0 ? patch.V0 : patch.V1) : (side == 0 ? patch.U0 : patch.U1);
-                    if (boxDistance(patch.borders[2 * along + side]) > nearest)
+                    if (boxDistance(patch.borders[2 * along + side]) > std::min(nearest, bound))
                         continue;
                     if (std::any_of(rows.begin(), rows.end(), [&](const PoleRow &r) { return r.isAlongU == (along == 0) && r.at == (along == 0 ? vScale : uScale) * fixed; }))
                         continue;
@@ -1050,10 +1078,10 @@ namespace planex2d {
         if (at && nearest > rounding) {
             const Vertex polished = FootPolished(*at, p, {U, V});
             const Lifted l = LiftedAt(*at, polished.x, polished.y, 0);
-            if (Norm(l.p[0] / l.w[0] - p) < nearest)
-                return {polished.x * uScale, polished.y * vScale};
+            if (const double d = Norm(l.p[0] / l.w[0] - p); d < nearest)
+                return d <= reach ? std::optional(Vertex{polished.x * uScale, polished.y * vScale}) : std::nullopt;
         }
-        return {U * uScale, V * vScale};
+        return nearest <= reach || std::isinf(reach) ? std::optional(Vertex{U * uScale, V * vScale}) : std::nullopt;
     }
 
     // Newton on the foot's equations (S - p).S_U = (S - p).S_V = 0 from near, within the patch, on its own polynomial (its
@@ -1107,11 +1135,9 @@ namespace planex2d {
     }
 
     // a turn keeps the speeds, so the picture's scales stay
-    BSplineMap &BSplineMap::Rotate(const Axis &axis, double degrees) {
-        const double rad = Radians(degrees), c = std::cos(rad), s = std::sin(rad);
-        const Vector3 k = Normalized(axis.direction);
+    BSplineMap &BSplineMap::Move(const RigidMotion &g) {
         for (Vector3 &q : poles)
-            q = axis.origin + Rotated(q - axis.origin, k, c, s);
+            q = g.Point(q);
         spans = Spans();
         poleRows = PoleRows();
         poleGrid = Homogeneous();

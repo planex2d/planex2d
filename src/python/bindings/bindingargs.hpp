@@ -18,6 +18,8 @@
 #include "bindingbase.hpp"
 #include "bindingviews.hpp"
 
+#include "planex/assembly/reference.hpp"
+
 inline Shape WireShape(const Wire &w) { return Shape(w.Axes(), {}, {w}); }
 
 inline constexpr const char *NoCompoundBooleans = "a Compound has no booleans, merge it first with px.Unify(comp)";
@@ -111,6 +113,12 @@ inline void AddArrays(const std::vector<std::vector<Vertex>> &loops, py::list &o
 
 std::optional<Vector3> XYZArg(const py::handle &h, const std::string &call);
 
+inline Vector3 Point3Arg(const py::handle &h, const std::string &call) {
+    if (h.is_none())
+        throw py::type_error(call + ": expected a 3d point or direction, e.g. (x, y, z)");
+    return *XYZArg(h, call);
+}
+
 inline bool IsNumber(const py::handle &h) {
     return (py::isinstance<py::float_>(h) || py::isinstance<py::int_>(h)) && !py::isinstance<py::bool_>(h);
 }
@@ -174,6 +182,27 @@ inline double SizeArg(double v, const char *what, const std::string &call) {
     if (!(v > 0.0) || !std::isfinite(v))
         throw py::value_error(call + ": " + what + " = " + NumberText(v) + ", a size is positive and finite");
     return v;
+}
+
+inline void AddSection(py::dict &d, const Section &s) {
+    d["Ih"] = s.iu;
+    d["Iv"] = s.iv;
+    d["Ihv"] = s.iuv;
+    d["I1"] = s.i1;
+    d["I2"] = s.i2;
+    d["principal_angle"] = s.angle;
+}
+
+inline py::dict ReferenceDict(const assembly::Reference &r) {
+    constexpr const char *names[] = {"point", "line", "circle", "plane", "cylinder", "cone", "sphere"};
+    py::dict out;
+    out["primitive"] = names[(int)r.primitive];
+    out["point"] = Tuple3(r.point);
+    out["direction"] = Tuple3(r.direction);
+    out["radius"] = r.radius;
+    out["half_angle"] = Degrees(r.halfAngle);
+    out["convex"] = r.convex;
+    return out;
 }
 
 // one value for both sides, or a pair (first, second)

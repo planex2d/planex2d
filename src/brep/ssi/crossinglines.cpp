@@ -93,12 +93,30 @@ namespace planex2d::ssi {
         return Touching("a contact of two B-spline faces");
     }
 
+    TangentRounding::TangentRounding(const BSplineMap &flat, const BSplineMap::Patch &patch, size_t degree, double span, const BSplineMap &other,
+                                     const BSplineMap::Patch &on, double spanU, double spanV) {
+        const auto size = [](const BBox3 &b) {
+            return Norm(Vector3{std::max(std::abs(b.lo.x), std::abs(b.hi.x)), std::max(std::abs(b.lo.y), std::abs(b.hi.y)), std::max(std::abs(b.lo.z), std::abs(b.hi.z))});
+        };
+        const auto heaviest = [](const BSplineMap &m) {
+            double w = 1.0;
+            for (const double x : m.weights)
+                w = std::max(w, x * x);
+            return w;
+        };
+        const double eps = 64.0 * std::numeric_limits<double>::epsilon();
+        const double a = eps * size(patch.box) * heaviest(flat), b = eps * size(on.box) * heaviest(other);
+        alongT = a * (double)degree / span;
+        alongU = b * (double)other.uDegree / spanU;
+        alongV = b * (double)other.vDegree / spanV;
+    }
+
     CrossingLines::CrossingLines(const BSplineMap &flat, const BSplineMap::Patch &patch, bool isAlongU, const BSplineMap *other, const OffsetMap *moved,
                                  const OffsetMap *flatMoved, const NormalSweepMap *swept, const NormalSweepMap *flatSwept,
                                  const std::optional<BSplineMap::Patch> &basePatch, const RollingBallSurface *ball, const BBox3 &reach, double w0, double w1, double first,
-                                 double span, size_t n, std::vector<FoundEvent> folds)
+                                 double span, size_t n, std::vector<FoundEvent> folds, std::vector<LineFork> forks)
         : flat(flat), other(other), moved(moved), flatMoved(flatMoved), swept(swept), flatSwept(flatSwept), basePatch(basePatch), ball(ball), patch(patch), isAlongU(isAlongU), degree(isAlongU ? flat.uDegree : flat.vDegree),
-          acrossDegree(isAlongU ? flat.vDegree : flat.uDegree), w0(w0), w1(w1), reach(reach), folds(std::move(folds)) {
+          acrossDegree(isAlongU ? flat.vDegree : flat.uDegree), w0(w0), w1(w1), reach(reach), folds(std::move(folds)), forks(std::move(forks)) {
         static const Timer timer("planex brep spline pair borders");
         Region timed(timer);
         const double h = span / (double)n;
@@ -274,10 +292,25 @@ namespace planex2d::ssi {
                     flat.CrossingsOn(patch, border, side < 2 ? other->uDegree : other->vDegree, side < 2 ? q.U0 : q.V0, side < 2 ? q.U1 : q.V1, boxLo, boxHi);
                 if (!c.isSettled)
                     continue;
+                const TangentRounding rounding(flat, patch, degree, w1 - w0, *other, q, q.U1 - q.U0, q.V1 - q.V0);
                 for (const BSplineMap::Crossing &x : c.at) {
                     const double u = isAlongU ? x.V : x.U, t = isAlongU ? x.U : x.V;
                     if (u > lo && u < hi && t >= w0 && t <= w1) {
-                        leaving.push_back({u, isAlongU ? x.lo[2] : x.lo[1], isAlongU ? x.hi[2] : x.hi[1], t});
+                        FoundEvent e{u, isAlongU ? x.lo[2] : x.lo[1], isAlongU ? x.hi[2] : x.hi[1], t};
+                        // a point of the cut that solves the fold's equation too, where a fold was proven alone, is that fold: one event, no line asked between
+                        const BSplineMap::Lifted l = flat.LiftedAt(patch, x.U, x.V, 1), o = other->LiftedAt(q, side < 2 ? x.t : fixed, side < 2 ? fixed : x.t, 1);
+                        const auto slope = [](const BSplineMap::Lifted &at, size_t k) { return at.p[k] * at.w[0] - at.p[0] * at.w[k]; };
+                        if (rounding.IsZero(slope(l, isAlongU ? 1 : 2), slope(o, 1), slope(o, 2))) {
+                            const FoundEvent *fold = nullptr;
+                            for (const FoundEvent &f : this->folds)
+                                if (f.lo <= u && u <= f.hi && (!fold || std::abs(f.v - t) < std::abs(fold->v - t)))
+                                    fold = &f;
+                            if (fold) {
+                                e.u = fold->u;
+                                e.isAlong = true;
+                            }
+                        }
+                        leaving.push_back(e);
                         Profiler::Get().Record(leavingEvent, Clock::now(), Clock::now());
                     }
                 }
@@ -338,6 +371,25 @@ namespace planex2d::ssi {
             return known->second;
         }
         Region timed(timer);
+        // a line through a fork: its two roots there are one, known, left out of the search and given twice
+        std::vector<BSplineMap::KnownRoot> known;
+        if (other && !moved && !flatMoved && !swept && !flatSwept && !ball)
+            for (const LineFork &f : forks)
+                if (std::abs(f.u - s) <= 1e3 * std::numeric_limits<double>::epsilon() * std::max({std::abs(f.u), std::abs(s), hi - lo})) {
+                    const BSplineMap::Lifted l = flat.LiftedAt(patch, isAlongU ? f.v : f.u, isAlongU ? f.u : f.v, 0);
+                    known.push_back({f.v, l.p[0] / l.w[0], true});
+                }
+        if (!known.empty()) {
+            BSplineMap::Crossings found = other->CrossingsOf(LineAt(s, true), degree, w0, w1, HullOf(s, w0, w1, true), known);
+            for (const BSplineMap::KnownRoot &k : known) {
+                const Vertex uv = other->ToUV(k.point);
+                const BSplineMap::Crossing c{k.t, uv.x / other->uScale, uv.y / other->vScale, {k.t, uv.x / other->uScale, uv.y / other->vScale}, {k.t, uv.x / other->uScale, uv.y / other->vScale}};
+                found.at.push_back(c);
+                found.at.push_back(c);
+            }
+            std::sort(found.at.begin(), found.at.end(), [](const BSplineMap::Crossing &a, const BSplineMap::Crossing &b) { return a.t < b.t; });
+            return asked.emplace(s, std::move(found)).first->second;
+        }
         return asked.emplace(s, CrossingsAt(s, w0, w1, true)).first->second;
     }
 
@@ -365,6 +417,9 @@ namespace planex2d::ssi {
         for (const std::vector<FoundEvent> *events : {&folds, &borders, &leaving})
             for (const FoundEvent &e : *events)
                 out.push_back(e.u);
+        for (const LineFork &f : forks)
+            if (f.u > lo && f.u < hi)
+                out.push_back(f.u);
         std::sort(out.begin(), out.end());
         return out;
     }
@@ -406,6 +461,57 @@ namespace planex2d::ssi {
                 if (e.u > ua && e.u < ub)
                     out.push_back(e);
         return out;
+    }
+
+    bool CrossingLines::IsBetweenForks(double ua, double ub) const {
+        const auto isFork = [&](double u) { return std::any_of(forks.begin(), forks.end(), [&](const LineFork &f) { return f.u == u; }); };
+        return ub - ua <= 1e3 * std::numeric_limits<double>::epsilon() * std::max({std::abs(ua), std::abs(ub), hi - lo}) && isFork(ua) && isFork(ub);
+    }
+
+    bool CrossingLines::ForkEvents(const std::vector<Line> &lines, std::vector<EventLines<CrossingLines>::Event> &events) const {
+        const size_t found = events.size();
+        for (size_t q = 0; q < forks.size(); ++q) {
+            const LineFork &f = forks[q];
+            if (!(f.u > lo && f.u < hi))
+                continue;
+            size_t j = 0;
+            while (j + 1 < lines.size() && lines[j + 1].u < f.u)
+                ++j;
+            if (!f.branches || j + 1 >= lines.size() || lines[j].roots.size() != lines[j + 1].roots.size())
+                return false;
+            std::array<std::optional<size_t>, 2> labels;
+            for (const size_t side : {0, 1}) {
+                const double gap = side == 0 ? f.u - lines[j].u : lines[j + 1].u - f.u;
+                for (int power = -10; power <= 0 && !labels[side]; power += 2) {
+                    const double d = (side == 0 ? -1.0 : 1.0) * std::ldexp(gap, power);
+                    const std::vector<double> roots = power == 0 ? (side == 0 ? lines[j] : lines[j + 1]).roots : Roots(f.u + d);
+                    if (roots.size() != lines[j].roots.size() || roots.size() < 2)
+                        continue;
+                    const double a = f.v + d * (*f.branches)[0][0], b = f.v + d * (*f.branches)[1][0], low = std::min(a, b), high = std::max(a, b);
+                    double nearest = std::numeric_limits<double>::infinity();
+                    for (size_t i = 0; i + 1 < roots.size(); ++i)
+                        if (const double off = std::max(std::abs(roots[i] - low), std::abs(roots[i + 1] - high)); off < nearest) {
+                            nearest = off;
+                            labels[side] = i;
+                        }
+                }
+            }
+            if (!labels[0] || labels[0] != labels[1])
+                return false;
+            const size_t label = *labels[0], count = lines[j].roots.size();
+            size_t e = found;
+            while (e < events.size() && events[e].u != f.u)
+                ++e;
+            if (e == events.size())
+                events.push_back({f.u, count, count});
+            for (const size_t other : events[e].labels)
+                if (label + 1 >= other && other + 1 >= label)
+                    return false;
+            events[e].forks.push_back(q);
+            events[e].labels.push_back(label);
+            events[e].vs.push_back(f.v);
+        }
+        return true;
     }
 
     double CrossingLines::CriticalNear(double u, double t) const {

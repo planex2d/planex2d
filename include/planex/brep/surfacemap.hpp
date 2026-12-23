@@ -74,13 +74,13 @@ namespace planex2d {
                 m.frame.Translate(v);
         }, map);
     }
-    inline void Rotate(SurfaceMap &map, const Axis &axis, double degrees) {
+    inline void Move(SurfaceMap &map, const RigidMotion &g) {
         std::visit([&](auto &m) {
             if constexpr (std::is_same_v<std::decay_t<decltype(m)>, RollingBallMap> || std::is_same_v<std::decay_t<decltype(m)>, BSplineMap> ||
                           std::is_same_v<std::decay_t<decltype(m)>, OffsetMap> || std::is_same_v<std::decay_t<decltype(m)>, NormalSweepMap>)
-                m.Rotate(axis, degrees);
+                m.Move(g);
             else
-                m.frame.Rotate(axis, degrees);
+                m.frame.Move(g);
         }, map);
     }
     // in the plane (its origin and normal), the frame kept right-handed: one parameter turns, and the (u, v) pictures
@@ -93,6 +93,8 @@ namespace planex2d {
     }
 
     Vector3 Snapped(const std::vector<const SurfaceMap *> &maps, Vector3 p);
+    std::optional<Vector3> TouchingPoint(const std::vector<const SurfaceMap *> &maps, const Vector3 &p, const Vector3 &toward);
+    std::optional<Vector3> TouchingLinePoint(const std::vector<const SurfaceMap *> &maps, Vector3 p);
 
     Vertex NearestCopy(const SurfaceMap &map, const Vector3 &p, const Vertex &near);
     Vertex NearestCopy(const SurfaceMap &map, const Vertex &uv, const Vertex &near);

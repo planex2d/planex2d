@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "planex/boolean/snap.hpp"
+#include "planex/brep/readbody.hpp"
 #include "planex/curves/ellipse.hpp"
 #include "planex/io/partplane.hpp"
 #include "planex/shape/shape.hpp"
@@ -34,8 +35,12 @@ namespace planex2d {
         explicit BrepReader(std::string_view text);
 
         std::vector<Part> Parts();
+        // everything in the file as one body, each copy at its place
+        ReadBody Body() const;
 
     private:
+        friend class BrepBody;
+
         struct Trsf {
             std::array<double, 12> m{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
             Vector3 Point(const Vector3 &p) const {
@@ -48,6 +53,7 @@ namespace planex2d {
             Trsf operator*(const Trsf &b) const;
             Trsf Inverse() const;
         };
+        // numbers in the file's order; a curve on a surface laid out as one in space, z = 0
         struct CurveData {
             int type = 0;
             std::vector<double> numbers;
@@ -58,10 +64,24 @@ namespace planex2d {
             std::vector<double> weights, knots;
             std::vector<CurveData> basis;
         };
+        // a B-spline (a Bezier surface too): poles v by v within u, knots with their multiplicity
         struct SurfaceData {
             int type = 0;
             std::vector<double> numbers;
             std::vector<SurfaceData> basis;
+            std::vector<CurveData> curve;
+            std::array<int, 2> degree{};
+            std::array<size_t, 2> count{};
+            std::array<bool, 2> periodic{};
+            std::array<std::vector<double>, 2> knots;
+            std::vector<Vector3> poles;
+            std::vector<double> weights;
+        };
+        // an edge's curve on a surface; second: where the surface is closed along it, the one of the edge reversed
+        struct PictureData {
+            size_t curve = 0, second = 0, surface = 0;
+            Trsf location;
+            double first = 0.0, last = 0.0;
         };
         struct Child {
             char orientation;
@@ -73,7 +93,9 @@ namespace planex2d {
             Vector3 point;
             size_t curve = 0, surface = 0;
             Trsf curveLocation, surfaceLocation;
-            double first = 0.0, last = 0.0;
+            double first = 0.0, last = 0.0, tolerance = 0.0;
+            bool isDegenerated = false;
+            std::vector<PictureData> pictures;
             std::vector<Child> children;
         };
 
@@ -81,7 +103,7 @@ namespace planex2d {
         size_t i = 0;
         int version = 1;
         std::vector<Trsf> locations;
-        std::vector<CurveData> curves;
+        std::vector<CurveData> curves, flatCurves;
         std::vector<SurfaceData> surfaces;
         std::vector<TShape> shapes;
         std::optional<Child> root;
@@ -128,10 +150,15 @@ namespace planex2d {
         }
 
         Trsf LocationRecord();
-        Trsf LocationAt(size_t index) const { return index == 0 ? Trsf{} : locations.at(index - 1); }
+        Trsf LocationAt(size_t index) const {
+            if (index > locations.size())
+                Fail("location " + std::to_string(index) + " of " + std::to_string(locations.size()) + " is asked for");
+            return index == 0 ? Trsf{} : locations[index - 1];
+        }
+        void CheckKnots(const std::vector<double> &knots, int degree, size_t poles, bool isPeriodic) const;
+        void CheckNumbers() const;
 
-        void SkipCurve(int dim);
-        CurveData CurveRecord();
+        CurveData CurveRecord(int dim);
         std::vector<double> Numbers(size_t n) {
             std::vector<double> v(n);
             for (double &x : v)
@@ -178,8 +205,8 @@ namespace planex2d {
         static void Ends(EdgeList &edges, const Vertex &p, const Vertex &q) {
             if (edges.empty() || p == q)
                 return;
-            std::get<Spline>(edges.front()).Trim(p, std::get<Spline>(edges.front()).End());
-            std::get<Spline>(edges.back()).Trim(std::get<Spline>(edges.back()).Start(), q);
+            std::get<Spline>(edges.front()).Trim<true>(p, std::get<Spline>(edges.front()).End());
+            std::get<Spline>(edges.back()).Trim<true>(std::get<Spline>(edges.back()).Start(), q);
         }
 
         Shape PartShape(const std::vector<Child> &items);

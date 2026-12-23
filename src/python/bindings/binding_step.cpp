@@ -4,10 +4,13 @@
 #include "binding.hpp"
 #include "bindingviews.hpp"
 #include "bindingargs.hpp"
+#include "planex/brep/readbody.hpp"
 #include "planex/io/brepread.hpp"
 #include "planex/io/brepwrite.hpp"
 #include "planex/io/stepread.hpp"
 #include "planex/io/stepwrite.hpp"
+
+#include <map>
 
 namespace {
 
@@ -90,6 +93,33 @@ void BindStep(py::module_ &m) {
     }, py::arg("text"), py::arg("unit"), py::arg("scale"),
           "for px.FromStep: the parts of a STEP text, (kind, path, object) each: a Face, else a Shape; their numbers times "
           "scale, else from unit (the file's if none) into meters");
+    // a BREP text read into px3's own B-rep. pictures false: without the file's curves on surfaces; seams false: without the edges a face
+    // uses twice as well, as files that write no seams
+    m.def("_ReadBrep", [](const std::string &text, bool pictures, bool seams) {
+        ReadBody body = BrepReader(text).Body();
+        for (ReadFace &f : body.faces) {
+            if (pictures && seams)
+                continue;
+            std::map<uint32_t, int> uses;
+            for (const std::vector<ReadUse> &loop : f.loops)
+                for (const ReadUse &u : loop)
+                    ++uses[u.edge];
+            std::vector<ReadUse> kept;
+            for (std::vector<ReadUse> &loop : f.loops)
+                for (ReadUse &u : loop)
+                    if (!body.edges[u.edge].isPole && (seams || uses[u.edge] == 1)) {
+                        u.picture.reset();
+                        kept.push_back(std::move(u));
+                    }
+            if (!seams)
+                f.loops = body.Chained(std::move(kept));
+            else
+                for (std::vector<ReadUse> &loop : f.loops)
+                    for (ReadUse &u : loop)
+                        u.picture.reset();
+        }
+        return Shape3dOf(body, "FromBrep");
+    }, py::arg("text"), py::arg("pictures") = true, py::arg("seams") = true);
     m.def("_FromBrepText", [](const std::string &text, double factor) {
         BrepReader reader(text);
         py::list out;

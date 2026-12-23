@@ -4,6 +4,7 @@
 #include "binding.hpp"
 #include "bindingargs.hpp"
 #include "bindingdocs.hpp"
+#include "bindingprimitives3.hpp"
 #include "bindingprops.hpp"
 
 #include <algorithm>
@@ -16,6 +17,7 @@
 #include <set>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -29,14 +31,18 @@
 #include "planex/brep/fillet3d.hpp"
 #include "planex/brep/freecurves.hpp"
 #include "planex/brep/hole3d.hpp"
+#include "planex/brep/drawncurves.hpp"
 #include "planex/brep/edgecontinuity.hpp"
 #include "planex/brep/facecurvature.hpp"
 #include "planex/brep/joined3d.hpp"
 #include "planex/brep/offset3d.hpp"
 #include "planex/brep/part3d.hpp"
 #include "planex/brep/prism3d.hpp"
+#include "planex/brep/removefaces3d.hpp"
+#include "planex/brep/reference3d.hpp"
 #include "planex/brep/rounding3d.hpp"
 #include "planex/brep/shape3dbuilder.hpp"
+#include "planex/brep/shapemesh.hpp"
 #include "planex/brep/spacecurve.hpp"
 #include "planex/brep/solids3d.hpp"
 #include "planex/brep/ssi/intersection.hpp"
@@ -82,6 +88,57 @@ namespace {
         return true;
     }
 
+    template <Kind3d K>
+    py::list AllViews(const py::object &body);
+
+    // a part here, px3.Part's body, netgen's shape or a planex Face or Shape as a part; none for anything else
+    std::optional<Part3d> PartGiven(const py::handle &x) {
+        const py::object given = py::hasattr(x, "_shape3") ? py::object(x.attr("_shape3")) : py::reinterpret_borrow<py::object>(x);
+        if (py::isinstance<Part3d>(given))
+            return given.cast<const Part3d &>();
+        Shape3d shape;
+        if (occHooks->shape3d(given, shape))
+            return Part3d(std::move(shape), "");
+        if (!IsA<Face>(given) && !IsA<Shape>(given))
+            return std::nullopt;
+        ShapeList shapes;
+        AddShapes(given, shapes);
+        for (const Shape &s : shapes)
+            for (const Face &f : s.Faces()) {
+                Shape3d flat = PlanarFill(f.Loops(), "px3");
+                flat.SetFaceProps(0, f.Props());
+                shape.Add(std::move(flat));
+            }
+        return Part3d(std::move(shape), "");
+    }
+
+    // an argument for the own kernel: px3.Part's body; netgen's face and curves as the views of them, its other shapes as a
+    // part; lists, tuples and selections item by item; anything else as it is
+    py::object Given(const py::object &x) {
+        if (py::hasattr(x, "_shape3"))
+            return x.attr("_shape3");
+        if (py::isinstance<Part3d>(x) || py::isinstance<PartView<Kind3d::Solid>>(x) || py::isinstance<PartView<Kind3d::Face>>(x) || py::isinstance<EdgeRef>(x) ||
+            py::isinstance<PartView<Kind3d::Vertex>>(x))
+            return x;
+        Shape3d shape;
+        if (occHooks->shape3d(x, shape)) {
+            const bool isFace = shape.Solids().empty() && shape.Faces().size() == 1, isCurve = shape.Faces().empty() && !shape.Edges().empty();
+            const bool isPoint = shape.Edges().empty() && shape.Vertices().size() == 1;
+            if (isPoint)
+                return Tuple3(shape.Vertices()[0].point);
+            const py::object part = py::cast(Part3d(std::move(shape), ""));
+            const py::list views = isFace ? AllViews<Kind3d::Face>(part) : isCurve ? AllViews<Kind3d::Edge>(part) : py::list();
+            return py::len(views) == 1 ? py::object(views[0]) : isCurve ? py::object(views) : part;
+        }
+        const bool isTuple = py::isinstance<py::tuple>(x);
+        if (!isTuple && !py::isinstance<py::list>(x) && !py::hasattr(x, "_items"))
+            return x;
+        py::list out;
+        for (const py::handle item : x)
+            out.append(Given(py::reinterpret_borrow<py::object>(item)));
+        return isTuple ? py::object(py::tuple(out)) : py::object(out);
+    }
+
     // a section as (edges, the points its spline runs through between its ends)
     bool IsCutChain(const py::handle &x) {
         return py::isinstance<py::tuple>(x) && py::len(x) == 2 && IsChain(x[py::int_(0)]) && py::isinstance<py::list>(x[py::int_(1)]);
@@ -100,11 +157,38 @@ namespace {
         return x.cast<std::vector<EdgeRef>>();
     }
 
-    // each edge's curve as NURBS in its own direction; a single spline in one piece between the points cutAt (its through
+    // the curves in the order they meet, by their shared end points, in the first one's direction, each turned where it runs
+    // the other way; none where they make no single chain
+    std::optional<std::vector<Curve<double, Vector3>>> EndToEnd(std::vector<Curve<double, Vector3>> cs) {
+        std::vector<Curve<double, Vector3>> ahead{std::move(cs.front())}, before;
+        std::vector<bool> isUsed(cs.size(), false);
+        isUsed[0] = true;
+        const auto next = [&](const Vector3 &end, bool isAhead) -> std::optional<Curve<double, Vector3>> {
+            for (const bool isTurned : {false, true})
+                for (size_t k = 0; k < cs.size(); ++k)
+                    if (!isUsed[k] && (isAhead != isTurned ? cs[k].poles.front() : cs[k].poles.back()) == end) {
+                        isUsed[k] = true;
+                        return isTurned ? cs[k].Reversed() : std::move(cs[k]);
+                    }
+            return std::nullopt;
+        };
+        while (std::optional<Curve<double, Vector3>> c = next(ahead.back().poles.back(), true))
+            ahead.push_back(*std::move(c));
+        while (std::optional<Curve<double, Vector3>> c = next((before.empty() ? ahead.front() : before.back()).poles.front(), false))
+            before.push_back(*std::move(c));
+        if (ahead.size() + before.size() != cs.size())
+            return std::nullopt;
+        std::reverse(before.begin(), before.end());
+        before.insert(before.end(), std::make_move_iterator(ahead.begin()), std::make_move_iterator(ahead.end()));
+        return before;
+    }
+
+    // each edge's curve as NURBS in its own direction, the edges in any order; a single spline in one piece between the points cutAt (its through
     // points), so a guide may cross a section there; the pieces end at those points exactly; the edges meet end to end
     std::vector<Curve<double, Vector3>> ChainCurves(const py::handle &x, const std::vector<Vector3> &cutAt, const std::string &call) {
         const std::vector<EdgeRef> chain = ChainOf(x);
         std::vector<Curve<double, Vector3>> cs;
+        std::vector<size_t> of;
         for (size_t k = 0; k < chain.size(); ++k) {
             const Shape3d &s = chain[k].Body().Shape();
             const Edge3d &e = s.Edges()[chain[k].i];
@@ -124,11 +208,15 @@ namespace {
                 cs.push_back(*c);
             else
                 NotOwnYet("px3." + call + " along a part curve on a fillet's surface");
-            if (k > 0 && !(cs[k].poles.front() == cs[k - 1].poles.back()))
-                throw py::value_error(call + ": " + chain[k].Body().IdAt(Kind3d::Edge, chain[k].i) + " does not start where " +
-                                      chain[k - 1].Body().IdAt(Kind3d::Edge, chain[k - 1].i) + " ends; give the curves end to end in order");
+            of.resize(cs.size(), k);
         }
-        return cs;
+        if (std::optional<std::vector<Curve<double, Vector3>>> ordered = EndToEnd(cs))
+            return *std::move(ordered);
+        size_t k = 1;
+        while (cs[k].poles.front() == cs[k - 1].poles.back())
+            ++k;
+        throw py::value_error(call + ": " + chain[of[k]].Body().IdAt(Kind3d::Edge, chain[of[k]].i) + " does not start where " +
+                              chain[of[k - 1]].Body().IdAt(Kind3d::Edge, chain[of[k - 1]].i) + " ends; the curves make no single chain end to end");
     }
 
     // a guide's through point q a knot of full multiplicity whose pole is q, as `Ruling::Crossings` reads a guide's own
@@ -188,6 +276,8 @@ namespace {
 
     // planex Faces (their outer loop on their plane; isSolid set), Wires on their plane, part curves in a plane, points (x, y, z)
     // isSolid: asked for (closed curves then bound faces, turned as a face's loop) or, on return, given by a face among the sections
+    std::vector<Face> ProfileFaces(const py::object &x, const std::string &call);
+
     std::vector<LoftSection> LoftSectionsArg(const py::list &sections, bool &isSolid) {
         std::vector<LoftSection> given;
         const auto curve = [&, isAsked = isSolid](Wire w) {
@@ -200,9 +290,18 @@ namespace {
             loop.SetAxes(axes);
             return loop;
         };
-        for (const py::handle &x : sections) {
-            if (IsA<Face>(x)) {
-                const Face f = x.cast<Face>();
+        const auto isFlat = [](const py::handle &x) {
+            return IsA<Face>(x) || IsA<Shape>(x) || py::isinstance<PartView<Kind3d::Face>>(x) ||
+                   (py::isinstance<Part3d>(x) && x.cast<const Part3d &>().Count(Kind3d::Face) > 0);
+        };
+        for (const py::handle &section : py::list(Given(sections))) {
+            const bool isCurve = py::isinstance<Part3d>(section) && section.cast<const Part3d &>().Count(Kind3d::Face) == 0;
+            const py::object x = isCurve ? py::object(AllViews<Kind3d::Edge>(py::reinterpret_borrow<py::object>(section))) : py::reinterpret_borrow<py::object>(section);
+            if (isFlat(x)) {
+                const std::vector<Face> faces = ProfileFaces(x, "MultiSections");
+                if (faces.size() != 1)
+                    throw py::value_error("MultiSections: section " + std::to_string(given.size() + 1) + " has " + std::to_string(faces.size()) + " faces; give one");
+                const Face &f = faces[0];
                 if (f.Loops().size() != 1)
                     throw py::value_error("MultiSections: a section with holes is not built yet on px3's own kernel");
                 Wire w = f.Loops()[0];
@@ -255,6 +354,23 @@ namespace {
         return out;
     }
 
+    // a blend's or a fill's piece as `Given`; (edges, continuity): the face each edge bounds in its own part, one each
+    py::tuple PieceGiven(const py::handle &x, const std::string &call) {
+        const py::tuple piece = Given(py::reinterpret_borrow<py::object>(x));
+        if (piece.size() != 2 || !py::isinstance<sketch::Kind>(piece[1]))
+            return piece;
+        if (!IsChain(piece[0]))
+            throw py::value_error(call + ": a continuity without a face needs edges of a px3.Shape that bound one face each; give the face: (curve, face, continuity)");
+        py::list faces;
+        for (const EdgeRef &e : ChainOf(piece[0])) {
+            const std::vector<uint32_t> held = e.Body().Around(Kind3d::Edge, e.i);
+            if (held.size() != 1)
+                throw py::value_error(call + ": Edge." + std::to_string(e.i + 1) + " bounds " + std::to_string(held.size()) + " faces; give the face: (edge, face, continuity)");
+            faces.append(py::cast(PartView<Kind3d::Face>{e.body, held.front()}));
+        }
+        return py::make_tuple(piece[0], faces, piece[1]);
+    }
+
     // trim=True: the shape of the piece's face and the face's index in it
     std::pair<Shape3d, uint32_t> TrimSupportArg(const py::tuple &piece, const std::string &call) {
         if (piece.size() < 2)
@@ -266,29 +382,6 @@ namespace {
         return {piece[1][py::int_(0)].cast<Shape3d>(), piece[1][py::int_(1)].cast<uint32_t>()};
     }
 
-    // a part's edge (line, arc, circle or own spline), or a list of them end to end, as pieces of a curve in space
-    Chain3 SpaceChainArg(const py::handle &h, const std::string &call) {
-        Chain3 chain;
-        std::string last;
-        const auto add = [&](const PartView<Kind3d::Edge> &v) {
-            const Shape3d &s = v.Body().Shape();
-            const Edge3d &e = s.Edges()[v.i];
-            const std::optional<Curve<double, Vector3>> c = e.Nurbs(s.Vertices()[e.start].point, s.Vertices()[e.end].point);
-            if (!c)
-                throw py::value_error(call + ": a curve in space is built from a part's lines, arcs, circles and own splines; this edge is an imported spline");
-            if (!chain.pieces.empty() && !(c->poles.front() == chain.pieces.back().poles.back()))
-                throw py::value_error(call + ": " + v.Body().IdAt(Kind3d::Edge, v.i) + " does not start where " + last + " ends; give the curves end to end in order");
-            chain.pieces.push_back(*c);
-            last = v.Body().IdAt(Kind3d::Edge, v.i);
-        };
-        if (py::isinstance<PartView<Kind3d::Edge>>(h))
-            add(h.cast<const PartView<Kind3d::Edge> &>());
-        else
-            for (const py::handle &e : h)
-                add(e.cast<const PartView<Kind3d::Edge> &>());
-        return chain;
-    }
-
     // a curve (a planex Wire, or a part's spline edges: a curve in space), (curve, face) tangent to the face, or
     // (curve, face, continuity) px.Coincident, px.Tangent or px.Curvature
     BlendCurve BlendCurveArg(const py::tuple &piece, const std::string &call) {
@@ -298,7 +391,7 @@ namespace {
                                  py::repr(piece).cast<std::string>());
         BlendCurve side;
         if (isSpace)
-            side.curve = SpaceChainArg(piece[0], call);
+            side.curve = Chain3{ChainCurves(piece[0], {}, call)};
         else
             side.curve = piece[0].cast<Wire>();
         if (piece.size() == 1)
@@ -328,6 +421,15 @@ namespace {
 
     // surface=: a shape of one face, or (shape, face index)
     Shape3d FaceShape(const py::object &surface) {
+        if (py::isinstance<PartView<Kind3d::Face>>(surface)) {
+            const PartView<Kind3d::Face> &face = surface.cast<const PartView<Kind3d::Face> &>();
+            return ShellsOf(face.Body().Shape(), {face.i});
+        }
+        if (const std::optional<Part3d> part = PartGiven(surface)) {
+            if (part->Count(Kind3d::Face) != 1)
+                throw py::value_error("Face(surface=): the shape has " + std::to_string(part->Count(Kind3d::Face)) + " faces; give one face");
+            return part->Shape();
+        }
         if (!py::isinstance<py::tuple>(surface))
             return surface.cast<Shape3d>();
         const py::tuple t = surface.cast<py::tuple>();
@@ -363,7 +465,12 @@ namespace {
     // px3.Face on the own kernel: planex Wires on one plane (an outer loop and its holes) the plane's face; else the pieces
     // (planex Wires, or curves as (degree, knots, poles, weights)) in order around, four a Coons patch, others patches about
     // a centre; supports as (curve, shape, face index, order[, tension]); no surface= or through= curves yet
-    Shape3d FillOf(const py::list &boundary, const py::object &surface, const py::list &points, const py::list &curves, OptDouble tol) {
+    Shape3d FillOf(const py::list &boundaryGiven, const py::object &surfaceGiven, const py::list &points, const py::list &curvesGiven, OptDouble tol) {
+        py::list boundary;
+        for (const py::handle &x : boundaryGiven)
+            boundary.append(py::isinstance<py::tuple>(x) && py::len(x) == 2 ? py::object(PieceGiven(x, "Face")) : Given(py::reinterpret_borrow<py::object>(x)));
+        const py::list curves = Given(curvesGiven);
+        const py::object surface = Given(surfaceGiven);
         if (tol)
             SizeArg(*tol, "tol", "Face");
         if (points.size() > 1)
@@ -450,7 +557,6 @@ namespace {
         return py::make_tuple(Tuple3(b.lo), Tuple3(b.hi));
     }
 
-    // the keys of px3's Measure on OCC; a plane's section values (Ih, Iv, ...) not yet
     py::dict MeasuredDict(const Measured3d &m) {
         py::dict d;
         d["type"] = m.type;
@@ -485,22 +591,48 @@ namespace {
         return d;
     }
 
+    // a flat face with its second moments in its sketch axes, read off the tensor about its centre
+    py::dict FaceMeasuredDict(const Part3d &part, uint32_t face) {
+        const Measured3d m = part.MeasureAt(Kind3d::Face, face);
+        py::dict d = MeasuredDict(m);
+        const std::optional<Axis> plane = part.PlaneAt(face);
+        if (!plane)
+            return d;
+        const AxisSystem at = AxesThrough(plane->origin, plane->direction, std::nullopt, std::nullopt);
+        const auto about = [&](const Vector3 &a, const Vector3 &b) {
+            const std::array<double, 3> x{a.x, a.y, a.z}, y{b.x, b.y, b.z};
+            double sum = 0.0;
+            for (size_t i = 0; i < 3; ++i)
+                for (size_t j = 0; j < 3; ++j)
+                    sum += x[i] * m.inertia[i][j] * y[j];
+            return sum;
+        };
+        MassProps p;
+        p.jvv = about(at.XDirection(), at.XDirection());
+        p.juu = about(at.YDirection(), at.YDirection());
+        p.juv = -about(at.XDirection(), at.YDirection());
+        AddSection(d, SectionOf(p));
+        return d;
+    }
+
     // px3's Booleans and Compound on own parts, a px3.Part by its body; a part with faces and no solid only in a Unify of such parts (a Compound
     // takes any)
     Part3d CombinedArg(Combination how, const py::object &parts, const py::object &id, const std::string &scope, const char *call) {
         std::vector<Part3d> all;
         for (py::handle h : parts) {
-            if (py::hasattr(h, "_shape3"))
-                h = h.attr("_shape3");
-            if (!py::isinstance<Part3d>(h))
-                NotOwnYet(std::string("px3.") + call + " of anything but px3 parts");
-            const Part3d &p = h.cast<const Part3d &>();
-            all.push_back(p);
+            std::optional<Part3d> p = PartGiven(h);
+            if (!p)
+                throw py::type_error(std::string(call) + ": " + py::repr(h).cast<std::string>() + " is no px3 part, planex Face or Shape, or netgen shape");
+            all.push_back(*std::move(p));
         }
         const bool isSolid = std::ranges::any_of(all, [](const Part3d &p) { return p.Count(Kind3d::Solid) > 0; });
         for (const Part3d &p : all)
-            if (how != Combination::Compound && (how != Combination::Unify || isSolid) && p.Count(Kind3d::Solid) == 0 && p.Count(Kind3d::Face) > 0)
-                NotOwnYet(std::string("px3.") + call + " of a part without a solid");
+            if (how == Combination::Unify && isSolid && p.Count(Kind3d::Solid) == 0 && p.Count(Kind3d::Face) > 0)
+                NotOwnYet(std::string("px3.") + call + " of a solid and a part without one");
+        if (how == Combination::Subtract && all.size() > 1 && all[0].Count(Kind3d::Solid) > 0)
+            for (size_t k = 1; k < all.size(); ++k)
+                if (all[k].Count(Kind3d::Solid) == 0 && all[k].Count(Kind3d::Face) > 0)
+                    throw py::value_error(std::string(call) + ": part " + std::to_string(k + 1) + " is a surface, which takes nothing away from a solid; Split cuts along it");
         std::string s = scope;
         if (s.empty() && id.is_none())
             s = NextId(call);
@@ -588,14 +720,8 @@ namespace {
             CheckUserId(given);
             copy.SetId(given);
         }
+        copy.Id();
         return copy;
-    }
-
-    // px3's words and messages on OCC (binding_px3.cpp Point3Arg, DirectionArg, TranslationArgs)
-    Vector3 PointArg(const py::handle &h, const std::string &call) {
-        if (h.is_none())
-            throw py::type_error(call + ": expected a 3d point or direction, e.g. (x, y, z)");
-        return *XYZArg(h, call);
     }
 
     template <class Move>
@@ -624,20 +750,7 @@ namespace {
          }, "id: str\n\nThe full id: the part's id, then the id given where it was made (Shape.1.Box.1.Face.6); set it to give "
             "the element an id of its own in its part.")
             .def_property_readonly("_local", [](const V &v) { return v.Body().IdAt(K, v.i); })
-            .def_property_readonly("_reference", [](const V &v) -> py::object {
-                if constexpr (K == Kind3d::Face)
-                    if (const std::optional<Axis> plane = v.Body().PlaneAt(v.i)) {
-                        py::dict out;
-                        out["primitive"] = "plane";
-                        out["point"] = Tuple3(plane->origin);
-                        out["direction"] = Tuple3(plane->direction);
-                        out["radius"] = 0.0;
-                        out["half_angle"] = 0.0;
-                        out["convex"] = true;
-                        return out;
-                    }
-                NotOwnYet("an element's reference for assemblies and sketches, but a planar face's");
-            })
+            .def_property_readonly("_reference", [](const V &v) { return ReferenceDict(ReferenceOf(v.Body(), K, v.i)); })
             .def_property_readonly("_axes", [](const V &v) {
                 if constexpr (K == Kind3d::Face)
                     if (const std::optional<Axis> plane = v.Body().PlaneAt(v.i))
@@ -645,6 +758,21 @@ namespace {
                 throw py::value_error(v.body->Id() + "." + v.Body().IdAt(K, v.i) + " is no planar face: a sketch goes on a plane or a planar face");
             })
             .def_property_readonly("_body", [](const V &v) { return BodyOf(v); })
+            .def("_Copy", [](const V &v, const py::object &id) {
+                const Shape3d &s = v.Body().Shape();
+                Shape3d alone;
+                if constexpr (K == Kind3d::Solid)
+                    alone = SolidsOf(s, {v.i}, "Copy");
+                else if constexpr (K == Kind3d::Face)
+                    alone = ShellsOf(s, {v.i});
+                else if constexpr (K == Kind3d::Edge)
+                    alone = CurvesOf(s, {v.i});
+                else {
+                    alone = PointShape(s.Vertices()[v.i].point);
+                    alone.SetVertexProps(0, s.Vertices()[v.i].props);
+                }
+                return NamedCopy(Part3d(std::move(alone), ""), id);
+            }, py::arg("id") = py::none())
             .def_property_readonly("_index", [](const V &v) {
                 v.Body();
                 return v.i;
@@ -726,7 +854,8 @@ namespace {
 
     // the faces of a planex Face, Shape, Sketch or QuickSketch, or of flat px3 faces (a part, a face or a selection of
     // faces of one part), as px3's profile
-    std::vector<Face> ProfileFaces(const py::object &profile, const std::string &call) {
+    std::vector<Face> ProfileFaces(const py::object &x, const std::string &call) {
+        const py::object profile = Given(x);
         py::object given = profile;
         if (!IsA<Face>(profile) && !IsA<Shape>(profile)) {
             if (py::isinstance<Part3d>(profile)) {
@@ -812,13 +941,9 @@ namespace {
     // px3's cutter: a plane or a flat face cuts along its whole plane (a square over the part's reach, as px3 on OCC); a
     // curved face, a surface or a solid part cuts with its faces; curves not yet (they need their pictures by knowing)
     Shape3d CutterArg(const Part3d &part, const py::object &cutter, const std::string &call) {
-        py::object one = cutter;
-        if ((py::isinstance<py::list>(cutter) || py::isinstance<py::tuple>(cutter)) && py::len(cutter) == 1)
-            one = cutter[py::int_(0)];
-        else if (py::hasattr(cutter, "_items") && py::len(cutter.attr("_items")) == 1)
-            one = cutter.attr("_items")[py::int_(0)];
-        if (py::hasattr(one, "_shape3"))
-            one = one.attr("_shape3");
+        const py::object given = Given(cutter);
+        const bool isListOfOne = (py::isinstance<py::list>(given) || py::isinstance<py::tuple>(given)) && py::len(given) == 1;
+        const py::object one = isListOfOne ? py::object(given[py::int_(0)]) : given;
         std::optional<AxisSystem> plane;
         if (py::isinstance<PartView<Kind3d::Face>>(one)) {
             const PartView<Kind3d::Face> &v = one.cast<const PartView<Kind3d::Face> &>();
@@ -831,18 +956,57 @@ namespace {
         } else if (py::isinstance<Part3d>(one)) {
             const Part3d &p = one.cast<const Part3d &>();
             if (p.Count(Kind3d::Face) == 0)
-                NotOwnYet("px3." + call + " by curves");
+                throw py::value_error(call + "(cutter): the cutter is empty");
             return p.Shape();
-        } else if (py::isinstance<PartView<Kind3d::Edge>>(one) || py::isinstance<PartView<Kind3d::Vertex>>(one) || IsA<Wire>(one) ||
-                   py::hasattr(one, "ToOCCWire"))
-            NotOwnYet("px3." + call + " by curves");
-        else
+        } else
             plane = AxesArg(one, call + "(cutter)");
         BBox3 box;
         for (const Face3d &f : part.Shape().Faces())
             box.Grow(f.Box());
         const Vector3 middle = (box.lo + box.hi) * 0.5, onPlane = middle - plane->Normal() * Dot(middle - plane->Origin(), plane->Normal());
         return PlaneSheet(AxisSystem(onPlane, plane->Normal(), plane->XDirection()), 2.0 * Norm(box.hi - box.lo));
+    }
+
+    // the curves of a cutter that has no faces: a part of curves, edges of one, planex wires, edges or sketches; none for another cutter
+    std::optional<Shape3d> CurvesArg(const py::object &cutter) {
+        const py::object given = Given(cutter);
+        if (py::isinstance<Part3d>(given)) {
+            const Part3d &p = given.cast<const Part3d &>();
+            return p.Count(Kind3d::Face) == 0 && p.Count(Kind3d::Edge) > 0 ? std::optional(p.Shape()) : std::nullopt;
+        }
+        py::list items;
+        if (py::isinstance<py::list>(given) || py::isinstance<py::tuple>(given))
+            items = py::list(given);
+        else
+            items.append(given);
+        Shape3d out;
+        for (const py::handle item : items) {
+            if (py::isinstance<PartView<Kind3d::Edge>>(item)) {
+                const PartView<Kind3d::Edge> &v = item.cast<const PartView<Kind3d::Edge> &>();
+                out.Add(CurvesOf(v.Body().Shape(), {v.i}));
+                continue;
+            }
+            const py::object one = py::reinterpret_borrow<py::object>(item);
+            if (IsA<Wire>(one))
+                out.Add(CurvesInPlane(one.cast<const Wire &>()));
+            else if (py::hasattr(one, "ToOCCWire") && py::hasattr(one, "Wires"))
+                for (const py::handle w : one.attr("Wires")())
+                    out.Add(CurvesInPlane(w.cast<const Wire &>()));
+            else
+                return std::nullopt;
+        }
+        return out.Edges().empty() ? std::nullopt : std::optional(std::move(out));
+    }
+
+    CurveImprint ImprintArg(const Part3d &part, const Shape3d &curves, const std::string &call) {
+        CurveImprint out;
+        {
+            py::gil_scoped_release release;
+            out = ImprintedAlong(part.Shape(), curves, call);
+        }
+        for (const uint32_t k : out.missed)
+            Warning() << call << ": the curve " << curves.EdgeText(k) << " lies on no face of the part over its whole length";
+        return out;
     }
 
     TrimRule3d TrimRuleArg(const py::object &keepClosest, const py::object &removeClosest, bool largest, bool smallest, bool left, bool right) {
@@ -1016,9 +1180,11 @@ namespace {
     }
 
     // px3.Sweep's options as px3 on OCC checks them; on the own kernel the spine a planex Wire
-    SweepSpine SweepSpineArg(const py::object &spine, const py::object &direction, const py::object &surface, bool fixed, const py::object &angle, bool moveToPath,
-                             const py::object &guides, const py::object &corners, const std::string &call) {
+    SweepSpine SweepSpineArg(const py::object &spineGiven, const py::object &direction, const py::object &surfaceGiven, bool fixed, const py::object &angle,
+                             bool moveToPath, const py::object &guidesGiven, const py::object &corners, const std::string &call) {
         SweepTurn turn;
+        const py::object spine = Given(spineGiven), guides = Given(guidesGiven), faces = Given(surfaceGiven);
+        const py::object surface = py::isinstance<py::list>(faces) && py::len(faces) == 1 ? py::object(faces[py::int_(0)]) : faces;
         if (!direction.is_none()) {
             turn.binormal = XYZArg(direction, call + "(direction=)");
             if (turn.binormal->x == 0.0 && turn.binormal->y == 0.0 && turn.binormal->z == 0.0)
@@ -1174,6 +1340,33 @@ namespace {
         return given;
     }
 
+    struct OwnPrimitives {
+        using Axes = AxisSystem;
+
+        static Axes At(const AxisSystem &frame, const Vector3 &p) { return AxisSystem(InSpace(frame, p), frame.Normal(), frame.XDirection()); }
+        // the x direction the frame's h laid across the axis, its v where h runs along it
+        static Axes Between(const AxisSystem &frame, const Vector3 &a, const Vector3 &b) {
+            const Vector3 from = InSpace(frame, a), along = Normalized(InSpace(frame, b) - from);
+            return AxisSystem(from, along, InPlane(along, frame.XDirection()) ? frame.XDirection() : frame.YDirection());
+        }
+        static Part3d Part(const Shape3d &solid, const py::object &id, const char *kind) {
+            Part3d made(solid, ScopeArg(id, kind));
+            made.Id();
+            return made;
+        }
+
+        static Shape3d Box(const Axes &a, double l, double w, double h) { return BoxSolid(a, l, w, h); }
+        static Shape3d Cylinder(const Axes &a, double r, double h, double degrees) { return CylinderSolid(a, r, h, degrees); }
+        static Shape3d Cone(const Axes &a, double r1, double r2, double h, double degrees) { return ConeSolid(a, r1, r2, h, degrees); }
+        static Shape3d Sphere(const Axes &a, double r, double degrees) { return SphereSolid(a, r, degrees); }
+        static Shape3d Torus(const Axes &a, double r1, double r2, double degrees) { return TorusSolid(a, r1, r2, degrees); }
+        static Shape3d Wedge(const Axes &a, double l, double w, double h, double top) { return WedgeSolid(a, l, w, h, top); }
+        static Shape3d Ellipsoid(const Axes &, double, double, double) { NotOwnYet("px3.Ellipsoid"); }
+
+    private:
+        static Vector3 InSpace(const AxisSystem &frame, const Vector3 &p) { return frame.ToXYZ({p.x, p.y}) + frame.Normal() * p.z; }
+    };
+
     // the curves' ends at one point one vertex, with tol those within it of each other moved onto one
     Part3d EndsJoinedPart(const Part3d &side, OptDouble tol, const std::string &scope, const std::string &call) {
         Shape3d out;
@@ -1191,7 +1384,8 @@ namespace {
                     Shape3d (*pick)(const Shape3d &, const std::vector<uint32_t> &)) {
         std::vector<Part3d *> bodies;
         std::vector<std::vector<uint32_t>> picked;
-        for (const py::handle h : items) {
+        const py::object given = Given(items);
+        for (const py::handle h : py::isinstance<PartView<K>>(given) ? py::object(py::make_tuple(given)) : given) {
             if (!py::isinstance<PartView<K>>(h))
                 throw py::type_error(std::string(call) + ": an item is no " + PartView<K>::word + " of a px3 part");
             const PartView<K> &v = h.cast<const PartView<K> &>();
@@ -1230,7 +1424,10 @@ namespace {
 
     // px3's wires of a surface's profile (solid=False): a planex Wire, a sketch's wires, or a px3 part of flat curves (px3
     // on OCC reads it as px.FromOCC does)
-    std::vector<Wire> ProfileWires(const py::object &profile, const std::string &call) {
+    std::vector<Wire> ProfileWires(const py::object &x, const std::string &call) {
+        const py::object profile = Given(x);
+        if (IsChain(profile))
+            return {PlanarWireOf(profile, {}, call)};
         if (IsA<Wire>(profile))
             return {profile.cast<Wire>()};
         if (py::hasattr(profile, "_axes") && py::hasattr(profile, "Wires")) {
@@ -1250,7 +1447,7 @@ namespace {
     // what px3.Part.Intersection meets: the body, a shape, faces (their shells) or edges (their curves) of one part; none
     // for a plane
     std::optional<Shape3d> SectionOperand(const py::object &x) {
-        const py::object given = py::hasattr(x, "_shape3") ? py::object(x.attr("_shape3")) : x;
+        const py::object given = Given(x);
         if (py::isinstance<Part3d>(given))
             return given.cast<const Part3d &>().Shape();
         const py::object items = py::isinstance<PartView<Kind3d::Face>>(given) || py::isinstance<PartView<Kind3d::Edge>>(given) ? py::object(py::make_tuple(given)) : given;
@@ -1719,6 +1916,40 @@ namespace {
         }, py::arg("point"), py::arg("dir"), py::arg("target"));
     }
 
+
+    // a part is numbered when a call makes it, not at the first look at its id
+    inline void Counted(Part3d &p) { p.Id(); }
+    inline void Counted(std::vector<Part3d> &parts) {
+        for (Part3d &p : parts)
+            p.Id();
+    }
+
+    // the module's functions; those that give a part give it numbered
+    struct Calls {
+        py::module_ &of;
+
+        template <class F, class... Extra>
+        void def(const char *name, F f, const Extra &...extra) {
+            if constexpr (std::is_class_v<F>)
+                Def(name, f, &F::operator(), extra...);
+            else
+                of.def(name, f, extra...);
+        }
+
+    private:
+        template <class F, class R, class... A, class... Extra>
+        void Def(const char *name, F f, R (F::*)(A...) const, const Extra &...extra) {
+            if constexpr (std::is_same_v<R, Part3d> || std::is_same_v<R, std::vector<Part3d>>)
+                of.def(name, [f](A... a) -> R {
+                    R made = f(std::forward<A>(a)...);
+                    Counted(made);
+                    return made;
+                }, extra...);
+            else
+                of.def(name, f, extra...);
+        }
+    };
+
 }
 
 // px3's part and its views on the own kernel, beside the OCC-based ones (planex._planex._px3) until px3's calls move here
@@ -1726,8 +1957,9 @@ void BindPx3Own(py::module_ &core) {
     py::options options;
     options.disable_function_signatures();
     py::class_<Shape3d>(core, "_Shape3d").def(py::init<>());
-    py::module_ m = core.def_submodule("_px3own", "px3's parts on planex's own kernel");
-    py::class_<Part3d> part(m, "Shape",
+    py::module_ own = core.def_submodule("_px3own", "px3's parts on planex's own kernel");
+    Calls m{own};
+    py::class_<Part3d> part(own, "Shape",
                             "A 3D part on planex's own kernel: a solid, several solids or a shell.\n\n"
                             "Its solids, faces, edges and vertices are views that know the part (part.faces, part.edges, "
                             "part.vertices); a name set on one is the part's. ToOCCShape() hands it to netgen.");
@@ -1738,6 +1970,7 @@ void BindPx3Own(py::module_ &core) {
 
     m.def("_Part", [](const Shape3d &shape, const std::string &scope) { return Part3d(shape, scope); }, py::arg("shape"), py::arg("scope"),
           "_Part(shape: _Shape3d, scope: str) -> Shape\n\ntest hook: the own shape as px3's part, numbered under scope");
+    BindPrimitives<OwnPrimitives>(own);
     m.def("_Unify", [](const py::object &parts, bool, const py::object &id, const std::string &scope) {
         return CombinedArg(Combination::Unify, parts, id, scope, "Unify");
     }, py::arg("parts"), py::arg("multithreaded"), py::arg("id") = py::none(), py::arg("scope") = "");
@@ -1749,18 +1982,18 @@ void BindPx3Own(py::module_ &core) {
           py::arg("parts"), py::arg("multithreaded"), py::arg("id") = py::none());
     // surfaces sewn where their borders meet exactly: the own Unify of parts without solids (each edge of two parts with
     // the same ends and course one edge); curves joined where their ends meet exactly
-    m.def("_Join", [](const py::object &parts, OptDouble tol, const py::object &id) {
+    m.def("_Join", [](const py::object &given, OptDouble tol, const py::object &id) {
         CheckJoinTol(tol, "px3.Join");
         size_t curves = 0, surfaces = 0;
-        for (py::handle h : parts) {
-            if (py::hasattr(h, "_shape3"))
-                h = h.attr("_shape3");
-            if (!py::isinstance<Part3d>(h))
-                continue;
-            const Part3d &p = h.cast<const Part3d &>();
-            if (p.Count(Kind3d::Solid) > 0)
+        py::list parts;
+        for (const py::handle h : given) {
+            std::optional<Part3d> p = PartGiven(h);
+            if (!p)
+                throw py::type_error("Join: " + py::repr(h).cast<std::string>() + " is no px3 part, planex Face or Shape, or netgen shape");
+            if (p->Count(Kind3d::Solid) > 0)
                 throw std::invalid_argument("px3.Join: joins surfaces and curves; a part is a solid (combine solids with px3.Unify or px3.Glue)");
-            ++(p.Count(Kind3d::Face) == 0 ? curves : surfaces);
+            ++(p->Count(Kind3d::Face) == 0 ? curves : surfaces);
+            parts.append(py::cast(*std::move(p)));
         }
         if (curves > 0 && surfaces > 0)
             throw std::invalid_argument("px3.Join: the parts are surfaces and curves mixed; join surfaces and curves apart");
@@ -1900,6 +2133,19 @@ void BindPx3Own(py::module_ &core) {
             all.Add(std::move(s));
         return Part3d(std::move(all), ScopeArg(id, "Revolve"));
     }, py::arg("profile"), py::arg("point"), py::arg("dir"), py::arg("angle"), py::arg("angle2"), py::arg("id"));
+    // a flat face or chain of curves of a part or of netgen's as a planex Face or Wire on its plane, anything else as it is
+    m.def("_Profile", [](const py::object &profile, const std::string &call) -> py::object {
+        const py::object given = Given(profile);
+        if (IsChain(given))
+            return py::cast(PlanarWireOf(given, {}, call));
+        const bool isPart = py::isinstance<Part3d>(given), isFlat = isPart && given.cast<const Part3d &>().Count(Kind3d::Solid) == 0;
+        if (isFlat && given.cast<const Part3d &>().Count(Kind3d::Face) == 0)
+            return py::cast(PlanarWireOf(AllViews<Kind3d::Edge>(given), {}, call));
+        if (!isFlat && !py::isinstance<PartView<Kind3d::Face>>(given))
+            return given;
+        const std::vector<Face> faces = ProfileFaces(given, call);
+        return faces.size() == 1 ? py::cast(faces[0]) : given;
+    }, py::arg("profile"), py::arg("call"));
     // the profile as planex wires (a Wire, or a Sketch's or QuickSketch's Wires()), not px3occ's OCC wires
     m.def("_RevolvedSurface", [](const py::object &profile, const py::object &point, const py::object &dir, double angle, double angle2, const py::object &id) {
         CheckRevolution(angle, angle2, "Revolve");
@@ -1992,8 +2238,9 @@ void BindPx3Own(py::module_ &core) {
     // px3.MultiSections on the own kernel through planex Faces (without holes; a solid) or Wires (a surface) and points
     // (x, y, z) first or last, ruled or smooth, a spine and guides as planex Wires; px3occ's arguments, the rest not on
     // the own kernel yet; starts= re-seams a closed section at a point, reverse= runs it the other way (both exact)
-    m.def("_MultiSections", [](const py::list &sections, const py::list &starts, const py::list &reverse, bool ruled, const std::string &kind, const py::object &spine,
-                               const py::object &guides, const py::object &id, bool solid) {
+    m.def("_MultiSections", [](const py::list &sections, const py::list &starts, const py::list &reverse, bool ruled, const std::string &kind,
+                               const py::object &spineGiven, const py::object &guidesGiven, const py::object &id, bool solid) {
+        const py::object spine = Given(spineGiven), guides = Given(guidesGiven);
         if (!spine.is_none() && !IsChain(spine) && !IsA<Wire>(spine))
             NotOwnYet("px3.MultiSections with a spine other than a planex Wire or a part curve");
         std::vector<Curve<double, Vector3>> curves;
@@ -2034,8 +2281,9 @@ void BindPx3Own(py::module_ &core) {
     }, py::arg("sections"), py::arg("starts"), py::arg("reverse"), py::arg("ruled"), py::arg("kind"), py::arg("spine"), py::arg("guides"), py::arg("id"), py::arg("solid") = false);
     // px3.Blend on the own kernel between two planex Wires on their planes, each a piece (wire, face, continuity); the surface
     // exact on its data (a loft with the 2D Connect's speeds); trim= cuts the support along the curve; borders= not built yet
-    m.def("_Blend", [](const py::tuple &first, const py::tuple &second, const py::object &tensions, const py::object &trim, const py::object &borders,
+    m.def("_Blend", [](const py::tuple &firstGiven, const py::tuple &secondGiven, const py::object &tensions, const py::object &trim, const py::object &borders,
                        const std::string &kind, const py::object &starts, const py::object &reverse, OptDouble tol, const py::object &id, OptDouble miss) {
+        const py::tuple first = PieceGiven(firstGiven, "Blend(first)"), second = PieceGiven(secondGiven, "Blend(second)");
         std::array<BlendCurve, 2> sides{BlendCurveArg(first, "Blend(first)"), BlendCurveArg(second, "Blend(second)")};
         const std::array<py::object, 2> t = PerSide(tensions, IsNumber(tensions), "Blend(tensions=)");
         const std::array<py::object, 2> cut = PerSide(trim, py::isinstance<py::bool_>(trim), "Blend(trim=)");
@@ -2278,6 +2526,21 @@ void BindPx3Own(py::module_ &core) {
         }
         return py::make_tuple(part.Featured(std::move(out.shape), {}, scope, true), out.edges, out.faces);
     }, py::arg("part"), py::arg("faces"), py::arg("id"));
+    m.def("_RemoveFaces", [](const Part3d &part, const py::object &faces, const py::object &keep, const py::object &id) {
+        if (part.Count(Kind3d::Solid) == 0)
+            throw py::value_error("RemoveFaces: the part has no solid; removing faces heals a solid");
+        const std::vector<uint32_t> removed = FacesOf(part, faces, "RemoveFaces"), kept = FacesOf(part, keep, "RemoveFaces(keep=)");
+        for (uint32_t k : kept)
+            if (std::find(removed.begin(), removed.end(), k) != removed.end())
+                throw py::value_error("RemoveFaces: " + part.IdAt(Kind3d::Face, k) + " is both to remove and to keep");
+        const std::string scope = ScopeArg(id, "RemoveFaces");
+        Shape3d out;
+        {
+            py::gil_scoped_release release;
+            out = FacesRemoved(part.Shape(), removed, kept, "RemoveFaces");
+        }
+        return part.Featured(std::move(out), {}, scope, true);
+    }, py::arg("part"), py::arg("faces"), py::arg("keep"), py::arg("id"));
     m.def("_CloseSurface", [](const Part3d &surface, const py::object &id) {
         if (surface.Count(Kind3d::Solid) > 0)
             throw py::value_error("CloseSurface: the part is a solid already; close a surface");
@@ -2310,6 +2573,7 @@ void BindPx3Own(py::module_ &core) {
             const Measured3d m = s.Measure();
             return m.solids ? m.volume : m.faces ? m.area : m.length;
         }, "mass: float\n\nThe volume of its solids; without solids the area of its faces, without faces the length of its edges.")
+        .def_property_readonly("_changes", &Part3d::Changes)
         .def_property_readonly("center", [](const Part3d &s) { return Tuple3(s.Measure().center); },
                                "center: tuple[float, float, float]\n\nThe center of mass, as mass measures it.")
         .def_property_readonly("bounding_box", [](const Part3d &s) { return BoxTuple3(s.Measure().box); },
@@ -2319,12 +2583,12 @@ void BindPx3Own(py::module_ &core) {
         .def("_SetOwnId", [](Part3d &s, const std::string &id) { s.SetId(id); }, py::arg("id"))
         .def("_TranslatedInstance", [](const Part3d &s, const std::string &place, const py::object &d) {
             Part3d instance = s.Prefixed(place);
-            instance.Translate(PointArg(d, "LinearPattern"));
+            instance.Translate(Point3Arg(d, "LinearPattern"));
             return instance;
         }, py::arg("place"), py::arg("d"))
         .def("_RotatedInstance", [](const Part3d &s, const std::string &place, const py::object &point, const py::object &dir, double angle) {
             Part3d instance = s.Prefixed(place);
-            instance.Rotate(Axis{PointArg(point, "CircularPattern"), PointArg(dir, "CircularPattern")}, angle);
+            instance.Rotate(Axis{Point3Arg(point, "CircularPattern"), Point3Arg(dir, "CircularPattern")}, angle);
             return instance;
         }, py::arg("place"), py::arg("point"), py::arg("dir"), py::arg("angle"))
         .def("_SetId", [](Part3d &s, const std::string &id) {
@@ -2377,7 +2641,7 @@ void BindPx3Own(py::module_ &core) {
         if (a.size() == 3)
             p.Translate({a[0].cast<double>(), a[1].cast<double>(), a[2].cast<double>()});
         else if (a.size() == 1)
-            p.Translate(PointArg(a[0], "Translate"));
+            p.Translate(Point3Arg(a[0], "Translate"));
         else
             throw py::type_error("Translate: (dx, dy, dz) or dx, dy, dz");
     }, "Translate(d: tuple[float, float, float]) -> px3.Shape\nTranslate(dx: float, dy: float, dz: float) -> px3.Shape\n\n"
@@ -2387,7 +2651,7 @@ void BindPx3Own(py::module_ &core) {
     BindTransform(part, "Rotate", "Rotated", [](Part3d &p, const py::args &a) {
         if (a.size() != 3)
             throw py::type_error("Rotate: point, dir, angle");
-        const Vector3 point = PointArg(a[0], "Rotate(point)"), dir = PointArg(a[1], "Rotate(dir)");
+        const Vector3 point = Point3Arg(a[0], "Rotate(point)"), dir = Point3Arg(a[1], "Rotate(dir)");
         if (dir.x == 0.0 && dir.y == 0.0 && dir.z == 0.0)
             throw py::value_error("Rotate(dir): the direction is (0, 0, 0)");
         p.Rotate(Axis{point, dir}, a[2].cast<double>());
@@ -2397,7 +2661,7 @@ void BindPx3Own(py::module_ &core) {
        "    part.Rotate((0, 0, 0), (0, 0, 1), 90)");
     BindTransform(part, "Mirror", "Mirrored", [](Part3d &p, const py::args &a) {
         if (a.size() == 2) {
-            const Vector3 point = PointArg(a[0], "Mirror(point)"), normal = PointArg(a[1], "Mirror(normal)");
+            const Vector3 point = Point3Arg(a[0], "Mirror(point)"), normal = Point3Arg(a[1], "Mirror(normal)");
             if (normal.x == 0.0 && normal.y == 0.0 && normal.z == 0.0)
                 throw py::value_error("Mirror(normal): the direction is (0, 0, 0)");
             p.Mirror(AxesAlong(point, normal));
@@ -2427,7 +2691,7 @@ void BindPx3Own(py::module_ &core) {
         return factor;
     };
     part.def("Scale", [factorOf](const py::object &self, const py::object &point, double factor, bool maxh, bool minh) {
-        self.cast<Part3d &>().Scale(PointArg(point, "Scale(point)"), factorOf(factor), maxh, minh);
+        self.cast<Part3d &>().Scale(Point3Arg(point, "Scale(point)"), factorOf(factor), maxh, minh);
         return self;
     }, py::arg("point"), py::pos_only(), py::arg("factor"), py::arg("scale_maxh") = false, py::arg("scale_minh") = false,
              Doc("Scale(point: tuple[float, float, float], /, factor: float, scale_maxh: bool = False, scale_minh: bool = False) -> px3.Shape\n\n"
@@ -2442,7 +2706,7 @@ void BindPx3Own(py::module_ &core) {
                  "    part.Scale((0, 0, 0), 0.001, scale_maxh=True)"));
     part.def("Scaled", [factorOf](const Part3d &s, const py::object &point, double factor, bool maxh, bool minh, const py::object &id) {
         Part3d out = NamedCopy(s, id);
-        out.Scale(PointArg(point, "Scale(point)"), factorOf(factor), maxh, minh);
+        out.Scale(Point3Arg(point, "Scale(point)"), factorOf(factor), maxh, minh);
         return out;
     }, py::arg("point"), py::pos_only(), py::arg("factor"), py::arg("scale_maxh") = false, py::arg("scale_minh") = false,
              py::kw_only(), py::arg("id") = py::none(),
@@ -2476,13 +2740,13 @@ void BindPx3Own(py::module_ &core) {
         }, FieldDoc(field, " of its solids (netgen's material for a name), None if they differ or it has none; set on all."));
     });
 
-    py::class_<SolidView> solid = BindView<Kind3d::Solid>(m, "SolidView", [](auto bind) { SharedFields(bind); },
+    py::class_<SolidView> solid = BindView<Kind3d::Solid>(own, "SolidView", [](auto bind) { SharedFields(bind); },
                                                           "A solid of a part on planex's own kernel: its properties are the part's.");
     solid.def_property_readonly("_faces", [](const SolidView &v) { return ViewsOf<Kind3d::Face>(BodyOf(v), v.Body().Within(Kind3d::Face, Kind3d::Solid, v.i)); })
         .def_property_readonly("_edges", [](const SolidView &v) { return ViewsOf<Kind3d::Edge>(BodyOf(v), v.Body().Within(Kind3d::Edge, Kind3d::Solid, v.i)); })
         .def_property_readonly("_vertices",
                                [](const SolidView &v) { return ViewsOf<Kind3d::Vertex>(BodyOf(v), v.Body().Within(Kind3d::Vertex, Kind3d::Solid, v.i)); });
-    py::class_<FaceView> face = BindView<Kind3d::Face>(m, "FaceView", [](auto bind) { FaceFields(bind); },
+    py::class_<FaceView> face = BindView<Kind3d::Face>(own, "FaceView", [](auto bind) { FaceFields(bind); },
                                                        "A face of a part on planex's own kernel: its properties are the part's.");
     face.def_property_readonly("_edges", [](const FaceView &v) { return ViewsOf<Kind3d::Edge>(BodyOf(v), v.Body().Within(Kind3d::Edge, Kind3d::Face, v.i)); })
         .def_property_readonly("_outer_edges", [](const FaceView &v) { return ViewsOf<Kind3d::Edge>(BodyOf(v), v.Body().OuterEdges(v.i)); })
@@ -2490,7 +2754,7 @@ void BindPx3Own(py::module_ &core) {
                                [](const FaceView &v) { return ViewsOf<Kind3d::Vertex>(BodyOf(v), v.Body().Within(Kind3d::Vertex, Kind3d::Face, v.i)); })
         .def("ToOCCFace", [](const FaceView &v) { return Exported(BodyOf(v), (int)Kind3d::Face, v.i, "ToOCCFace"); },
              "ToOCCFace() -> TopoDS_Shape\n\nThe face as netgen's OCC face, its properties in netgen's table.");
-    py::class_<EdgeView> edge = BindView<Kind3d::Edge>(m, "EdgeView", [](auto bind) { SharedFields(bind); },
+    py::class_<EdgeView> edge = BindView<Kind3d::Edge>(own, "EdgeView", [](auto bind) { SharedFields(bind); },
                                                        "An edge of a part on planex's own kernel: its properties are the part's.");
     const auto edgeOf = [](const EdgeView &v) -> const Edge3d & { return v.Body().Shape().Edges()[v.i]; };
     edge.def_property_readonly("start", [](const EdgeView &v) {
@@ -2512,7 +2776,7 @@ void BindPx3Own(py::module_ &core) {
         .def_property_readonly("_faces", [](const EdgeView &v) { return ViewsOf<Kind3d::Face>(BodyOf(v), v.Body().Around(Kind3d::Edge, v.i)); })
         .def_property_readonly("_vertices",
                                [](const EdgeView &v) { return ViewsOf<Kind3d::Vertex>(BodyOf(v), v.Body().Within(Kind3d::Vertex, Kind3d::Edge, v.i)); });
-    py::class_<VertexView> vertex = BindView<Kind3d::Vertex>(m, "VertexView", [](auto bind) { VertexFields(bind); },
+    py::class_<VertexView> vertex = BindView<Kind3d::Vertex>(own, "VertexView", [](auto bind) { VertexFields(bind); },
                                                              "A vertex of a part on planex's own kernel: its properties are the part's.");
     const auto point = [](const VertexView &v) { return v.Body().Shape().Vertices()[v.i].point; };
     vertex.def_property_readonly("x", [point](const VertexView &v) { return point(v).x; }, "x: float")
@@ -2530,14 +2794,16 @@ void BindPx3Own(py::module_ &core) {
         .def_property_readonly("_edges", [](const VertexView &v) { return ViewsOf<Kind3d::Edge>(BodyOf(v), v.Body().Around(Kind3d::Vertex, v.i)); });
 
     m.def("_Split", [](const Part3d &part, const py::object &cutter, const py::object &id) {
-        const Shape3d c = CutterArg(part, cutter, "Split");
+        const std::optional<Shape3d> curves = CurvesArg(cutter);
+        const Shape3d c = curves ? Shape3d() : CutterArg(part, cutter, "Split");
         const std::string scope = ScopeArg(id, "Split");
+        const CurveImprint imprint = curves ? ImprintArg(part, *curves, "Split") : CurveImprint{};
         std::vector<SplitPiece> pieces;
         {
             py::gil_scoped_release release;
-            pieces = CutPieces(part.Shape(), c, "Split");
+            pieces = curves ? PiecesAlong(imprint, "Split") : CutPieces(part.Shape(), c, "Split");
         }
-        if (!Separates(pieces)) {
+        if (!Separates(pieces) && imprint.made.empty()) {
             Warning() << "Split: the cutter separates nothing; the part comes back as it is";
             return std::vector<Part3d>{part.Featured(part.Shape(), {}, scope, true)};
         }
@@ -2561,12 +2827,16 @@ void BindPx3Own(py::module_ &core) {
     m.def("_Trim", [](const Part3d &part, const py::object &cutter, const py::object &kc, const py::object &rc, bool kl, bool ks, bool kleft,
                       bool kright, const py::object &id) {
         const TrimRule3d rule = TrimRuleArg(kc, rc, kl, ks, kleft, kright);
-        const Shape3d c = CutterArg(part, cutter, "Trim");
+        const std::optional<Shape3d> curves = CurvesArg(cutter);
+        if (curves && (kleft || kright))
+            throw py::value_error("Trim: keep_left and keep_right need a cutter with faces; its normal tells the sides");
+        const Shape3d c = curves ? Shape3d() : CutterArg(part, cutter, "Trim");
         const std::string scope = ScopeArg(id, "Trim");
+        const CurveImprint imprint = curves ? ImprintArg(part, *curves, "Trim") : CurveImprint{};
         std::vector<SplitPiece> pieces;
         {
             py::gil_scoped_release release;
-            pieces = CutPieces(part.Shape(), c, "Trim");
+            pieces = curves ? PiecesAlong(imprint, "Trim") : CutPieces(part.Shape(), c, "Trim");
         }
         if (!Separates(pieces)) {
             Warning() << "Trim: the cutter separates nothing; the part comes back as it is";
@@ -2601,12 +2871,85 @@ void BindPx3Own(py::module_ &core) {
         return part.Featured(std::move(kept), {}, scope, true);
     }, py::arg("part"), py::arg("cutter"), py::arg("keep_closest_to"), py::arg("remove_closest_to"), py::arg("keep_largest"),
           py::arg("keep_smallest"), py::arg("keep_left"), py::arg("keep_right"), py::arg("id"));
-    m.def("_Imprint", [](const Part3d &, const py::object &curves, const py::object &) -> Part3d {
-        const py::object given = py::hasattr(curves, "_shape3") ? py::object(curves.attr("_shape3")) : curves;
+    m.def("_Imprint", [](const Part3d &part, const py::object &curves, const py::object &id) {
+        const py::object given = Given(curves);
         if (py::isinstance<Part3d>(given) && given.cast<const Part3d &>().Count(Kind3d::Face) > 0)
             throw py::value_error("Imprint: the curves are edges or wires; a shape with faces cuts as Split's cutter");
-        NotOwnYet("px3.Imprint of curves");
+        const std::optional<Shape3d> c = CurvesArg(curves);
+        if (!c)
+            throw py::type_error("Imprint: " + py::repr(curves).cast<std::string>() + " is no curve; give a part of curves, its edges or a planex wire");
+        const std::string scope = ScopeArg(id, "Imprint");
+        CurveImprint imprint = ImprintArg(part, *c, "Imprint");
+        if (imprint.made.empty())
+            Warning() << "Imprint: the curves split no face of the part; it comes back as it is";
+        return part.Featured(std::move(imprint.shape), {}, scope, true);
     }, py::arg("part"), py::arg("curves"), py::arg("id"));
+    m.def("_Mesh", [](const py::object &what, double tolerance, bool relative, double angle) {
+        if (!(tolerance > 0.0) || !(angle > 0.0))
+            throw py::value_error("Mesh: tolerance and angle are positive");
+        const MeshFineness fineness{tolerance, relative, std::min(angle, 120.0)};
+        std::optional<Shape3d> shape;
+        std::vector<Face> flat;
+        if (py::isinstance<Part3d>(what))
+            shape = what.cast<const Part3d &>().Shape();
+        else if (IsA<Wire>(what))
+            shape = CurvesInPlane(what.cast<const Wire &>());
+        else {
+            ShapeList shapes;
+            AddShapes(what, shapes);
+            for (const Shape &s : shapes)
+                for (const Face &f : s.Faces())
+                    flat.push_back(f);
+        }
+        std::optional<ShapeMesh> mesh;
+        {
+            py::gil_scoped_release release;
+            if (shape)
+                mesh.emplace(*shape, fineness);
+            else
+                mesh.emplace(flat, fineness);
+        }
+        const py::ssize_t n = (py::ssize_t)mesh->Points().size(), m = (py::ssize_t)mesh->Triangles().size();
+        py::array_t<double> points({n, (py::ssize_t)3}), uv({m, (py::ssize_t)3, (py::ssize_t)2}), normals({m, (py::ssize_t)3, (py::ssize_t)3});
+        py::array_t<uint32_t> triangles({m, (py::ssize_t)3}), faces(m);
+        auto x = points.mutable_unchecked<2>();
+        auto q = uv.mutable_unchecked<3>(), w = normals.mutable_unchecked<3>();
+        auto t = triangles.mutable_unchecked<2>();
+        auto f = faces.mutable_unchecked<1>();
+        for (py::ssize_t k = 0; k < n; ++k) {
+            const Vector3 &p = mesh->Points()[(size_t)k];
+            x(k, 0) = p.x;
+            x(k, 1) = p.y;
+            x(k, 2) = p.z;
+        }
+        for (py::ssize_t k = 0; k < m; ++k) {
+            const ShapeMesh::Triangle &c = mesh->Triangles()[(size_t)k];
+            f(k) = c.face;
+            for (py::ssize_t j = 0; j < 3; ++j) {
+                t(k, j) = c.points[(size_t)j];
+                q(k, j, 0) = c.uv[(size_t)j].x;
+                q(k, j, 1) = c.uv[(size_t)j].y;
+                w(k, j, 0) = c.normals[(size_t)j].x;
+                w(k, j, 1) = c.normals[(size_t)j].y;
+                w(k, j, 2) = c.normals[(size_t)j].z;
+            }
+        }
+        py::dict out;
+        out["points"] = points;
+        out["triangles"] = triangles;
+        out["faces"] = faces;
+        out["uv"] = uv;
+        out["normals"] = normals;
+        out["edges"] = mesh->EdgePoints();
+        out["left_out"] = mesh->LeftOut();
+        out["volume"] = mesh->Volume();
+        out["worst"] = mesh->Worst();
+        return out;
+    }, py::arg("what"), py::arg("tolerance") = 0.01, py::arg("relative") = true, py::arg("angle") = 28.65,
+          "_Mesh(what: Shape | Face | Wire, tolerance: float = 0.01, relative: bool = True, angle: float = 28.65) -> dict\n\n"
+          "a part, or a planex face, shape or wire (edges only), in triangles for a view: {points: (n, 3), triangles: (m, 3) into the points, faces: per triangle its face's place in the part, uv: (m, 3, 2) each corner in "
+          "the face's own (u, v), normals: (m, 3, 3), edges: per edge its points in order, left_out: the faces without triangles, volume: inside the triangles, worst: 1 where every triangle is within the tolerance and the angle, else by how much one is over}\n\n"
+          "tolerance: the most a triangle lies off its surface, a length, or relative=True a fraction of the edge's or face's own box; angle: the most a segment turns, in degrees");
     m.def("_Measure", [](const py::object &what, const py::object &to) -> py::dict {
         if (!to.is_none())
             NotOwnYet("Measure(to=): a distance between shapes");
@@ -2615,7 +2958,7 @@ void BindPx3Own(py::module_ &core) {
         if (py::isinstance<SolidView>(what))
             return MeasuredDict(what.cast<const SolidView &>().Body().MeasureAt(Kind3d::Solid, what.cast<const SolidView &>().i));
         if (py::isinstance<FaceView>(what))
-            return MeasuredDict(what.cast<const FaceView &>().Body().MeasureAt(Kind3d::Face, what.cast<const FaceView &>().i));
+            return FaceMeasuredDict(what.cast<const FaceView &>().Body(), what.cast<const FaceView &>().i);
         if (py::isinstance<EdgeView>(what))
             return MeasuredDict(what.cast<const EdgeView &>().Body().MeasureAt(Kind3d::Edge, what.cast<const EdgeView &>().i));
         if (py::isinstance<VertexView>(what))
@@ -2626,5 +2969,5 @@ void BindPx3Own(py::module_ &core) {
             throw py::type_error("Measure: " + py::repr(what).cast<std::string>() + " is no px3 part, solid, face, edge or vertex, or a list of them");
         return MeasuredDict(MeasuredTogether(what));
     }, py::arg("what"), py::arg("to") = py::none());
-    BindCurves(m);
+    BindCurves(own);
 }

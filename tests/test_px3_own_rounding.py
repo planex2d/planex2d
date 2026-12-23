@@ -131,7 +131,7 @@ def test_an_imported_part_answers_as_one_made_here(moved):
         f = f.Rotate(occ.Axis((3, 4, 5), occ.Dir(1, 2, 3)), 37)
     if moved == "small":
         f, volume = f.Scale((0, 0, 0), 0.01), volume * 1e-6
-    part = OWN._Part(px._planex._ImportedShape3d(f), "Import.1")
+    part = px._planex._FromOccShape(f, "Import.1")
     found = fillets(part)
     assert len(found) == 2
     after, _, _ = OWN._Unrounded(part, found, None)

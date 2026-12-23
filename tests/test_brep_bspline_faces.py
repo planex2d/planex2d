@@ -215,7 +215,8 @@ def test_the_torus_half_s_bspline_face_round_trips_with_its_surface_kept(tmp_pat
     shape, (face,) = read("torus_half_as_bspline")
     out, told = M._RoundTrip(shape, [0.0, 0.2, 0.5, 0.7, 1.0])
     assert told["exported"]["valid"]
-    assert told["exported"]["volume"] == pytest.approx(told["original"]["volume"], rel=EXACT)
+    # the outline is written on the edge's own parameter: OCC's integral of either body is off the closed form by about 1e-10
+    assert told["exported"]["volume"] == pytest.approx(told["original"]["volume"], rel=2e-10)
     path = tmp_path / "torus_half_exported.brep"
     out.WriteBrep(str(path))
     assert bspline_surface_record(path) == bspline_surface_record(DATA / "torus_half_as_bspline.brep")

@@ -11,27 +11,32 @@
 #include <Geom_Circle.hxx>
 #include <Geom_Conic.hxx>
 #include <Geom_Ellipse.hxx>
+#include <Geom_Hyperbola.hxx>
 #include <Geom_Line.hxx>
+#include <Geom_Parabola.hxx>
 #include <Geom_RectangularTrimmedSurface.hxx>
 #include <Geom_SurfaceOfLinearExtrusion.hxx>
 #include <Geom_SurfaceOfRevolution.hxx>
+#include <Geom_SweptSurface.hxx>
 #include <Geom_TrimmedCurve.hxx>
 #include <TColStd_Array1OfInteger.hxx>
 #include <TColStd_Array1OfReal.hxx>
 #include <Precision.hxx>
 #include <TColStd_Array2OfReal.hxx>
 #include <TColgp_Array2OfPnt.hxx>
+#include <gp_Ax1.hxx>
+#include <gp_Ax2.hxx>
 #include <gp_Lin.hxx>
 #include <gp_Pnt.hxx>
 
-#include <cmath>
-#include <numbers>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "planex/brep/sweptmap.hpp"
+#include "planex/brep/wrappedknots.hpp"
 #include "planex/integrations/netgenocc/convert.hpp"
 #include "planex/integrations/netgenocc/occspline.hpp"
 
@@ -39,33 +44,11 @@ namespace planex2d {
 
     namespace {
 
-        // knots: flat; rows: OCC's pole index (1-based) of each of ours
-        struct Direction {
-            std::vector<double> knots;
-            std::vector<int> rows;
-        };
-
-        // a periodic direction wrapped as CurveOf (occspline.cpp) wraps a curve: its knots run on past the period, its
-        // poles from OCC's pole (degree + 1 - the first knot's multiplicity) on, every pole OCC's own
-        Direction DirectionOf(const TColStd_Array1OfReal &distinct, const TColStd_Array1OfInteger &mults, long p, long n, bool periodic) {
-            Direction d;
+        std::vector<double> RepeatedOf(const TColStd_Array1OfReal &distinct, const TColStd_Array1OfInteger &mults) {
             std::vector<double> knots;
             for (int i = distinct.Lower(); i <= distinct.Upper(); ++i)
                 knots.insert(knots.end(), (size_t)mults(i), distinct(i));
-            if (!periodic) {
-                d.knots = knots;
-                for (long i = 0; i < n; ++i)
-                    d.rows.push_back((int)i + 1);
-                return d;
-            }
-            const double period = knots.back() - knots.front();
-            const long shift = p + 1 - mults(mults.Lower());
-            const auto wrap = [&](long j) { return ((j % n) + n) % n; };
-            for (long j = -p; j <= n + p; ++j)
-                d.knots.push_back(knots[(size_t)wrap(j)] + (double)((j - wrap(j)) / n) * period);
-            for (long j = -p; j < n; ++j)
-                d.rows.push_back((int)wrap(j + shift) + 1);
-            return d;
+            return knots;
         }
 
         // closed: periodic, or the first and last pole rows equal bitwise (clamped ends: the surface's edges there)
@@ -77,17 +60,17 @@ namespace planex2d {
             s->UMultiplicities(uMults);
             s->VMultiplicities(vMults);
             const int nu = s->NbUPoles(), nv = s->NbVPoles();
-            const Direction u = DirectionOf(uKnots, uMults, s->UDegree(), nu, s->IsUPeriodic());
-            const Direction v = DirectionOf(vKnots, vMults, s->VDegree(), nv, s->IsVPeriodic());
+            const WrappedKnots u(RepeatedOf(uKnots, uMults), (size_t)s->UDegree(), (size_t)nu, s->IsUPeriodic());
+            const WrappedKnots v(RepeatedOf(vKnots, vMults), (size_t)s->VDegree(), (size_t)nv, s->IsVPeriodic());
             const bool isRational = s->IsURational() || s->IsVRational();
             std::vector<Vector3> poles;
             std::vector<double> weights;
-            for (int i : u.rows)
-                for (int j : v.rows) {
-                    const gp_Pnt q = s->Pole(i, j);
+            for (const size_t i : u.rows)
+                for (const size_t j : v.rows) {
+                    const gp_Pnt q = s->Pole((int)i + 1, (int)j + 1);
                     poles.push_back({q.X(), q.Y(), q.Z()});
                     if (isRational)
-                        weights.push_back(s->Weight(i, j));
+                        weights.push_back(s->Weight((int)i + 1, (int)j + 1));
                 }
             const auto isSame = [&](int i, int j, int k, int l) {
                 const gp_Pnt a = s->Pole(i, j), b = s->Pole(k, l);
@@ -107,106 +90,63 @@ namespace planex2d {
             return BSplineMap((size_t)s->UDegree(), (size_t)s->VDegree(), u.knots, v.knots, std::move(poles), std::move(weights), isUClosed, isVClosed);
         }
 
-        // a basis curve's exact NURBS form: a line's from f to l; a circle's or an ellipse's whole turn by quarter arcs (The
-        // NURBS Book A7.1, weights 1, cos 45, 1), the poles at the axes' ends and corners, its parameter the angle at the
-        // knots (isTurned); B-spline and Bezier curves in their own parameter. Closed: periodic, or its ends one pole
-        struct Basis {
-            Curve<double, Vector3> curve;
-            bool isTurned = false;
-            bool isClosed = false;
-        };
+    }
 
-        Basis BasisOf(const Handle(Geom_Curve) &given, double f, double l, const char *surface) {
-            Handle(Geom_Curve) c = given;
-            while (c->IsKind(STANDARD_TYPE(Geom_TrimmedCurve)))
-                c = Handle(Geom_TrimmedCurve)::DownCast(c)->BasisCurve();
-            Basis b;
-            if (const Handle(Geom_Line) line = Handle(Geom_Line)::DownCast(c); !line.IsNull()) {
-                const gp_Lin x = line->Lin();
-                b.curve.degree = 1;
-                b.curve.knots = {f, f, l, l};
-                b.curve.poles = {Vector3Of(x.Location().XYZ() + x.Direction().XYZ() * f), Vector3Of(x.Location().XYZ() + x.Direction().XYZ() * l)};
-                return b;
-            }
-            if (c->IsKind(STANDARD_TYPE(Geom_Circle)) || c->IsKind(STANDARD_TYPE(Geom_Ellipse))) {
-                const Handle(Geom_Conic) conic = Handle(Geom_Conic)::DownCast(c);
-                const Handle(Geom_Ellipse) ellipse = Handle(Geom_Ellipse)::DownCast(c);
-                const double a = ellipse.IsNull() ? Handle(Geom_Circle)::DownCast(c)->Radius() : ellipse->MajorRadius();
-                const double r = ellipse.IsNull() ? a : ellipse->MinorRadius();
-                const Vector3 o = Vector3Of(conic->Location().XYZ()), x = Vector3Of(conic->XAxis().Direction().XYZ()) * a,
-                              y = Vector3Of(conic->YAxis().Direction().XYZ()) * r;
-                static constexpr double corners[9][2] = {{1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}, {-1, -1}, {0, -1}, {1, -1}, {1, 0}};
-                const double quarter = 0.5 * std::numbers::pi;
-                b.curve.degree = 2;
-                b.curve.knots = {0.0, 0.0, 0.0, quarter, quarter, 2.0 * quarter, 2.0 * quarter, 3.0 * quarter, 3.0 * quarter, 4.0 * quarter,
-                                 4.0 * quarter, 4.0 * quarter};
-                for (size_t i = 0; i < 9; ++i) {
-                    b.curve.poles.push_back(o + x * corners[i][0] + y * corners[i][1]);
-                    b.curve.weights.push_back(i % 2 == 1 ? std::sqrt(0.5) : 1.0);
-                }
-                b.isTurned = b.isClosed = true;
-                return b;
-            }
-            if (c->IsKind(STANDARD_TYPE(Geom_Conic)))
-                throw std::invalid_argument(std::string("a surface of ") + surface + " of a " + c->DynamicType()->Name() + " is not read yet");
-            if (!c->IsKind(STANDARD_TYPE(Geom_BSplineCurve)) && !c->IsKind(STANDARD_TYPE(Geom_BezierCurve)))
-                throw std::invalid_argument(std::string("a surface of ") + surface + " of a " + c->DynamicType()->Name() + " has no exact B-spline form");
-            const Handle(Geom_BSplineCurve) s = GeomConvert::CurveToBSplineCurve(c);
-            b.curve = CurveOf(s);
-            b.isClosed = s->IsPeriodic() || (Vector3Of(s->Pole(1).XYZ()) == Vector3Of(s->Pole(s->NbPoles()).XYZ()) && s->Weight(1) == s->Weight(s->NbPoles()));
-            return b;
+    ReadCurve ReadCurveOf(const Handle(Geom_Curve) &given) {
+        Handle(Geom_Curve) c = given;
+        while (c->IsKind(STANDARD_TYPE(Geom_TrimmedCurve)))
+            c = Handle(Geom_TrimmedCurve)::DownCast(c)->BasisCurve();
+        ReadCurve out;
+        out.name = c->DynamicType()->Name();
+        if (given != c) {
+            out.first = given->FirstParameter();
+            out.last = given->LastParameter();
         }
-
-    }
-
-    double QuarterArcsAt(double angle) {
-        const double quarter = 0.5 * std::numbers::pi, k = std::floor(angle / quarter), phi = angle - quarter * (k + 0.5);
-        return quarter * (k + 0.5 + 0.5 * std::tan(0.5 * phi) / std::tan(0.125 * std::numbers::pi));
-    }
-
-    // OCC's layout. An extrusion: U the basis curve, V the length along the direction from v0 to v1 (degree 1), its pole rows
-    // the curve's poles moved by v0 and by v1. A revolution: U the whole turn about the axis by quarter arcs (as BasisOf's
-    // circle), V the basis curve: row 0 the curve's poles, the last row row 0 again, the middle rows' poles pushed out by
-    // 1 / cos 45 (unit (b)'s construction, rows by knowing)
-    SweptMap SweptMapOf(const Handle(Geom_Surface) &swept, double u0, double u1, double v0, double v1) {
-        SweptMap out;
-        if (const Handle(Geom_SurfaceOfLinearExtrusion) e = Handle(Geom_SurfaceOfLinearExtrusion)::DownCast(swept); !e.IsNull()) {
-            const Basis b = BasisOf(e->BasisCurve(), u0, u1, "extrusion");
-            const Vector3 d = Vector3Of(e->Direction().XYZ());
-            std::vector<Vector3> poles;
-            std::vector<double> weights;
-            for (size_t i = 0; i < b.curve.poles.size(); ++i)
-                for (const double v : {v0, v1}) {
-                    poles.push_back(b.curve.poles[i] + d * v);
-                    if (!b.curve.weights.empty())
-                        weights.push_back(b.curve.weights[i]);
-                }
-            out.map = BSplineMap(b.curve.degree, 1, b.curve.knots, {v0, v0, v1, v1}, std::move(poles), std::move(weights), b.isClosed, false);
-            out.isTurned = {b.isTurned, false};
+        if (const Handle(Geom_Line) line = Handle(Geom_Line)::DownCast(c); !line.IsNull()) {
+            out.frame.origin = Vector3Of(line->Lin().Location().XYZ());
+            out.frame.x = Vector3Of(line->Lin().Direction().XYZ());
             return out;
         }
-        const Handle(Geom_SurfaceOfRevolution) r = Handle(Geom_SurfaceOfRevolution)::DownCast(swept);
-        const Basis b = BasisOf(r->BasisCurve(), v0, v1, "revolution");
-        const gp_Ax1 axis = r->Axis();
-        const Vector3 o = Vector3Of(axis.Location().XYZ()), a = Vector3Of(axis.Direction().XYZ());
-        static constexpr double corners[8][2] = {{1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}, {-1, -1}, {0, -1}, {1, -1}};
-        const double quarter = 0.5 * std::numbers::pi;
-        const size_t n = b.curve.poles.size();
-        std::vector<Vector3> poles(9 * n);
-        std::vector<double> weights(9 * n);
-        for (size_t j = 0; j < n; ++j) {
-            const Vector3 &p = b.curve.poles[j];
-            const double z = Dot(p - o, a), w = b.curve.weights.empty() ? 1.0 : b.curve.weights[j];
-            const Vector3 out0 = p - o - a * z, across = Cross(a, out0);
-            for (size_t i = 0; i < 9; ++i) {
-                poles[i * n + j] = i == 0 || i == 8 ? p : o + a * z + out0 * corners[i][0] + across * corners[i][1];
-                weights[i * n + j] = i % 2 == 1 ? std::sqrt(0.5) * w : w;
+        if (const Handle(Geom_Conic) conic = Handle(Geom_Conic)::DownCast(c); !conic.IsNull()) {
+            const gp_Ax2 &a = conic->Position();
+            out.frame = {Vector3Of(a.Location().XYZ()), Vector3Of(a.Direction().XYZ()), Vector3Of(a.XDirection().XYZ()), Vector3Of(a.YDirection().XYZ())};
+            if (const Handle(Geom_Circle) circle = Handle(Geom_Circle)::DownCast(c); !circle.IsNull()) {
+                out.kind = ReadCurve::Kind::Circle;
+                out.radius = circle->Radius();
+            } else if (const Handle(Geom_Ellipse) ellipse = Handle(Geom_Ellipse)::DownCast(c); !ellipse.IsNull()) {
+                out.kind = ReadCurve::Kind::Ellipse;
+                out.radius = ellipse->MajorRadius();
+                out.minorRadius = ellipse->MinorRadius();
+            } else if (const Handle(Geom_Hyperbola) hyperbola = Handle(Geom_Hyperbola)::DownCast(c); !hyperbola.IsNull()) {
+                out.kind = ReadCurve::Kind::Hyperbola;
+                out.radius = hyperbola->MajorRadius();
+                out.minorRadius = hyperbola->MinorRadius();
+            } else {
+                out.kind = ReadCurve::Kind::Parabola;
+                out.radius = Handle(Geom_Parabola)::DownCast(c)->Focal();
             }
+            return out;
         }
-        out.map = BSplineMap(2, b.curve.degree, {0.0, 0.0, 0.0, quarter, quarter, 2.0 * quarter, 2.0 * quarter, 3.0 * quarter, 3.0 * quarter,
-                                                 4.0 * quarter, 4.0 * quarter, 4.0 * quarter},
-                             b.curve.knots, std::move(poles), std::move(weights), true, b.isClosed);
-        out.isTurned = {true, b.isTurned};
+        out.kind = ReadCurve::Kind::Other;
+        if (c->IsKind(STANDARD_TYPE(Geom_BSplineCurve)) || c->IsKind(STANDARD_TYPE(Geom_BezierCurve))) {
+            out.kind = ReadCurve::Kind::BSpline;
+            out.spline = CurveOf(GeomConvert::CurveToBSplineCurve(c));
+        }
+        return out;
+    }
+
+    ReadSurface SweptSurfaceOf(const Handle(Geom_Surface) &swept) {
+        ReadSurface out;
+        out.curve = ReadCurveOf(Handle(Geom_SweptSurface)::DownCast(swept)->BasisCurve());
+        if (const Handle(Geom_SurfaceOfLinearExtrusion) e = Handle(Geom_SurfaceOfLinearExtrusion)::DownCast(swept); !e.IsNull()) {
+            out.kind = ReadSurface::Kind::Extrusion;
+            out.frame.normal = Vector3Of(e->Direction().XYZ());
+            return out;
+        }
+        const gp_Ax1 axis = Handle(Geom_SurfaceOfRevolution)::DownCast(swept)->Axis();
+        out.kind = ReadSurface::Kind::Revolution;
+        out.frame.origin = Vector3Of(axis.Location().XYZ());
+        out.frame.normal = Vector3Of(axis.Direction().XYZ());
         return out;
     }
 
@@ -225,13 +165,13 @@ namespace planex2d {
         surface->Bounds(u0, u1, v0, v1);
         if (Precision::IsInfinite(v0) || Precision::IsInfinite(v1))
             throw std::invalid_argument("a surface of extrusion or of a line's revolution is endless: trim it to its face's range first");
-        return SweptMapOf(basis, u0, u1, v0, v1).map;
+        return SweptMapOf(SweptSurfaceOf(basis), u0, u1, v0, v1).map;
     }
 
     // in OCC's terms: each run of equal knots one distinct knot and its multiplicity. A closed direction wrapped as
-    // DirectionOf wraps a periodic one (its knots running on before its range) periodic again: one period of knots from
+    // `WrappedKnots` wraps a periodic one (its knots running on before its range) periodic again: one period of knots from
     // the run its range starts in (index s, multiplicity m, the period's end knot as often), OCC's pole i our row
-    // i + s + m - 1 - p of the period's rows (DirectionOf's rows undone); a clamped closed direction keeps both pole rows
+    // i + s + m - 1 - p of the period's rows (its rows undone); a clamped closed direction keeps both pole rows
     Handle(Geom_BSplineSurface) OccSurfaceOf(const BSplineMap &map) {
         struct Direction {
             std::vector<double> knots;

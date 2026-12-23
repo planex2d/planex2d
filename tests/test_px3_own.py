@@ -218,10 +218,6 @@ def test_what_is_not_own_yet_raises():
     b = box()
     with pytest.raises(NotImplementedError, match="Measure"):
         b.Measure(to=(0, 0, 0))
-    with pytest.raises(NotImplementedError):
-        b.edges[0]._reference
-    with pytest.raises(NotImplementedError):
-        own(M._CylinderSolid(O, Z, X, 1, 2), "Cylinder.1").faces[1]._reference
     theirs = px3occ.Box(O, 10, 20, 5)
     for a, t in zip(b.faces, theirs.faces):
         ra, rt = a._reference, t._reference
@@ -602,8 +598,9 @@ def test_empty_results_and_what_is_not_own_yet():
     assert (a - empty).mass == pytest.approx(1000, rel=REL) and (empty + empty).mass == 0 and (a * empty).mass == 0
     assert (empty - a).mass == 0 and (a + empty).mass == pytest.approx(1000, rel=REL) and OWN._Glue([a, empty], True).mass == pytest.approx(1000, rel=REL)
     assert OWN._Glue([a, a, a], True).mass == pytest.approx(1000, rel=REL)
-    with pytest.raises(NotImplementedError, match="anything but px3 parts"):
-        OWN._Unify([a, px3occ.Box((0, 0, 0), 1, 1, 1)], True)
+    assert OWN._Unify([a, px3occ.Box((0, 0, 10), 1, 1, 1)], True).mass == pytest.approx(1001, rel=REL)
+    with pytest.raises(TypeError, match="is no px3 part"):
+        OWN._Unify([a, 5], True)
 
 
 def test_glue_keeps_both_parts_ids():
@@ -1089,8 +1086,7 @@ def test_a_revolve_gives_a_surface_of_wires():
     assert part.mass == pytest.approx(theirs.mass, rel=REL) and part.center == pytest.approx(theirs.center, rel=REL, abs=REL)
     assert at_place(part) == at_place(theirs)
     assert OWN._Revolve(ring_face(), O, (0, 1, 0), 360, 0, None).kind == "solid"
-    with pytest.raises(NotImplementedError, match="planex Wire, Sketch or QuickSketch"):
-        OWN._RevolvedSurface(sk.ToOCCWires(), O, (0, 1, 0), 360, 0, None)
+    assert OWN._RevolvedSurface(sk.ToOCCWire(), O, (0, 1, 0), 360, 0, None).mass == pytest.approx(skin.mass, rel=REL)
 
 
 def test_a_revolved_cut_reads_as_px3occ_s_by_place(monkeypatch):
@@ -1477,13 +1473,9 @@ def test_an_own_part_raises_for_what_is_not_own_yet():
     part.Pad(sk, 8)
     part.Line((0, 0, 0), (1, 0, 0))
     count = len(part.features)
-    for call in (lambda: part.Draft("Pad.1.Face.2", 5, "Pad.1.Face.1"),
-                 lambda: part.Add(px3occ.Box((0, 0, 0), 1, 1, 1))):
-        with pytest.raises(NotImplementedError, match="not on px3's own kernel yet"):
-            call()
-    assert len(part.features) == count
     with pytest.raises(NotImplementedError, match="not on px3's own kernel yet"):
-        part.edges[0]._reference
+        part.Draft("Pad.1.Face.2", 5, "Pad.1.Face.1")
+    assert len(part.features) == count
 
 
 # M10: Shell, Thickness and ThickSurface on the own kernel, against px3occ by place
@@ -1912,16 +1904,6 @@ def test_a_surface_splits_and_trims_by_a_plane():
     assert all(len(p.solids) == 0 for p in pieces)
     assert skin.Trim(plane, keep_left=True).mass == pytest.approx((12 if left > 0 else 8) * math.pi, rel=1e-9)
     assert skin.Trim(plane, keep_largest=True).mass == pytest.approx(12 * math.pi, rel=1e-9)
-
-
-def test_curves_as_cutters_and_imprints_are_not_own_yet():
-    cube = kernel_cube(OWN)
-    for call in (lambda: cube.Split(cube.edges[0]), lambda: cube.Imprinted(px.Move((0, 0)).Line(5, 5)),
-                 lambda: cube.Trim(px.Move((0, 0)).Line(5, 5), keep_largest=True)):
-        with pytest.raises(NotImplementedError, match="not on px3's own kernel yet"):
-            call()
-    with pytest.raises(ValueError, match="Imprint: the curves are edges or wires"):
-        cube.Imprinted(obox((0, 0, 5), 1, 1, 1, "x"))
 
 
 def test_a_prism_ends_on_a_curved_face_as_px3occ_s():

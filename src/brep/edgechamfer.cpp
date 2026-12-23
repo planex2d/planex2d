@@ -277,6 +277,10 @@ namespace planex2d {
             for (const double x : ssi::ChebyshevRoots(ssi::ChebyshevDerivative(form)))
                 if (std::abs(ssi::ChebyshevAt(form, x)) <= 1e3 * std::numeric_limits<double>::epsilon() * size)
                     found.push_back(paramAt(x));
+            // where two spans meet
+            for (const double x : {-1.0, 1.0})
+                if (std::abs(ssi::ChebyshevAt(form, x)) <= 1e3 * std::numeric_limits<double>::epsilon() * size)
+                    found.push_back(paramAt(x));
         }
         std::erase_if(found, [&](double s) { return isStart ? s >= middle : s <= middle; });
         std::sort(found.begin(), found.end(), [&](double x, double y) { return isStart ? x > y : x < y; });

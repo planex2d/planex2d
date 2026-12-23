@@ -32,7 +32,7 @@ namespace planex2d {
         std::vector<Affine2> Seams() const;
         BBox3 Box() const;
         RollingBallMap &Translate(const Vector3 &v);
-        RollingBallMap &Rotate(const Axis &axis, double degrees);
+        RollingBallMap &Move(const RigidMotion &g);
         std::array<Vertex, 2> Mirror(const AxisSystem &plane);
         RollingBallMap &Scale(const Vector3 &p, double s);
     };

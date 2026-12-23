@@ -410,7 +410,7 @@ def test_blend_with_borders_leaves_each_face_along_its_borders_and_stays_within_
         assert [c / n for c in d] == pytest.approx([c / math.hypot(20.0, 40.0) for c in expect], abs=1e-5)
 
 
-def test_blend_refuses_part_curves_not_end_to_end():
+def test_blend_turns_part_curves_that_run_against_each_other():
     # two curves from one point to another both (a wing section's sides drawn leading to trailing edge)
     from planex._partbody import _OwnPart
     part = _OwnPart(id="S")
@@ -418,8 +418,12 @@ def test_blend_refuses_part_curves_not_end_to_end():
     part.Spline([(0.0, 0.0, 0.0), (5.0, 0.0, -1.0), (10.0, 0.0, 0.0)], id="low")
     part.Spline([(0.0, 50.0, 0.0), (5.0, 50.0, 1.0), (10.0, 50.0, 0.0)], id="up2")
     part.Spline([(10.0, 50.0, 0.0), (5.0, 50.0, -1.0), (0.0, 50.0, 0.0)], id="low2")
-    with pytest.raises(ValueError, match=r"^Blend\(first\): \S*low does not start where \S*up ends; give the curves end to end in order"):
-        px3.Blend([*part("up"), *part("low")], [*part("up2"), *part("low2")])
+    part.Spline([(10.0, 0.0, 0.0), (5.0, 0.0, -1.0), (0.0, 0.0, 0.0)], id="turned")
+    made = px3.Blend([*part("up"), *part("low")], [*part("up2"), *part("low2")])
+    wanted = px3.Blend([*part("up"), *part("turned")], [*part("up2"), *part("low2")])
+    assert len(made.faces) == 2 and made.mass == pytest.approx(wanted.mass, rel=1e-12)
+    with pytest.raises(ValueError, match=r"^Blend\(first\): \S*up2 does not start where \S*up ends; the curves make no single chain end to end"):
+        px3.Blend([*part("up"), *part("up2")], [*part("low"), *part("low2")])
 
 
 def test_blend_of_two_closed_chains_of_part_curves():

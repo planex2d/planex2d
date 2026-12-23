@@ -16,7 +16,8 @@ Every source file of planex's own carries the short form of this notice:
 `SPDX-FileCopyrightText: 2026 Sebastian Hirnschall` and `SPDX-License-Identifier: LGPL-2.1-or-later`.
 
 Its compiled extension module `planex/_planex` contains code from the third-party libraries Eigen, pybind11 and
-Taskflow (header-only, compiled in); it is not linked to Netgen or Open CASCADE Technology. planex's OCC bindings,
+Taskflow and from the SIMD headers of ngcore, Netgen's core library (all header-only, compiled in); it is not linked
+to Netgen or Open CASCADE Technology. planex's OCC bindings,
 `planex/_planex_occ`, are compiled only when planex is built from source with netgen installed; they contain the same
 third-party code and are linked to the libraries Netgen and Open CASCADE Technology, which are not part of planex and
 are installed separately (the section after them). The prebuilt OCC bindings are the separate package planex2d-occ
@@ -361,6 +362,18 @@ Its header `pybind11/detail/function_ref.h` (included by `pybind11/pybind11.h`) 
 - Version: 4.1.0 (`TF_VERSION 400100`), header-only, compiled in.
 - Source: the folder `external_dependencies/taskflow` of planex's source and of its sdist.
 - License: MIT, Copyright (c) 2018-2026 Dr. Tsung-Wei Huang; the full text is `external_dependencies/taskflow/LICENSE`
+  (and in the `licenses` folder of planex's wheel).
+
+## The SIMD headers of ngcore
+
+- Project: ngcore, the core library of Netgen, https://github.com/NGSolve/netgen (`libsrc/core`), by Joachim Schöberl
+  and Matthias Hochsteger; Netgen's authors are listed in `external_dependencies/ngcore_simd/AUTHORS`.
+- Version: 6.2.2607-173-g5bb3cbc2, header-only, compiled in under the namespace `planex2d_simd`.
+- Source: the folder `external_dependencies/ngcore_simd` of planex's source and of its sdist: `simd.hpp`,
+  `simd_arm64.hpp`, `simd_avx.hpp`, `simd_avx512.hpp`, `simd_generic.hpp`, `simd_math.hpp` and `simd_sse.hpp`,
+  unchanged. `ngcore_api.hpp` and `array.hpp` beside them are planex's own and stand in for ngcore's files of those
+  names.
+- License: GNU Lesser General Public License version 2.1; the full text is `external_dependencies/ngcore_simd/LICENSE`
   (and in the `licenses` folder of planex's wheel).
 
 ## Libraries planex uses but does not include

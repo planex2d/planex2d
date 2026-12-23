@@ -84,6 +84,8 @@ namespace planex2d {
             // the map's, not turned by a shell
             Vector3 NormalAt(const Vertex &uv) const { return Normal(map, uv); }
             Vertex UVOf(const Vector3 &p) const;
+            // the copy the face holds of a point of its surface
+            Vertex UVOf(const Vertex &uv) const;
             // p on the face's surface
             Where Locate(const Vector3 &p) const;
             // the point at uv, its (u, v) known
@@ -97,8 +99,8 @@ namespace planex2d {
                 box.hi = box.hi + v;
                 return *this;
             }
-            Face3d &Rotate(const Axis &axis, double degrees) {
-                planex2d::Rotate(map, axis, degrees);
+            Face3d &Move(const RigidMotion &g) {
+                planex2d::Move(map, g);
                 UpdateBox();
                 return *this;
             }
@@ -149,6 +151,12 @@ namespace planex2d {
             // the normal is the map's; size bounds |f| on the face and scales the error
             template <class F>
             double Integrate(const F &f, double size) const { return FaceIntegral<F>(map, domain, f, {size}).Value(); }
+            // to a thousandth of size over the domain's box only, with how far off it may be
+            template <class F>
+            std::pair<double, double> IntegrateRoughly(const F &f, double size) const {
+                const FaceIntegral<F> made(map, domain, f, {size}, KronrodRule::rough);
+                return {made.Value(), made.Open()};
+            }
             // N values in one pass: f gives an array, each value's size its own
             template <size_t N, class F>
             std::array<double, N> Integrate(const F &f, const std::array<double, N> &size) const { return FaceIntegral<F, N>(map, domain, f, size).Value(); }

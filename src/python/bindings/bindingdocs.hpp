@@ -8,6 +8,9 @@
 
 #include "bindingbase.hpp"
 
+inline constexpr const char *PART_ID_ARG = "    id: the scope of its solids', faces', edges' and vertices' ids (id.Face.1, ...); default the call's kind "
+                                "and a number, counted across the session (Box.1); the part's own id is part.id (Shape.1).\n";
+
 const char *OffsetDoc(const std::string &cls, const std::string &returns, const std::string &raises, const std::string &x);
 
 const char *FieldDoc(const std::string &field, const std::string &whose);

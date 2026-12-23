@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 #include "planex/brep/ssi/intersection.hpp"
+#include "planex/brep/freecurves.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,12 +23,14 @@
 #include <vector>
 
 #include "planex/brep/bezier.hpp"
+#include "planex/brep/facecurvature.hpp"
 #include "planex/brep/freespline3d.hpp"
 #include "planex/brep/ssi/ballcrossings.hpp"
 #include "planex/brep/ssi/chebyshev.hpp"
 #include "planex/brep/ssi/chebyshev2.hpp"
 #include "planex/brep/ssi/cutpoint.hpp"
 #include "planex/brep/ssi/lines.hpp"
+#include "planex/brep/ssi/seamintheway.hpp"
 #include "planex/brep/surfacepartials.hpp"
 #include "planex/core/bbox.hpp"
 #include "planex/core/bbox3.hpp"
@@ -60,7 +63,8 @@ namespace planex2d::ssi {
                 const double eps = std::numeric_limits<double>::epsilon();
                 if (quadric) {
                     const double r = Norm(p - quadric->c);
-                    return 8.0 * eps * (quadric->qSize * r * r + 2.0 * quadric->bSize * r + quadric->kSize);
+                    return 8.0 * eps * (quadric->qSize * r * r + 2.0 * quadric->bSize * r + quadric->kSize) +
+                           2.0 * eps * (Norm(p) + Norm(quadric->c)) * Norm(quadric->Gradient(p));
                 }
                 const Vector3 q = p - centre;
                 const double qq = Dot(q, q), big = qq + major * major + minor * minor, s = qq + major * major - minor * minor;
@@ -87,8 +91,16 @@ namespace planex2d::ssi {
         // a surface with a polynomial equation: not a B-spline, offset or side face, nor a fillet face (its own search)
         bool HasEquation(const SurfaceMap &map) { return !IsParametric(map) && !std::holds_alternative<RollingBallMap>(map); }
 
-        Equation EquationOf(const SurfaceMap &map) {
-            Equation e{QuadricOf(map, Vector3{0.0, 0.0, 0.0})};
+        Equation EquationOf(const SurfaceMap &map, const Vector3 &near) {
+            const Vector3 origin = std::holds_alternative<CylinderMap>(map) ? near : std::visit([](const auto &m) {
+                if constexpr (requires { m.frame.Origin(); })
+                    return m.frame.Origin();
+                else
+                    return Vector3{};
+            }, map);
+            Equation e{QuadricOf(map, origin)};
+            if (e.quadric)
+                e.quadric->c = e.quadric->c + origin;
             if (const TorusMap *t = std::get_if<TorusMap>(&map)) {
                 e.centre = t->frame.Origin();
                 e.axis = t->frame.Normal();
@@ -134,16 +146,31 @@ namespace planex2d::ssi {
 
         double DistanceToSurface(const SurfaceMap &map, const Vector3 &p) { return Norm(p - ToXYZ(map, ToUV(map, p))); }
 
-        // a line's, arc's or circle's point, first and second derivative along its fraction s; none on a spline edge
-        std::optional<std::array<Vector3, 3>> EdgeDerivatives(const Edge3d &e, double s) {
-            return std::visit([&](const auto &c) -> std::optional<std::array<Vector3, 3>> {
+        bool IsWithin(const SurfaceMap &map, const Vector3 &p, double reach) {
+            const BSplineMap *s = std::get_if<BSplineMap>(&map);
+            return s ? s->FootWithin(p, reach).has_value() : DistanceToSurface(map, p) <= reach;
+        }
+
+        // an edge's point, first and second derivative along its fraction s
+        std::array<Vector3, 3> EdgeDerivatives(const Edge3d &e, double s) {
+            return std::visit([&](const auto &c) -> std::array<Vector3, 3> {
                 using C = std::decay_t<decltype(c)>;
-                if constexpr (std::is_same_v<C, Line3d> || std::is_same_v<C, Arc3d> || std::is_same_v<C, Circle3d>) {
-                    const Vertex uv = c.curve.PointAtFraction(s);
-                    Vertex d1, d2;
+                if constexpr (std::is_same_v<C, FreeSpline3d>) {
+                    const double span = c.curve.Last() - c.curve.First(), u = c.curve.First() + s * span;
+                    return {c.curve.At(u), c.curve.At(u, 1) * span, c.curve.At(u, 2) * (span * span)};
+                } else {
+                    Vertex uv, d1, d2;
+                    if constexpr (std::is_same_v<C, Spline3d>) {
+                        const Curve<double, Vertex> &k = c.curve.Segment();
+                        const double span = k.Last() - k.First(), u = k.First() + s * span;
+                        uv = k.At(u);
+                        d1 = k.At(u, 1) * span;
+                        d2 = k.At(u, 2) * (span * span);
+                    } else
+                        uv = c.curve.PointAtFraction(s);
                     if constexpr (std::is_same_v<C, Line3d>)
                         d1 = c.curve.End() - c.curve.Start();
-                    else {
+                    else if constexpr (!std::is_same_v<C, Spline3d>) {
                         double w = 2.0 * std::numbers::pi;
                         if constexpr (std::is_same_v<C, Arc3d>)
                             w = c.curve.Sweep();
@@ -152,34 +179,31 @@ namespace planex2d::ssi {
                         d2 = r * (-w * w);
                     }
                     const SurfacePartials p = Partials(c.map, uv);
-                    return std::array<Vector3, 3>{ToXYZ(c.map, uv), p.u * d1.x + p.v * d1.y,
-                                                  p.uu * (d1.x * d1.x) + p.uv * (2.0 * d1.x * d1.y) + p.vv * (d1.y * d1.y) + p.u * d2.x + p.v * d2.y};
-                } else
-                    return std::nullopt;
+                    return {ToXYZ(c.map, uv), p.u * d1.x + p.v * d1.y,
+                            p.uu * (d1.x * d1.x) + p.uv * (2.0 * d1.x * d1.y) + p.vv * (d1.y * d1.y) + p.u * d2.x + p.v * d2.y};
+                }
             }, e.curve);
         }
 
-        // Newton stops where a step no longer lowers the slope: its last bits. None on a spline edge
+        bool IsSplineEdge(const Edge3d &e) { return std::holds_alternative<Spline3d>(e.curve) || std::holds_alternative<FreeSpline3d>(e.curve); }
+
+        // Newton stops where a step no longer lowers the slope: its last bits
         std::optional<Vector3> TouchPolished(const Edge3d &e, const Equation &f, double t) {
             const auto along = [&](double s) { return EdgeDerivatives(e, s); };
             const auto slope = [&](const std::array<Vector3, 3> &x) { return Dot(f.Gradient(x[0]), x[1]); };
-            std::optional<std::array<Vector3, 3>> x = along(t);
-            if (!x)
-                return std::nullopt;
+            std::array<Vector3, 3> x = along(t);
             for (int k = 0; k < 64; ++k) {
-                const double g = slope(*x), dg = f.Bend(x->at(0), x->at(1)) + Dot(f.Gradient(x->at(0)), x->at(2));
+                const double g = slope(x), dg = f.Bend(x[0], x[1]) + Dot(f.Gradient(x[0]), x[2]);
                 if (g == 0.0)
-                    return x->at(0);
+                    return x[0];
                 if (dg == 0.0 || !std::isfinite(dg))
                     return std::nullopt;
                 const double next = t - g / dg;
                 if (next == t)
-                    return x->at(0);
-                const std::optional<std::array<Vector3, 3>> y = along(next);
-                if (!y)
-                    return std::nullopt;
-                if (std::abs(slope(*y)) >= std::abs(g))
-                    return x->at(0);
+                    return x[0];
+                const std::array<Vector3, 3> y = along(next);
+                if (std::abs(slope(y)) >= std::abs(g))
+                    return x[0];
                 t = next;
                 x = y;
             }
@@ -188,8 +212,9 @@ namespace planex2d::ssi {
 
         // the edge's point of touch with a surface, near its parameter t: polished on the surface's equation; on a B-spline
         // face the point of `TouchesAlong`'s proven root, as found
-        std::optional<Vector3> TouchPoint(const Edge3d &e, const SurfaceMap &onto, double t) {
-            return !HasEquation(onto) ? std::optional<Vector3>(PointOn(e, t)) : TouchPolished(e, EquationOf(onto), t);
+        // none on a spline edge (its grazes are left out, told) but where asked for
+        std::optional<Vector3> TouchPoint(const Edge3d &e, const SurfaceMap &onto, double t, bool isAsked = false) {
+            return !HasEquation(onto) ? std::optional<Vector3>(PointOn(e, t)) : IsSplineEdge(e) && !isAsked ? std::nullopt : TouchPolished(e, EquationOf(onto, PointOn(e, t)), t);
         }
 
         // the surface's equation along the edge in Chebyshev form on each of 16 stretches (degree 16), each root bisected on the
@@ -371,15 +396,81 @@ namespace planex2d::ssi {
             return pieces;
         }
 
+        // whether a curve, of its degree in t from t0 to t1, runs in the surface there. On one patch, of degrees m and n, a surface of degree 2 m n at most, it
+        // meets the surface in 2 m n times its degree points at most or lies in it: one more on it to rounding, its feet on one patch, tell. Where the
+        // feet lie on several, each run of them and each stretch between two runs by itself, down to the fit
+        template <class At>
+        bool RunsIn(const BSplineMap &map, const At &at, size_t degree, double t0, double t1) {
+            const size_t most = 2 * map.uDegree * map.vDegree * degree;
+            // a foot within the fit of a knot line lies on both its patches: the first and the last span each way
+            const auto spansOf = [](const std::vector<double> &knots, size_t p, size_t count, double scale, double x) {
+                const auto at = [&](double y) { return std::upper_bound(knots.begin() + (std::ptrdiff_t)p + 1, knots.begin() + (std::ptrdiff_t)count, y / scale) - knots.begin(); };
+                return std::array<std::ptrdiff_t, 2>{at(x - fitTolerance), at(x + fitTolerance)};
+            };
+            struct Foot {
+                double t = 0.0;
+                Vector3 x;
+                std::array<std::array<std::ptrdiff_t, 2>, 2> spans{};
+            };
+            std::vector<std::pair<double, double>> open{{t0, t1}};
+            // a curve along the seam of a closed surface changes sides without end: not told
+            for (size_t asked = 0; !open.empty(); ++asked) {
+                if (asked == 64)
+                    return false;
+                const auto [a, b] = open.back();
+                open.pop_back();
+                std::vector<Foot> feet(most + 1);
+                // the middle one first: most edges are told by it
+                for (size_t k = 0; k <= most; ++k) {
+                    const size_t j = (k + most / 2) % (most + 1);
+                    Foot &f = feet[j];
+                    f.t = j == 0 ? a : j == most ? b : Node(a, b, most - j, most);
+                    f.x = at(f.t);
+                    const std::optional<Vertex> uv = map.FootWithin(f.x, PointRounding(Norm(f.x)));
+                    if (!uv)
+                        return false;
+                    f.spans = {spansOf(map.uKnots, map.uDegree, map.UCount(), map.uScale, uv->x), spansOf(map.vKnots, map.vDegree, map.VCount(), map.vScale, uv->y)};
+                }
+                std::vector<std::pair<size_t, size_t>> runs;
+                for (size_t i = 0; i <= most; i = runs.back().second + 1) {
+                    std::array<std::array<std::ptrdiff_t, 2>, 2> common = feet[i].spans;
+                    size_t j = i;
+                    for (; j < most; ++j) {
+                        auto with = common;
+                        for (size_t d = 0; d < 2; ++d)
+                            with[d] = {std::max(common[d][0], feet[j + 1].spans[d][0]), std::min(common[d][1], feet[j + 1].spans[d][1])};
+                        if (with[0][0] > with[0][1] || with[1][0] > with[1][1])
+                            break;
+                        common = with;
+                    }
+                    runs.push_back({i, j});
+                }
+                const auto ask = [&](size_t i, size_t j) {
+                    if (Norm(feet[j].x - feet[i].x) > fitTolerance)
+                        open.push_back({feet[i].t, feet[j].t});
+                };
+                for (size_t r = 0; r < runs.size() && runs.size() > 1; ++r) {
+                    ask(runs[r].first, runs[r].second);
+                    if (r + 1 < runs.size())
+                        ask(runs[r].second, runs[r + 1].first);
+                }
+            }
+            return true;
+        }
+
         // the touches of an edge (a line, an arc or a circle) and a B-spline face on a piece where the crossings' search did not
         // settle: their parameters appended to touches in order, each at a distance of a thousandfold rounding from the last; false
         // where the edge is of another kind, the search did not settle either or found none (the edge runs in the face)
+        // where it runs in the face between two neighbours of its 17 points a tangency inside is no single point there, only the borders are asked
         bool TouchesAlong(const Edge3d &e, const BSplineMap &map, const PiercePiece &p, std::vector<double> &touches) {
-            if (!EdgeDerivatives(e, 0.0))
+            if (IsSplineEdge(e))
                 return false;
             const auto at = [&](double t) { return PointOn(e, t); };
-            const auto slope = [&](double t) { return EdgeDerivatives(e, t)->at(1); };
-            const BSplineMap::Crossings found = map.TouchesOf(at, slope, p.degree, p.t0, p.t1, p.reach);
+            bool isRunning = false;
+            for (int k = 0; k < 16 && !isRunning; ++k)
+                isRunning = RunsIn(map, at, p.degree, p.t0 + (p.t1 - p.t0) * k / 16.0, p.t0 + (p.t1 - p.t0) * (k + 1) / 16.0);
+            const auto slope = [&](double t) { return EdgeDerivatives(e, t)[1]; };
+            const BSplineMap::Crossings found = map.TouchesOf(at, slope, p.degree, p.t0, p.t1, p.reach, isRunning);
             for (const BSplineMap::Crossing &c : found.at)
                 if (touches.empty() || c.t - touches.back() > 1e3 * std::numeric_limits<double>::epsilon())
                     touches.push_back(c.t);
@@ -398,6 +489,11 @@ namespace planex2d::ssi {
                     ends.push_back({0.0, at(0.0)});
                 if (p.t1 == 1.0)
                     ends.push_back({1.0, at(1.0)});
+                // no crossing of it is a single point: no search could settle
+                if (IsSplineEdge(e) && RunsIn(map, at, p.degree, p.t0, p.t1)) {
+                    out.isRunning = true;
+                    continue;
+                }
                 const BSplineMap::Crossings found = map.CrossingsOf(at, p.degree, p.t0, p.t1, p.reach, ends);
                 if (!found.isSettled && !TouchesAlong(e, map, p, out.doubled))
                     out.isRunning = true;
@@ -543,9 +639,19 @@ namespace planex2d::ssi {
             return out;
         }
 
+        // the sizes a point's distance from a surface is worked out in: its place from the surface's origin and that from the world's
+        double ReachOf(const SurfaceMap &map, const Vector3 &p) {
+            return std::visit([&](const auto &m) {
+                if constexpr (requires { m.frame.Origin(); })
+                    return Norm(m.frame.Origin()) + Norm(p - m.frame.Origin());
+                else
+                    return Norm(p);
+            }, map);
+        }
+
         // precision: the point's own; a face's border may be a fitted picture: known to the fit tolerance, its two sides to twice it
         bool IsOn(const Face3d &f, const Vector3 &p, double precision) {
-            return DistanceToSurface(f.Map(), p) <= precision && (f.Locate(p) != Where::Outside || f.IsOnBorder(p, 2.0 * fitTolerance));
+            return IsWithin(f.Map(), p, precision) && (f.Locate(p) != Where::Outside || f.IsOnBorder(p, 2.0 * fitTolerance));
         }
 
         // a cylinder of a torus's minor radius whose axis is tangent to the torus's centre circle (in its mid-plane, at the
@@ -578,6 +684,23 @@ namespace planex2d::ssi {
             };
             const std::array<double, 2> onCylinder = reach(cylinder), onTorus = reach(torus);
             return (onCylinder[0] >= -within && onTorus[1] <= within) || (onCylinder[1] <= within && onTorus[0] >= -within);
+        }
+
+        // a flat face on one side of another's plane, by its box laid in its own plane, farther off than two faces' boxes may
+        // be: planes parallel to the last digits cross in a line without digits, and along the axes a slanted face's box
+        // reaches far past it
+        bool IsBeside(const Face3d &flat, const Face3d &other) {
+            const PlaneMap *plane = std::get_if<PlaneMap>(&other.Map());
+            if (!plane || !std::holds_alternative<PlaneMap>(flat.Map()))
+                return false;
+            const BBox box = flat.Domain().Box();
+            double lo = std::numeric_limits<double>::infinity(), hi = -lo;
+            for (const Vertex &corner : {Vertex{box.x0, box.y0}, Vertex{box.x1, box.y0}, Vertex{box.x0, box.y1}, Vertex{box.x1, box.y1}}) {
+                const double height = Dot(flat.PointAt(corner) - plane->frame.Origin(), plane->frame.Normal());
+                lo = std::min(lo, height);
+                hi = std::max(hi, height);
+            }
+            return lo > fitTolerance || hi < -fitTolerance;
         }
 
         // a plane at a sphere's radius from its centre touches it at one point: the pair's cut, a point contact. Within the
@@ -682,6 +805,10 @@ namespace planex2d::ssi {
                 why = at ? "a cut point not within the fit tolerance of both surfaces or with no place along its face, at " + PointText(*at) : "the cut of two faces is not clean";
                 return std::nullopt;
             };
+            const auto runsAlong = [&](const Vector3 &at) {
+                why = "a cut that runs along the lines it is looked for on, through " + PointText(at) + ": not built yet";
+                return std::nullopt;
+            };
             const auto isShort = [&](const std::vector<SeededPiece> &pieces) {
                 const std::optional<std::pair<double, Vector3>> span = ShortSpan(cut, pieces);
                 if (span)
@@ -708,6 +835,8 @@ namespace planex2d::ssi {
                           PointText(*seeded.unresolvedAt);
                     return std::nullopt;
                 }
+                if (!seeded.pieces && seeded.alongAt)
+                    return runsAlong(*seeded.alongAt);
                 if (!seeded.pieces)
                     return refused(seeded.unplacedAt);
                 if (isShort(*seeded.pieces))
@@ -729,6 +858,8 @@ namespace planex2d::ssi {
                     }
                 const std::optional<SpecialPoints> special = branches[i].SpecialPointsOf();
                 const SeededCut branch = special ? branches[i].SeededPieces(seeds, special->folds, {}) : SeededCut{};
+                if (!branch.pieces && branch.alongAt)
+                    return runsAlong(*branch.alongAt);
                 if (!branch.pieces)
                     return refused(branch.unplacedAt);
                 if (const std::optional<Vector3> off = OffOther(cut, *branch.pieces))
@@ -808,6 +939,35 @@ namespace planex2d::ssi {
             return out;
         }
 
+        bool IsPoleOf(const SurfaceMap &map, const Vector3 &p) {
+            const SphereMap *s = std::get_if<SphereMap>(&map);
+            return s && Norm(s->frame.ToHV(p)) <= PointRounding(Norm(p));
+        }
+
+        // the picture of a cut that ends at a sphere's pole p, there: a pole has no angle, the cut leaves it along its tangent towards inner (a point of the cut beside
+        // it), so its u is the tangent's. With s the arc length in space, in the pole's plane the cut is t s + k s^2 / 2 + j s^3 / 6 (t the tangent, k and j the second and third
+        // derivatives' parts in that plane): its angle grows by (t x k) / 2, twice over by (t x j) / 3, its distance from the pole by s + O(s^3)
+        struct PolePicture {
+            Vertex uv, d1, d2;
+        };
+        std::optional<PolePicture> PoleLeft(const SurfaceMap &map, const SurfaceMap &a, const SurfaceMap &b, const Vector3 &p, const Vector3 &inner, const Vertex &near, bool isStart) {
+            if (!IsPoleOf(map, p))
+                return std::nullopt;
+            const SphereMap &s = std::get<SphereMap>(map);
+            const Vector3 way = isStart ? inner - p : p - inner;
+            const std::optional<CutPoint> c = CutPointAt(a, b, p, way);
+            if (!c)
+                return std::nullopt;
+            const double sign = Dot(c->tangent, way) < 0.0 ? -1.0 : 1.0, out = isStart ? 1.0 : -1.0;
+            const auto flat = [&](const Vector3 &d) { return Vertex{Dot(d, s.frame.XDirection()), Dot(d, s.frame.YDirection())}; };
+            const Vertex t = flat(c->tangent * sign), k = flat(c->curvature), j = flat(c->third * sign);
+            const double isUp = s.frame.Height(p) < 0.0 ? -1.0 : 1.0;
+            const double angle = std::atan2(t.y * out, t.x * out), turn = 2.0 * std::numbers::pi * s.radius, u = s.radius * angle;
+            const Vertex c1{0.5 * s.radius * Cross(t, k), -isUp * out}, c2{s.radius * Cross(t, j) / 3.0, 0.0};
+            const std::array<Vertex, 3> d = AlongArcLength(c1, c2, {0.0, 0.0});
+            return PolePicture{{u + turn * std::round((near.x - u) / turn), isUp * 0.5 * std::numbers::pi * s.radius}, d[0], d[1]};
+        }
+
         double DistanceTo(const Vertex &q, const std::vector<Edge> &curves) {
             double d = std::numeric_limits<double>::infinity();
             for (const Edge &e : curves)
@@ -815,11 +975,17 @@ namespace planex2d::ssi {
             return d;
         }
 
-        // a line or an arc through from and to (closed: a circle) where every point lies within fit of it
-        std::optional<std::vector<Edge>> ClosedForm(const std::vector<Vertex> &uv, const Vertex &from, const Vertex &to, bool isClosed, double fit) {
+        // a line, else an arc, through from and to (closed: a circle) where every point lies on it within its own of known
+        std::optional<std::vector<Edge>> ClosedForm(const std::vector<Vertex> &uv, const Vertex &from, const Vertex &to, bool isClosed, const std::vector<double> &known) {
+            const auto isThroughAll = [&](const auto &off) {
+                for (size_t k = 0; k < uv.size(); ++k)
+                    if (!(off(uv[k]) <= known[k]))
+                        return false;
+                return true;
+            };
             if (!isClosed) {
                 const Line chord(from, to);
-                if (std::all_of(uv.begin(), uv.end(), [&](const Vertex &q) { return chord.Distance(q) <= fit; }))
+                if (isThroughAll([&](const Vertex &q) { return chord.Distance(q); }))
                     return std::vector<Edge>{chord};
             }
             const size_t n = uv.size();
@@ -830,7 +996,10 @@ namespace planex2d::ssi {
             const double ab = Dot(b - a, b - a), ac = Dot(c - a, c - a);
             const Vertex centre = a + Vertex{(c - a).y * ab - (b - a).y * ac, (b - a).x * ac - (c - a).x * ab} * (1.0 / det);
             const double r = Norm(from - centre);
-            if (!std::all_of(uv.begin(), uv.end(), [&](const Vertex &q) { return std::abs(Norm(q - centre) - r) <= fit; }))
+            if (!isThroughAll([&](const Vertex &q) { return std::abs(Norm(q - centre) - r); }))
+                return std::nullopt;
+            // an arc no higher over its chord than ten times what its points are known to is not told from a line
+            if (!isClosed && Line(from, to).Distance(b) <= 10.0 * *std::max_element(known.begin(), known.end()))
                 return std::nullopt;
             if (isClosed) {
                 double area = 0.0;
@@ -866,6 +1035,16 @@ namespace planex2d::ssi {
                     return p.start + Integral(p, 1.0 - 2.0 * (t - p.a) / (p.b - p.a));
                 }
 
+                // the point at t, on the turn the curve has run to from its start
+                Vertex UVAt(double t) const {
+                    size_t k = 0;
+                    while (k + 1 < pieces.size() && pieces[k].b <= t)
+                        ++k;
+                    const Piece &p = pieces[k];
+                    const double x = 1.0 - 2.0 * (t - p.a) / (p.b - p.a);
+                    return {ChebyshevAt(p.u, x), ChebyshevAt(p.v, x)};
+                }
+
                 // the first three derivatives along the arc length at t
                 std::array<Vertex, 3> DerivativesAt(double t) const {
                     size_t k = 0;
@@ -881,7 +1060,7 @@ namespace planex2d::ssi {
             private:
                 struct Piece {
                     double a = 0.0, b = 0.0, start = 0.0;
-                    std::vector<double> du, dv, ddu, ddv, dddu, dddv;
+                    std::vector<double> du, dv, ddu, ddv, dddu, dddv, u, v;
                 };
                 std::vector<Piece> pieces;
 
@@ -915,7 +1094,8 @@ namespace planex2d::ssi {
                     double tail = 0.0;
                     for (size_t k = d - 2; k <= d; ++k)
                         tail = std::max({tail, std::abs(cu[k]), std::abs(cv[k])});
-                    if (tail > 1e-3 * fit && depth < 20) {
+                    // a curve whose (u, v) jumps settles nowhere: 1024 pieces, then the fit tells its miss
+                    if (tail > 1e-3 * fit && depth < 20 && pieces.size() < 1024) {
                         near = from;
                         Add(uvAt, a, 0.5 * (a + b), near, fit, depth + 1);
                         Add(uvAt, 0.5 * (a + b), b, near, fit, depth + 1);
@@ -924,14 +1104,15 @@ namespace planex2d::ssi {
                     const double start = pieces.empty() ? 0.0 : pieces.back().start + Integral(pieces.back(), -1.0);
                     const std::vector<double> du = ChebyshevDerivative(cu), dv = ChebyshevDerivative(cv);
                     const std::vector<double> ddu = ChebyshevDerivative(du), ddv = ChebyshevDerivative(dv);
-                    pieces.push_back({a, b, start, du, dv, ddu, ddv, ChebyshevDerivative(ddu), ChebyshevDerivative(ddv)});
+                    pieces.push_back({a, b, start, du, dv, ddu, ddv, ChebyshevDerivative(ddu), ChebyshevDerivative(ddv), cu, cv});
                 }
         };
 
         // the septic Hermite piece between two exact points over its own length: its parameter's span h set to the piece's
         // length until they agree to rounding. The points' derivatives are along the arc length; another h makes the piece
         // speed up or slow down, a curvature error that grows as h shrinks (the spans' arc length steps at their joints by
-        // its rounding: knots closing in on a joint never met the curvature target, cone x torus seed 0)
+        // its rounding: knots closing in on a joint never met the curvature target, cone x torus seed 0). Where the rounds do
+        // not close in, the piece bends too sharply to follow the cut yet: the cut's own length h between the two points
         double PieceLength(const PicturePoint &a, const PicturePoint &b, double h) {
             static Timer timing("planex brep fit piece length", false);
             Region timed(timing);
@@ -939,6 +1120,8 @@ namespace planex2d::ssi {
                                                         0.97390652851717172};
             static constexpr std::array<double, 5> weight{0.29552422471475287, 0.26926671930999636, 0.21908636251598204, 0.14945134915058059,
                                                           0.066671344308688138};
+            const double given = h;
+            double last = std::numeric_limits<double>::infinity();
             for (int k = 0; k < 4; ++k) {
                 const Curve<double, Vertex> c = SepticHermite({a.uv, b.uv}, {0.0, h}, {a.d1, b.d1}, {a.d2, b.d2}, {a.d3, b.d3});
                 double length = 0.0;
@@ -946,10 +1129,14 @@ namespace planex2d::ssi {
                     for (const double x : {-node[i], node[i]})
                         length += weight[i] * Norm(c.At(0.5 * h * (1.0 + x), 1));
                 length *= 0.5 * h;
-                const bool isSettled = std::abs(length - h) <= 4.0 * std::numeric_limits<double>::epsilon() * h;
+                const double moved = std::abs(length - h);
+                const bool isSettled = moved <= 4.0 * std::numeric_limits<double>::epsilon() * h;
                 h = length;
                 if (isSettled)
                     break;
+                if (!(moved < last || moved <= PointRounding(0.0) * h))
+                    return given;
+                last = moved;
             }
             return h;
         }
@@ -1014,7 +1201,7 @@ namespace planex2d::ssi {
         // the pieces': the two faces' pictures of one cut, each within fit, may lie twice fit apart), else septic Hermite pieces over
         // the arc length from each point's exact tangent, curvature and third derivative (a loop halved where its length is, so the split stays
         // put, where isHalved). The error chooses the knots: a point half way added where it misses its piece by more than a hundredth of fit;
-        // eight times at most, then none where a point half way misses by more than fit (worst: the last round's largest
+        // eight times, then only where a point half way misses by more than fit, none below the shortest span (worst: the last round's largest
         // miss); none as well where a miss is not finite (points or lengths that are not numbers). known: per end its (u, v)s
         // on a and b where known (on a B-spline face's own edge the foot on the edge's picture; where
         // the cut made the point, else its one foot), else the shared point's copy
@@ -1022,7 +1209,8 @@ namespace planex2d::ssi {
         std::optional<std::vector<Edge>> FittedCurves(const At &uvAt, const Xyz &xyzAt, const ArcLength &arc, const SurfaceMap &map, const SurfaceMap &a,
                                                       const SurfaceMap &b, std::vector<double> at, const Vector3 &start, const Vector3 &end, const Vertex &near,
                                                       double fit, double &worst, bool isHalved, const std::array<bool, 2> &isAtFork,
-                                                      const std::array<EndUVs, 2> &known, const Traced &traced = {}) {
+                                                      const std::array<EndUVs, 2> &known, const Traced &traced = {},
+                                                      const std::array<std::optional<PolePicture>, 2> &poles = {}) {
             static Timer timing("planex brep fitted curves");
             Region timed(timing);
             static Timer starting("planex brep fit first points"), halving("planex brep fit points between"), closing("planex brep fit closed form"),
@@ -1030,15 +1218,32 @@ namespace planex2d::ssi {
                 copying("planex brep fit end copies"), branching("planex brep fit fork branch");
             std::optional<Region> phase;
             phase.emplace(starting);
+            // on the turn the arc length has followed the cut to: beside a pole u may run more than half a turn from one point to the
+            // next, where the copy nearest the one before is a turn off (a cone's turns are counted about its axis in its window)
             const auto exactAt = [&](double t, const Vertex &from, const Vector3 &point, bool isShared, const EndUVs &end) {
-                return ExactAt(uvAt, arc, map, a, b, t, from, point, isShared, end, traced);
+                PicturePoint p = ExactAt(uvAt, arc, map, a, b, t, from, point, isShared, end, traced);
+                if (!std::holds_alternative<ConeMap>(map))
+                    p.uv = NearestCopy(map, p.uv, arc.UVAt(t));
+                return p;
             };
             const double target = 0.01 * fit;
+            // a line and an arc are taken for exact ever after (`PrecisionOf`)
+            double size = 0.0;
+            for (const double t : at)
+                size = std::max(size, NormInf(uvAt(t, near)));
+            // each point to its rounding, or to ten times its noise where the surfaces nearly touch: across the cut, along both of them
+            const auto knownTo = [exact = PointRounding(size)](const PicturePoint &p) { return std::max(exact, 10.0 * p.noise); };
             // an end at a B-spline surface's pole: its place on the row (each a direction out of the pole) the tracer's, its derivatives left free on
             // both faces
             const std::array<bool, 2> isAtPole{PoleRowAt(a, start) || PoleRowAt(b, start), PoleRowAt(a, end) || PoleRowAt(b, end)};
             std::vector<PicturePoint> pts;
             for (size_t k = 0; k < at.size(); ++k) {
+                if (const std::optional<PolePicture> *pole = k == 0 ? &poles[0] : k + 1 == at.size() ? &poles[1] : nullptr; pole && *pole) {
+                    const double none = std::numeric_limits<double>::quiet_NaN();
+                    const Vertex uv = k == 0 ? (*pole)->uv : NearestCopy(map, (*pole)->uv, pts.back().uv);
+                    pts.push_back({uv, {none, none}, {none, none}, {none, none}, std::numeric_limits<double>::epsilon()});
+                    continue;
+                }
                 const Vertex from = pts.empty() ? near : Beside(map, pts.back().uv, near);
                 // at a fork the two surfaces touch: their normals give the cut neither a point nor a direction, the tracer does
                 if ((k == 0 && (isAtFork[0] || isAtPole[0])) || (k + 1 == at.size() && (isAtFork[1] || isAtPole[1]))) {
@@ -1063,15 +1268,30 @@ namespace planex2d::ssi {
             };
             pts.front().uv = endUV(pts.front().uv, first, isPole[0], start);
             pts.back().uv = endUV(pts.back().uv, last, isPole[1], end);
+            // two planes meet in a line
+            if (std::holds_alternative<PlaneMap>(a) && std::holds_alternative<PlaneMap>(b)) {
+                worst = 0.0;
+                return std::vector<Edge>{Line(pts.front().uv, pts.back().uv)};
+            }
             const bool isClosed = pts.front().uv == pts.back().uv;
             // a fork's branch the one towards the next exact point: its tangent and curvature exact (reversed at the end, the
             // piece runs into the fork)
             phase.emplace(branching);
             std::array<bool, 2> isBranch{false, false};
+            for (const size_t end : {0, 1})
+                if (poles[end]) {
+                    PicturePoint &p = end == 0 ? pts.front() : pts.back();
+                    p.d1 = poles[end]->d1;
+                    p.d2 = poles[end]->d2;
+                    isBranch[end] = true;
+                }
             for (const bool isStart : {true, false})
                 if (isAtFork[isStart ? 0 : 1]) {
                     const size_t k = isStart ? 0 : pts.size() - 1;
-                    std::optional<CutPoint> c = ForkBranch(a, b, isStart ? start : end, ToXYZ(map, pts[isStart ? 1 : k - 1].uv));
+                    // towards the tracer's own direction there: the next exact point may lie past a sharp bend, nearer to the other branch
+                    const Vertex d = arc.DerivativesAt(at[k])[0];
+                    const SurfacePartials m = Partials(map, pts[k].uv);
+                    std::optional<CutPoint> c = ForkBranch(a, b, isStart ? start : end, (isStart ? start : end) + (m.u * d.x + m.v * d.y) * (isStart ? 1.0 : -1.0));
                     if (!c)
                         continue;
                     c->tangent = c->tangent * (isStart ? 1.0 : -1.0);
@@ -1085,6 +1305,8 @@ namespace planex2d::ssi {
             // kept: per interval the exact point half way carried over from the round before (an interval not split keeps its
             // ends, so its point half way is the same)
             std::vector<std::optional<PicturePoint>> kept;
+            // per round how many intervals miss by more than the fit
+            std::vector<size_t> missed;
             for (int round = 0;; ++round) {
                 phase.emplace(halving);
                 // a free end's (a pole's, a fork's) derivatives extrapolated over the spans' arc length from the two points
@@ -1113,12 +1335,18 @@ namespace planex2d::ssi {
                 }
                 phase.emplace(closing);
                 std::vector<double> miss(between.size()), noise(between.size(), 0.0);
-                std::optional<std::vector<Edge>> curves = ClosedForm(uv, uv.front(), uv.back(), isClosed, target);
-                for (size_t k = 0; curves && k < between.size(); ++k)
+                std::vector<double> known;
+                for (const PicturePoint &p : pts)
+                    known.push_back(knownTo(p));
+                std::optional<std::vector<Edge>> curves = ClosedForm(uv, uv.front(), uv.back(), isClosed, known);
+                bool isExact = curves.has_value();
+                for (size_t k = 0; curves && k < between.size(); ++k) {
                     miss[k] = DistanceTo(middles[k], *curves);
+                    isExact = isExact && miss[k] <= knownTo(between[k]);
+                }
                 std::vector<Curve<double, Vertex>> pieces;
                 size_t split = uv.size() - 1;
-                if (!curves || std::any_of(miss.begin(), miss.end(), [&](double m) { return m > target; })) {
+                if (!isExact) {
                     phase.emplace(piecing);
                     if (isClosed && isHalved)
                         for (split = 1; split + 2 < uv.size() && length[split + 1] <= 0.5 * length.back();)
@@ -1140,7 +1368,10 @@ namespace planex2d::ssi {
                     for (size_t k = 0; k < between.size(); ++k) {
                         const Curve<double, Vertex> &c = pieces[k < split ? 0 : 1];
                         const double u = c.Project(middles[k], length[k], length[k + 1]);
-                        miss[k] = Norm(c.At(u) - middles[k]);
+                        const Vertex off = c.At(u) - middles[k];
+                        // near a sphere's pole a step in u is worth less and less in space
+                        const SphereMap *ball = std::get_if<SphereMap>(&map);
+                        miss[k] = ball ? Norm(Vertex{off.x * std::abs(std::cos(middles[k].y / ball->radius)), off.y}) : Norm(off);
                         // a miss within ten times the points' own noise is noise: a split for it only makes the next worse
                         noise[k] = 10.0 * std::max({pts[k].noise, pts[k + 1].noise, between[k].noise});
                     }
@@ -1152,8 +1383,15 @@ namespace planex2d::ssi {
                     if (!std::isfinite(miss[k]))
                         return std::nullopt;
                     worst = std::max(worst, miss[k]);
-                    isSplit[k] = pieces.empty() ? miss[k] > fit : miss[k] > std::max(target, noise[k]);
+                    isSplit[k] = pieces.empty() ? miss[k] > fit : miss[k] > (round < 8 ? std::max(target, noise[k]) : fit);
+                    if (isSplit[k] && length[k + 1] - length[k] < 2.0 * shortSpan)
+                        return std::nullopt;
                 }
+                // a bend too sharp for its interval is in one half of it, or beside the joint in two; where no half has gained in two
+                // rounds the points lie on no smooth curve
+                missed.push_back((size_t)std::ranges::count_if(miss, [&](double m) { return m > fit; }));
+                if (round >= 8 && missed[(size_t)round] >= 4 * std::max<size_t>(1, missed[(size_t)round - 2]))
+                    return std::nullopt;
                 // graded next to a split: an interval beside a halved one is halved too where it would be more than twice as
                 // long as the halves, so that the error changes gradually there (a long one left beside halved ones stood out
                 // on its own, cone x torus seed 0); the starting spacing is left as it is
@@ -1180,7 +1418,7 @@ namespace planex2d::ssi {
                     denser.push_back(at[k + 1]);
                     morePts.push_back(pts[k + 1]);
                 }
-                if (denser.size() != at.size() && round < 8) {
+                if (denser.size() != at.size() && round < 40) {
                     at = std::move(denser);
                     pts = std::move(morePts);
                     kept = std::move(carried);
@@ -1204,6 +1442,16 @@ namespace planex2d::ssi {
                 }
                 return edges;
             }
+        }
+
+        // uvAt's (u, v), at an end on a sphere's pole the picture's own there
+        template <class At>
+        Vertex PoleOr(const SurfaceMap &map, const std::array<std::optional<PolePicture>, 2> &poles, const std::vector<double> &at, double t, const Vertex &from, const At &uvAt) {
+            if (t == at.front() && poles[0])
+                return poles[0]->uv;
+            if (t == at.back() && poles[1])
+                return NearestCopy(map, poles[1]->uv, from);
+            return uvAt(t, from);
         }
 
         // a part of a piece (no joint inside) on the flat face from its spans: span s at tau the parameter s + tau; four
@@ -1239,9 +1487,12 @@ namespace planex2d::ssi {
                                     ? uvAt(at[1], {0.5 * (window.x0 + window.x1), 0.5 * (window.y0 + window.y1)})
                                     : cut.FlatFace().UVOf(xyzAt(at[1]));
             past = near;
-            const ArcLength arc(uvAt, breaks, near, fit);
             const SurfaceMap &flat = cut.FlatFace().Map();
-            return FittedCurves(uvAt, xyzAt, arc, flat, flat, cut.OtherFace().Map(), at, start, end, near, fit, worst, true, isAtFork, known);
+            const std::array<std::optional<PolePicture>, 2> poles{isAtFork[0] ? std::nullopt : PoleLeft(flat, flat, cut.OtherFace().Map(), start, xyzAt(at[1]), near, true),
+                                                                  isAtFork[1] ? std::nullopt : PoleLeft(flat, flat, cut.OtherFace().Map(), end, xyzAt(at[at.size() - 2]), near, false)};
+            const auto uvThere = [&](double t, const Vertex &from) { return PoleOr(flat, poles, at, t, from, uvAt); };
+            const ArcLength arc(uvThere, breaks, near, fit);
+            return FittedCurves(uvThere, xyzAt, arc, flat, flat, cut.OtherFace().Map(), at, start, end, near, fit, worst, true, isAtFork, known, {}, poles);
         }
 
         // the piece apart at each joint (a B-spline face's patch border), its parts one after another: up to the first
@@ -1303,7 +1554,7 @@ namespace planex2d::ssi {
         for (size_t s = 0; s < pierceStretches; ++s)
             for (size_t j = 0; j <= pierceDegree; ++j)
                 nodes.push_back(PointOn(e, Node((double)s / (double)pierceStretches, (double)(s + 1) / (double)pierceStretches, j, pierceDegree)));
-        const Pierces found = PiercesAlong(e, nodes, PiercePieces(e), face.Map(), EquationOf(face.Map()));
+        const Pierces found = PiercesAlong(e, nodes, PiercePieces(e), face.Map(), EquationOf(face.Map(), PointOn(e, 0.5)));
         std::vector<double> out;
         for (size_t i = 0; i < found.at.size(); ++i)
             if ((found.uv.empty() ? face.Locate(PointOn(e, found.at[i])) : face.LocateAt(found.uv[i])) != Where::Outside)
@@ -1314,7 +1565,7 @@ namespace planex2d::ssi {
     // the pairs whose boxes meet; their junctions first (each edge of one shape against each face of the other once, every
     // pair's forks), then each pair's pieces from its seeds: the junctions found on an edge of one of its faces through
     // the other and its forks; a fork of another pair where it lies on both faces (on a border of its own pair's)
-    Cuts CutsOf(const Shape3d &a, const Shape3d &b, bool withContacts) {
+    Cuts CutsOf(const Shape3d &a, const Shape3d &b, Contacts contacts) {
         static Timer timer("planex brep cut pieces");
         Region reg(timer);
         static const Timer starting("planex brep cut pair starts"), asking("planex brep cut pierce asks"), searching("planex brep cut pierce searches"),
@@ -1328,6 +1579,7 @@ namespace planex2d::ssi {
             std::vector<FoundEvent> foundFolds;
             std::optional<std::array<Quadric, 2>> planes;
             std::vector<Vector3> contactPoints;
+            std::vector<ContactCurve> contacts;
             bool isTouchingAtPoint = false;
             Clock::duration spent{};
         };
@@ -1338,12 +1590,14 @@ namespace planex2d::ssi {
             double t;
         };
         std::vector<Touch> touches;
-        // the exact graze junctions, by edge (isOfA: a's) and the face it grazes; isContact: a point contact (Glue's)
+        // the exact graze junctions, by edge (isOfA: a's) and the face it grazes; isContact: a point contact (Glue's); isEndOnly: a
+        // fork, where a contact line may end but which it need not have on its way
         struct Graze {
             bool isOfA;
             uint32_t edge, face;
             size_t junction;
             bool isContact = false;
+            bool isEndOnly = false;
         };
         std::vector<Graze> grazes;
         // a vertex of one shape (isOfA: a's) on a face of the other, its junction
@@ -1370,7 +1624,7 @@ namespace planex2d::ssi {
         // contacts), none where the face is the twin (`BSplineMap::IsSame`) of one of the edge's (lying on it by knowing);
         // the searches made beforehand (searchOf: by (of a, edge, face))
         const auto isTouchingAll = [&](const Shape3d &s, const Edge3d &e, const Face3d &onto) {
-            return !withContacts && !e.faces.empty() && std::all_of(e.faces.begin(), e.faces.end(), [&](uint32_t f) { return IsTouchingAtPoint(s.Faces()[f], onto); });
+            return contacts != Contacts::every && !e.faces.empty() && std::all_of(e.faces.begin(), e.faces.end(), [&](uint32_t f) { return IsTouchingAtPoint(s.Faces()[f], onto); });
         };
         const auto isTwin = [&](const Shape3d &s, const Edge3d &e, const Face3d &onto) {
             const BSplineMap *m = std::get_if<BSplineMap>(&onto.Map());
@@ -1453,8 +1707,14 @@ namespace planex2d::ssi {
                 if (!isNear(task, v))
                     continue;
                 const Vector3 &p = s.Vertices()[v].point;
-                const double precision = endPrecision(task, v);
-                if (*feet[task.isOfA ? 0 : 1][v * other.Faces().size() + face].distance > precision)
+                const double precision = endPrecision(task, v), off = *feet[task.isOfA ? 0 : 1][v * other.Faces().size() + face].distance;
+                // a whole ball's pole (its seam's end, no edge of the body) the cut passes within the fit of, not through it: the
+                // cut's picture turns half round there
+                if (off > precision && e.faces.size() == 1 && IsPoleOf(s.Faces()[e.faces[0]].Map(), p) &&
+                    off <= fitTolerance * Norm(Cross(Normalized(onto.NormalAt(onto.UVOf(p))), std::get<SphereMap>(s.Faces()[e.faces[0]].Map()).frame.Normal())) &&
+                    (onto.Locate(p) != Where::Outside || onto.IsOnBorder(p, 2.0 * fitTolerance)))
+                    throw SeamInTheWay("a cut passes " + NumberText(off, 2) + " beside the pole of a ball, at " + PointText(p) + ": not built yet", task.isOfA, e.faces[0], p);
+                if (off > precision)
                     continue;
                 if (onto.Locate(p) != Where::Outside || onto.IsOnBorder(p, 2.0 * fitTolerance))
                     task.steps.push_back({PierceStep::Kind::rest, v, p, precision});
@@ -1475,7 +1735,7 @@ namespace planex2d::ssi {
             const auto isOnSurface = [&] {
                 for (int k = 0; k <= 16; ++k) {
                     const Vector3 x = PointOn(e, k / 16.0);
-                    if (DistanceToSurface(onto.Map(), x) > std::max(PrecisionOf(e, x), tube))
+                    if (!IsWithin(onto.Map(), x, std::max(PrecisionOf(e, x), tube)))
                         return false;
                 }
                 return true;
@@ -1494,9 +1754,20 @@ namespace planex2d::ssi {
                 if (tube == 0.0)
                     return false;
                 for (int k = 0; k <= 16; ++k)
-                    if (DistanceToSurface(onto.Map(), PointOn(e, t0 + (t1 - t0) * k / 16.0)) > tube)
+                    if (!IsWithin(onto.Map(), PointOn(e, t0 + (t1 - t0) * k / 16.0), tube))
                         return false;
                 return true;
+            };
+            // a fitted edge's point lies on its faces' surfaces to its fit only: where they and the face meet, within that fit
+            const auto met = [&](const Vector3 &x) {
+                if (PrecisionOf(e, x) != fitTolerance)
+                    return x;
+                std::vector<const SurfaceMap *> maps{&onto.Map()};
+                for (const uint32_t f : e.faces)
+                    if (const SurfaceMap *own = &s.Faces()[f].Map(); own != maps.back())
+                        maps.push_back(own);
+                const Vector3 y = Snapped(maps, x);
+                return Norm(y - x) <= fitTolerance ? y : x;
             };
             for (size_t r = 0; r < found.at.size(); ++r) {
                 const double t = found.at[r];
@@ -1509,10 +1780,11 @@ namespace planex2d::ssi {
                         task.steps.push_back({PierceStep::Kind::touch, 0, x, 0.0, middle});
                     continue;
                 }
-                const Vector3 x = PointOn(e, t);
+                const Vector3 x = met(PointOn(e, t));
                 if (!std::isfinite(x.x) || !std::isfinite(x.y) || !std::isfinite(x.z))
                     throw std::invalid_argument("a crossing of an edge with a face is not a number");
-                if (const double precision = std::max(PrecisionOf(e, x), tube); IsOn(onto, x, precision))
+                // a root lies on the surface to the rounding of its distance: beside the world's origin more than the point's own
+                if (const double precision = std::max(PrecisionOf(e, x), tube); IsOn(onto, x, std::max(precision, PointRounding(ReachOf(onto.Map(), x)))))
                     task.steps.push_back({PierceStep::Kind::root, 0, x, precision, 0.0, r < found.uv.size() ? std::optional<Vertex>(found.uv[r]) : std::nullopt});
             }
             for (const double t : found.doubled) {
@@ -1550,6 +1822,38 @@ namespace planex2d::ssi {
         };
         std::vector<Pending> pending;
         std::set<std::pair<uint32_t, uint32_t>> cutPairs;
+        std::set<std::tuple<uint32_t, uint32_t, size_t>> forksOf;
+        std::set<std::pair<uint32_t, uint32_t>> touchingPairs;
+        // asked at one point of the line inside both faces, from its middle on (a sphere's pole is none): where b's surface came to
+        // a's other side the line would end in a crossing. A line on a face's border has no such point: an edge of that shape already
+        const auto isThin = [&](const ContactCurve &c, uint32_t fa, uint32_t fb) {
+            const Face3d &faceA = a.Faces()[fa], &faceB = b.Faces()[fb];
+            const size_t count = c.points.size();
+            size_t m = count / 2, asked = 0;
+            for (; asked < count && (faceA.Locate(c.points[m]) != Where::Inside || faceB.Locate(c.points[m]) != Where::Inside); ++asked)
+                m = (m + 1) % count;
+            if (asked == count)
+                return false;
+            const Vector3 &x = c.points[m], along = Normalized(c.points[std::min(m + 1, count - 1)] - c.points[m > 0 ? m - 1 : 0]);
+            const Vector3 na = Normalized(faceA.NormalAt(faceA.UVOf(x))) * (a.IsTurned(fa) ? -1.0 : 1.0), nb = Normalized(faceB.NormalAt(faceB.UVOf(x))) * (b.IsTurned(fb) ? -1.0 : 1.0);
+            if ((Dot(na, nb) > 0.0) != (contacts == Contacts::thinTakenOff))
+                return false;
+            const Vector3 across = Normalized(Cross(na, along));
+            const double bendA = NormalCurvatureAlong(faceA.Map(), x, na, across), bendB = NormalCurvatureAlong(faceB.Map(), x, na, across);
+            if (std::abs(bendA - bendB) <= PointRounding(0.0) * (std::abs(bendA) + std::abs(bendB)))
+                throw std::invalid_argument("face " + a.FaceText(fa) + " and face " + b.FaceText(fb) + " touch along a line through " + PointText(x) +
+                                            " and bend alike across it: not built yet");
+            return bendB < bendA;
+        };
+        const auto contactsOf = [&](const FlatCut &cut, uint32_t fa, uint32_t fb, bool mayTouchAlong) {
+            if (contacts == Contacts::leftOut || (contacts != Contacts::every && !(cut.HasContactLines() && mayTouchAlong)))
+                return std::vector<ContactCurve>{};
+            if (contacts == Contacts::every)
+                return cut.Contacts();
+            std::vector<ContactCurve> out = cut.SurfaceContacts();
+            std::erase_if(out, [&](const ContactCurve &c) { return c.points.size() < 2 || !isThin(c, fa, fb); });
+            return out;
+        };
         // the pairs whose boxes meet first, each reading only the two shapes: its
         // one-surface test, flat cut and special points (a contact traced off the other surface, `FlatCut::Contacts` on the
         // search's way to its prism mesh: refused); then the pierce searches the pairs ask for, in the order they ask;
@@ -1569,7 +1873,7 @@ namespace planex2d::ssi {
         std::vector<PairStart> starts;
         for (uint32_t fa = 0; fa < (uint32_t)a.Faces().size(); ++fa)
             for (uint32_t fb = 0; fb < (uint32_t)b.Faces().size(); ++fb)
-                if (boxesA[fa].Overlaps(boxesB[fb], fitTolerance))
+                if (boxesA[fa].Overlaps(boxesB[fb], fitTolerance) && !IsBeside(a.Faces()[fa], b.Faces()[fb]) && !IsBeside(b.Faces()[fb], a.Faces()[fa]))
                     starts.push_back({fa, fb});
         phase.emplace(starting);
         // each pair's start on threads (it reads the two shapes, writes its own start)
@@ -1698,7 +2002,7 @@ namespace planex2d::ssi {
                                                     : std::holds_alternative<FreeSpline3d>(e.curve)                ? 2
                                                     : picture && std::holds_alternative<PlaneMap>(picture->map) ? 4
                                                                                                                    : 3]);
-                        searches[k].found = PiercesAlong(e, nodes, pieces, onto.Map(), EquationOf(onto.Map()));
+                        searches[k].found = PiercesAlong(e, nodes, pieces, onto.Map(), EquationOf(onto.Map(), PointOn(e, 0.5)));
                     } else
                         searches[k].found.isLying = HasEquation(onto.Map()) &&
                                                     std::all_of(nodes.begin(), nodes.end(), [&](const Vector3 &x) { return DistanceToSurface(onto.Map(), x) <= PrecisionOf(e, x); });
@@ -1795,18 +2099,71 @@ namespace planex2d::ssi {
                 if (const double precision = PointRounding(Norm(x)); IsOn(faceA, x, precision) && IsOn(faceB, x, precision)) {
                     junction = junctions.Add(x, true, precision);
                     seeds.emplace(fa, fb, junction);
+                    forksOf.emplace(fa, fb, junction);
                 }
                 if (!planes)
                     forks.push_back({junction, junction != none, x, special->forkBoxes[q][0], special->forkBoxes[q][1]});
             }
             pending.push_back({fa, fb, *cut, special->folds, forks, special->foundFolds, planes,
-                               withContacts ? cut->ContactPointsOf(*special) : std::vector<Vector3>{},
-                               IsTouchingAtPoint(faceA, faceB), start.spent});
+                               contacts == Contacts::every ? cut->ContactPointsOf(*special) : std::vector<Vector3>{},
+                               contactsOf(*cut, fa, fb, planes || !special || special->mayTouchAlong), IsTouchingAtPoint(faceA, faceB), start.spent});
+            if (!pending.back().contacts.empty())
+                touchingPairs.emplace(fa, fb);
             cutPairs.emplace(fa, fb);
         }
+        // two faces that touch along a line touch at its end the edge of theirs it leaves them by: known there, though the
+        // edge's own search may not have told it (its distance from the other face above the equation's rounding)
+        for (const Pending &p : pending)
+            for (const ContactCurve &c : p.contacts)
+                for (int side = 0; !c.isClosed && side < 2; ++side) {
+                    const ContactEnd &end = c.ends[side];
+                    const Vector3 &here = side == 0 ? c.points.front() : c.points.back();
+                    const double period = p.cut.LinesPeriod();
+                    const auto isAtEnd = [&](const Vector3 &x) {
+                        double at = p.cut.LineCoordinateOf(p.cut.ParametersOf(x));
+                        if (period > 0.0)
+                            at += period * std::round((0.5 * (end.lo + end.hi) - at) / period);
+                        return at >= end.lo && at <= end.hi;
+                    };
+                    std::optional<Touch> nearest;
+                    bool isTold = false;
+                    for (const bool isOfA : {true, false}) {
+                        const Shape3d &own = isOfA ? a : b, &other = isOfA ? b : a;
+                        const uint32_t face = isOfA ? p.a : p.b, onto = isOfA ? p.b : p.a;
+                        const std::vector<uint32_t> edges = own.Faces()[face].Edges3d();
+                        const auto isEdge = [&](uint32_t e) { return std::ranges::find(edges, e) != edges.end(); };
+                        isTold = isTold || std::ranges::any_of(touches, [&](const Touch &t) { return t.isOfA == isOfA && t.face == onto && isEdge(t.edge) && isAtEnd(t.point); }) ||
+                                 std::ranges::any_of(resting, [&](const Resting &r) {
+                                     return r.isOfA == isOfA && r.face == onto && isAtEnd(own.Vertices()[r.vertex].point) &&
+                                            std::ranges::any_of(edges, [&](uint32_t e) { return own.Edges()[e].start == r.vertex || own.Edges()[e].end == r.vertex; });
+                                 });
+                        const SurfaceMap &surface = other.Faces()[onto].Map();
+                        for (const uint32_t e : edges) {
+                            // an edge that lies on the other face touches it all along: the line runs on it, it leaves by another
+                            if (std::ranges::any_of(out.lying, [&](const LyingEdge &l) { return l.isOfA == isOfA && l.edge == e && l.face == onto; }))
+                                continue;
+                            const double t = own.Edges()[e].NearestFraction(here);
+                            const std::optional<Vector3> x = TouchPoint(own.Edges()[e], surface, t, true);
+                            if (x && isAtEnd(*x) && DistanceToSurface(surface, *x) <= PrecisionOf(own.Edges()[e], *x) && (!nearest || Norm(*x - here) < Norm(nearest->point - here)))
+                                nearest = Touch{isOfA, e, onto, *x, t};
+                        }
+                    }
+                    if (!isTold && nearest)
+                        touches.push_back(*nearest);
+                }
+        // a point on an edge of a and on an edge of b lies on every face of either: it seeds each pair of them, also where the search through one of two faces
+        // that share the edge did not find it (a root on their common border)
+        for (size_t k = 0; k < junctions.FoundOn().size(); ++k)
+            for (const auto &[isOfA, edge] : junctions.FoundOn()[k])
+                for (const auto &[isOtherOfA, on] : junctions.FoundOn()[k])
+                    if (isOfA && !isOtherOfA)
+                        for (const uint32_t f : a.Edges()[edge].faces)
+                            for (const uint32_t g : b.Edges()[on].faces)
+                                seeds.emplace(f, g, k);
         // an edge tangent to the other face's surface runs through a fork of the cut of one of its own faces with that face,
         // or only grazes. The fork: the nearest; the two are one point computed twice, a thousandfold rounding of its size
-        // apart at most. A graze lies on both surfaces, so on the cut of each own face whose surface crosses the other's
+        // apart at most; farther off refused where that own face's surface touches the other's at the edge's point, else no
+        // fork of this place. A graze lies on both surfaces, so on the cut of each own face whose surface crosses the other's
         // there: its vertex on the edge and that cut's end. Unit normals parallel within a thousandfold rounding: the
         // surfaces touch there, no cut through it. A graze where an own face lies on one surface with a face of the other
         // shape that holds the point: the two outlines touch there, a shared point. Else a point contact: left out, with the
@@ -1817,28 +2174,42 @@ namespace planex2d::ssi {
             const Shape3d &other = touch.isOfA ? b : a;
             const double precision = PrecisionOf(edge, touch.point);
             const auto isSeedOf = [&](uint32_t f, size_t k) { return seeds.contains(touch.isOfA ? std::tuple{f, touch.face, k} : std::tuple{touch.face, f, k}); };
-            size_t fork = none;
-            for (size_t k = 0; k < junctions.Size(); ++k)
-                if (junctions.IsFork(k) && std::any_of(own.begin(), own.end(), [&](uint32_t f) { return isSeedOf(f, k); }) &&
-                    (fork == none || Norm(junctions.At(k) - touch.point) < Norm(junctions.At(fork) - touch.point)))
-                    fork = k;
+            const SurfaceMap &onto = other.Faces()[touch.face].Map();
+            const auto pairOf = [&](uint32_t f) { return touch.isOfA ? std::pair{f, touch.face} : std::pair{touch.face, f}; };
+            const auto isTouching = [&](uint32_t f) {
+                const SurfaceMap &map = (touch.isOfA ? a : b).Faces()[f].Map();
+                return Norm(Cross(Normalized(Normal(map, ToUV(map, touch.point))), Normalized(Normal(onto, ToUV(onto, touch.point))))) <= PointRounding(0.0);
+            };
+            const auto nearest = [&](const auto &isAsked) {
+                size_t fork = none;
+                for (size_t k = 0; k < junctions.Size(); ++k)
+                    if (junctions.IsFork(k) && std::any_of(own.begin(), own.end(), [&](uint32_t f) { return isAsked(f, k); }) &&
+                        (fork == none || Norm(junctions.At(k) - touch.point) < Norm(junctions.At(fork) - touch.point)))
+                        fork = k;
+                return fork;
+            };
+            size_t fork = nearest(isSeedOf);
+            if (fork != none && Norm(junctions.At(fork) - touch.point) > PointRounding(Norm(touch.point))) {
+                fork = nearest([&](uint32_t f, size_t k) { return forksOf.contains({pairOf(f).first, pairOf(f).second, k}) && isTouching(f); });
+                if (fork != none) {
+                    out.refused = "an edge tangent to a face at " + PointText(touch.point) + " lies " + NumberText(Norm(junctions.At(fork) - touch.point), 2) +
+                                  " off the nearest point where the two faces' cut crosses itself, at " + PointText(junctions.At(fork));
+                    return out;
+                }
+            }
             if (fork == none) {
-                const SurfaceMap &onto = other.Faces()[touch.face].Map();
-                const auto pairOf = [&](uint32_t f) { return touch.isOfA ? std::pair{f, touch.face} : std::pair{touch.face, f}; };
                 const bool isShared = std::any_of(out.onOneSurface.begin(), out.onOneSurface.end(), [&](const std::pair<uint32_t, uint32_t> &pair) {
                     const auto [f, g] = touch.isOfA ? pair : std::pair{pair.second, pair.first};
                     return std::count(own.begin(), own.end(), f) > 0 && IsOn(other.Faces()[g], touch.point, precision);
                 });
-                const Vector3 normal = Normalized(Normal(onto, ToUV(onto, touch.point)));
                 std::vector<uint32_t> crossing;
-                for (const uint32_t f : own) {
-                    const SurfaceMap &map = (touch.isOfA ? a : b).Faces()[f].Map();
-                    if (cutPairs.contains(pairOf(f)) && Norm(Cross(Normalized(Normal(map, ToUV(map, touch.point))), normal)) > PointRounding(0.0))
+                for (const uint32_t f : own)
+                    if (cutPairs.contains(pairOf(f)) && !isTouching(f))
                         crossing.push_back(f);
-                }
-                if (!isShared && crossing.empty() && !withContacts)
+                if (!isShared && crossing.empty() && contacts != Contacts::every && std::none_of(own.begin(), own.end(), [&](uint32_t f) { return touchingPairs.contains(pairOf(f)); }))
                     continue;
-                const std::optional<Vector3> x = TouchPoint(edge, onto, touch.t);
+                // a contact line of the two faces ends at the graze: its point on a spline edge as well
+                const std::optional<Vector3> x = TouchPoint(edge, onto, touch.t, std::ranges::any_of(own, [&](uint32_t f) { return touchingPairs.contains(pairOf(f)); }));
                 // a graze whose point of contact is not built for the edge's kind (a spline edge): left out, told
                 if (!x) {
                     Warning() << "edge " + (touch.isOfA ? a : b).EdgeText(touch.edge) + " touches face " + other.FaceText(touch.face) + " at " +
@@ -1853,15 +2224,12 @@ namespace planex2d::ssi {
                 }
                 continue;
             }
-            const double off = Norm(junctions.At(fork) - touch.point);
-            if (off > 1e3 * std::numeric_limits<double>::epsilon() * (1.0 + Norm(touch.point))) {
-                out.refused = "an edge tangent to a face at " + PointText(touch.point) + " lies " + NumberText(off, 2) +
-                              " off the nearest point where the two faces' cut crosses itself, at " + PointText(junctions.At(fork));
-                return out;
-            }
             for (const uint32_t f : own)
                 seeds.emplace(touch.isOfA ? f : touch.face, touch.isOfA ? touch.face : f, fork);
             out.atForks.push_back({touch.edge, touch.isOfA, fork});
+            // the same point the end of a contact line of a face of the edge (a wall that runs on smoothly into a fillet)
+            if (std::ranges::any_of(own, [&](uint32_t f) { return touchingPairs.contains(pairOf(f)); }))
+                grazes.push_back({touch.isOfA, touch.edge, touch.face, fork, false, true});
         }
         // an edge that lies in such a face on a stretch only (a pocket's wall ends at its bottom, the block's edge runs on): between two shared points
         // next to each other on the edge, its 17 points on the face, the middle one inside it (or on its seam, `LocateAt`)
@@ -1977,6 +2345,13 @@ namespace planex2d::ssi {
             const std::string &why = whys[q];
             std::optional<std::vector<SeededPiece>> &pieces = piecesOf[q];
             if (!pieces) {
+                // two shared points of the pair within twice the fit of each other, one on a seam and the other not on it
+                for (const size_t i : between)
+                    for (const size_t j : between)
+                        if (i != j && Norm(junctions.At(i) - junctions.At(j)) <= 2.0 * fitTolerance)
+                            for (const auto &on : junctions.FoundOn()[i])
+                                if (const Edge3d &e = (on.first ? a : b).Edges()[on.second]; e.faces.size() == 1 && std::ranges::count(junctions.FoundOn()[j], on) == 0)
+                                    throw SeamInTheWay(why, on.first, e.faces[0], junctions.At(i));
                 out.refused = why;
                 return out;
             }
@@ -1986,11 +2361,10 @@ namespace planex2d::ssi {
                 const Clock::time_point now = Clock::now();
                 Profiler::Get().Record(pieces->empty() ? empty : cutting, now - (p.spent + spentPieces[q]), now);
             }
-            // an edge of one shape lying in the other's face, its other face flush with that face: the carried outline is
-            // the cut of its own face and that face there, as for the edge lying in a face. The pieces between the junctions
-            // of such edges' vertices resting on the face go, where no more pieces than such edges join those two; any
-            // other piece of the pair stays
-            std::map<std::pair<size_t, size_t>, int> along;
+            // an edge of one shape lying in the other's face, drawn there as the cut of its own face and that face: its other face
+            // flush with that face (the carried outline draws it), or the edge closed (drawn whole, the cut in halves). The pieces
+            // that run along it go: piece and edge lie both within the fit tolerance of the two surfaces, so apart by it over the
+            // sine of their angle. Any other piece of the pair stays (the rest of a circle an arc of which is the edge)
             for (const LyingEdge &l : out.lying) {
                 const Edge3d &e = (l.isOfA ? a : b).Edges()[l.edge];
                 const uint32_t onto = l.isOfA ? p.b : p.a, own = l.isOfA ? p.a : p.b;
@@ -1999,26 +2373,38 @@ namespace planex2d::ssi {
                 const bool isFlush = std::any_of(e.faces.begin(), e.faces.end(), [&](uint32_t f) {
                     return f != own && std::count(out.onOneSurface.begin(), out.onOneSurface.end(), l.isOfA ? std::pair{f, l.face} : std::pair{l.face, f}) > 0;
                 });
-                std::optional<size_t> from, to;
-                for (const Resting &r : resting)
-                    if (r.isOfA == l.isOfA && r.face == l.face) {
-                        if (r.vertex == e.start)
-                            from = r.junction;
-                        if (r.vertex == e.end)
-                            to = r.junction;
-                    }
-                if (isFlush && from && to)
-                    ++along[std::minmax(*from, *to)];
-            }
-            for (const auto &[ends, count] : along) {
-                const auto isAlong = [&](const SeededPiece &s) { return std::minmax(s.start, s.end) == ends; };
-                if (std::count_if(pieces->begin(), pieces->end(), isAlong) <= count)
-                    std::erase_if(*pieces, isAlong);
+                const bool isWhole = isFlush || e.start == e.end;
+                if (!isWhole && std::ranges::all_of(e.faces, [&](uint32_t f) { return f == own; }))
+                    continue;
+                const auto isOnEdge = [&](size_t k) { return k != none && std::ranges::count(junctions.FoundOn()[k], std::pair{l.isOfA, l.edge}) > 0; };
+                std::erase_if(*pieces, [&](const SeededPiece &s) {
+                    if (!isWhole && !(isOnEdge(s.start) && isOnEdge(s.end)))
+                        return false;
+                    return std::ranges::all_of(std::array<size_t, 3>{1, 2, 3}, [&](size_t k) {
+                        const Vertex &uv = s.uv[k * (s.uv.size() - 1) / 4];
+                        const Vector3 q = p.cut.Point(uv.x, uv.y), na = Normalized(faceA.NormalAt(faceA.UVOf(q))), nb = Normalized(faceB.NormalAt(faceB.UVOf(q)));
+                        return Norm(e.PointAtFraction(e.NearestFraction(q)) - q) * Norm(Cross(na, nb)) <= 2.0 * fitTolerance;
+                    });
+                });
             }
             out.pairs.push_back({p.a, p.b, p.cut, std::move(*pieces)});
-            if (!withContacts)
+            if (p.contacts.empty() && p.contactPoints.empty())
                 continue;
-            std::vector<ContactCurve> curves = p.cut.Contacts();
+            std::vector<ContactCurve> curves = p.contacts;
+            // a contact along an edge of one of the two faces that lies in the other: no line inside a face, the edge itself is there (a
+            // seam is none)
+            for (const LyingEdge &l : out.lying) {
+                const Edge3d &e = (l.isOfA ? a : b).Edges()[l.edge];
+                if (contacts == Contacts::every || l.face != (l.isOfA ? p.b : p.a) || e.faces.size() != 2 || e.faces[0] == e.faces[1] ||
+                    std::ranges::find(e.faces, l.isOfA ? p.a : p.b) == e.faces.end())
+                    continue;
+                std::erase_if(curves, [&](const ContactCurve &c) {
+                    return std::ranges::all_of(std::array<size_t, 3>{1, 2, 3}, [&](size_t k) {
+                        const Vector3 &q = c.points[k * (c.points.size() - 1) / 4];
+                        return Norm(e.PointAtFraction(e.NearestFraction(q)) - q) <= 2.0 * fitTolerance;
+                    });
+                });
+            }
             // an open end is the graze of an edge of one of the two faces on the other, or a vertex of one of them resting on
             // the other (a cylinder's seam vertex, a sphere's pole), the one whose place along the lines lies where
             // the end leaves the faces (round the face its turn nearest that stretch): one, else refused
@@ -2076,7 +2462,7 @@ namespace planex2d::ssi {
             // graze (two seams through one point) is taken once
             for (const Graze &g : grazes) {
                 const std::vector<uint32_t> &own = g.isOfA ? faceA.Edges3d() : faceB.Edges3d();
-                if (g.face != (g.isOfA ? p.b : p.a) || std::find(own.begin(), own.end(), g.edge) == own.end())
+                if (g.isEndOnly || g.face != (g.isOfA ? p.b : p.a) || std::find(own.begin(), own.end(), g.edge) == own.end())
                     continue;
                 const Vector3 &x = junctions.At(g.junction);
                 const Vector3 na = Normalized(Normal(faceA.Map(), ToUV(faceA.Map(), x))), nb = Normalized(Normal(faceB.Map(), ToUV(faceB.Map(), x)));
@@ -2182,9 +2568,51 @@ namespace planex2d::ssi {
             if (!curves.empty() || !points.empty())
                 out.contacts.push_back({p.a, p.b, std::move(curves), points});
         }
+        // the cut of two faces runs from one shared point to another: a pierce ends it as often as the edge's own face uses the
+        // edge (a seam twice), else the cut was lost. 2 fit: a point nearer to the edge's end or to the face's border is told by
+        // the vertex or the edge there
+        {
+            std::map<std::pair<uint32_t, uint32_t>, const PairCut *> cutOf;
+            for (const PairCut &pair : out.pairs)
+                cutOf[{pair.a, pair.b}] = &pair;
+            // per junction the other shape's face it lies inside
+            std::map<size_t, std::map<uint32_t, bool>> isThrough;
+            for (const auto &[fa, fb, k] : seeds) {
+                if (junctions.IsFork(k) || junctions.FoundOn()[k].size() != 1 || std::ranges::count(out.onOneSurface, std::pair{fa, fb}) > 0)
+                    continue;
+                const auto [isOfA, edge] = junctions.FoundOn()[k].front();
+                const Shape3d &own = isOfA ? a : b;
+                const uint32_t from = isOfA ? fa : fb, onto = isOfA ? fb : fa;
+                const Edge3d &e = own.Edges()[edge];
+                const Vector3 &p = junctions.At(k);
+                const auto [through, isNew] = isThrough[k].try_emplace(onto, false);
+                if (isNew) {
+                    const Face3d &face = (isOfA ? b : a).Faces()[onto];
+                    // an edge that lies in the face, or in its surface with one of its own faces, goes through it nowhere: a root there is rounding
+                    const bool isIn = std::ranges::any_of(out.lying, [&](const LyingEdge &l) { return l.isOfA == isOfA && l.edge == edge && l.face == onto; }) ||
+                                      std::ranges::any_of(e.faces, [&](uint32_t f) { return std::ranges::count(out.onOneSurface, isOfA ? std::pair{f, onto} : std::pair{onto, f}) > 0; });
+                    through->second = !isIn && std::min(Norm(PointOn(e, 0.0) - p), Norm(PointOn(e, 1.0) - p)) > 2.0 * fitTolerance && face.Locate(p) == Where::Inside && !face.IsOnBorder(p, 2.0 * fitTolerance);
+                    if (through->second) {
+                        const auto normalOf = [&](uint32_t f) { return Normalized(own.Faces()[f].NormalAt(own.Faces()[f].UVOf(p))); };
+                        out.pierces.push_back({p, e.faces.size() == 2 && e.faces[0] != e.faces[1] && Norm(Cross(normalOf(e.faces[0]), normalOf(e.faces[1]))) > 1e-6});
+                    }
+                }
+                if (!through->second)
+                    continue;
+                const auto uses = std::ranges::count_if(own.Faces()[from].Domain().Edges().Edges(), [&](const Edge &x) { return PropsOf(x) && PropsOf(x)->edge3d == edge; });
+                size_t ends = 0;
+                if (const auto pair = cutOf.find({fa, fb}); pair != cutOf.end())
+                    for (const SeededPiece &piece : pair->second->pieces)
+                        ends += (size_t)(piece.start == k) + (size_t)(piece.end == k);
+                if (ends != (size_t)uses) {
+                    out.refused = "the cut of face " + a.FaceText(fa) + " and face " + b.FaceText(fb) + " is lost at " + PointText(p) + ": not built yet";
+                    return out;
+                }
+            }
+        }
         // a point contact of an edge with a face's inside on no contact curve, and a vertex resting inside a face where no
         // cut piece, contact curve or edge lying on the face ends: that face's inner vertex
-        if (withContacts) {
+        if (contacts == Contacts::every) {
             std::set<size_t> onCurves;
             for (const PairCut &pair : out.pairs)
                 for (const SeededPiece &piece : pair.pieces)
@@ -2239,14 +2667,18 @@ namespace planex2d::ssi {
     std::optional<Edge> CutPicture(const SurfaceMap &map, const SurfaceMap &a, const SurfaceMap &b, const SurfaceMap &guideMap, const Edge &guide,
                                    const Vector3 &start, const Vector3 &end, const Vertex &near, double fit, const std::array<bool, 2> &isAtFork) {
         const auto xyzAt = [&](double t) { return ToXYZ(guideMap, ExactPointAtFraction(guide, t)); };
-        const auto uvAt = [&](double t, const Vertex &from) { return CopyNear(map, xyzAt(t), from); };
-        const ArcLength arc(uvAt, {0.0, 1.0}, near, fit);
+        // the guide drawn on the same map: its own (u, v), no foot
+        const auto uvAt = [&](double t, const Vertex &from) { return &map == &guideMap ? NearestCopy(map, ExactPointAtFraction(guide, t), from) : CopyNear(map, xyzAt(t), from); };
         // eight intervals to start: the fit adds points where its pieces miss
         std::vector<double> at;
         for (int k = 0; k <= 8; ++k)
             at.push_back((double)k / 8.0);
+        const std::array<std::optional<PolePicture>, 2> poles{isAtFork[0] ? std::nullopt : PoleLeft(map, a, b, start, xyzAt(at[1]), near, true),
+                                                              isAtFork[1] ? std::nullopt : PoleLeft(map, a, b, end, xyzAt(at[7]), near, false)};
+        const auto uvThere = [&](double t, const Vertex &from) { return PoleOr(map, poles, at, t, from, uvAt); };
+        const ArcLength arc(uvThere, {0.0, 1.0}, near, fit);
         double worst = 0.0;
-        const std::optional<std::vector<Edge>> curves = FittedCurves(uvAt, xyzAt, arc, map, a, b, at, start, end, near, fit, worst, false, isAtFork, {});
+        const std::optional<std::vector<Edge>> curves = FittedCurves(uvThere, xyzAt, arc, map, a, b, at, start, end, near, fit, worst, false, isAtFork, {}, {}, poles);
         if (!curves || curves->size() != 1)
             return std::nullopt;
         return curves->front();
@@ -2404,14 +2836,29 @@ namespace planex2d::ssi {
         return true;
     }
 
+    // the picture of a stretch of a circle in space through points, all on it: the cut of the surface with the circle's plane, exact where the picture
+    // is no line and no arc (a leaning circle on a sphere). None where they lie on no circle
+    static std::optional<Edge> CirclePicture(const SurfaceMap &map, const std::vector<Vector3> &points, const Vertex &near) {
+        const Vector3 &a = points.front(), &m = points[points.size() / 2], &b = points.back();
+        if (points.size() < 3 || Norm(Cross(m - a, b - a)) <= PointRounding(Norm(a)) * Norm(b - a))
+            return std::nullopt;
+        const Arc3d circle = FreeArcThrough(a, m, b);
+        const PlaneMap &plane = std::get<PlaneMap>(circle.map);
+        const double radius = circle.curve.Radius();
+        for (const Vector3 &x : points)
+            if (std::abs(plane.frame.Height(x)) > 0.01 * fitTolerance || std::abs(Norm(plane.ToUV(x) - circle.curve.Center()) - radius) > 0.01 * fitTolerance)
+                return std::nullopt;
+        return CutPicture(map, map, plane, plane, circle.curve, a, b, near, fitTolerance);
+    }
+
     // each piece one edge or more on the face that traced it, its ends the shared points: a junction, else a fold's corner
     // or a loop's start, each once. A loop (its ends one point) is cut in two at its middle, that point shared: no face
     // gets a closed picture, and both shapes split it at the same point
-    CutEdges Intersection(const Shape3d &a, const Shape3d &b, bool withContacts) {
+    CutEdges Intersection(const Shape3d &a, const Shape3d &b, Contacts contacts) {
         static Timer timer("planex brep cut"), fitting("planex brep cut fit");
         Region reg(timer);
-        const Cuts cuts = CutsOf(a, b, withContacts);
-        CutEdges out{cuts.junctions, cuts.isFork, {}, cuts.onOneSurface, cuts.refused, cuts.lying, cuts.atForks, {}, cuts.touches, cuts.foundOn, cuts.uvs};
+        const Cuts cuts = CutsOf(a, b, contacts);
+        CutEdges out{cuts.junctions, cuts.isFork, {}, cuts.onOneSurface, cuts.refused, cuts.lying, cuts.atForks, {}, cuts.touches, cuts.pierces, cuts.foundOn, cuts.uvs};
         if (cuts.refused)
             return out;
         const double fit = FitTolerance();
@@ -2571,7 +3018,7 @@ namespace planex2d::ssi {
             const SurfaceMap &map = pair.cut.FlatFace().Map();
             const bool isOnA = &pair.cut.FlatFace() == &a.Faces()[pair.a];
             if (!f.curves) {
-                out.refused = "a cut on a " + std::string(KindOf(map)) + " not within its fit tolerance of " + NumberText(fit, 2) + " after eight refinements (" +
+                out.refused = "a cut on a " + std::string(KindOf(map)) + " not within its fit tolerance of " + NumberText(fit, 2) + ", however finely it is divided (" +
                               NumberText(f.worst, 2) + " off), from " + PointText(out.points[f.start]);
                 out.edges.clear();
                 return out;
@@ -2634,13 +3081,14 @@ namespace planex2d::ssi {
                                 return out;
                             }
                         }
-                        const std::optional<std::vector<Edge>> curve = ClosedForm(uv, uv.front(), uv.back(), false, 0.01 * fit);
-                        if (!curve || curve->size() != 1) {
+                        const std::optional<std::vector<Edge>> curve = ClosedForm(uv, uv.front(), uv.back(), false, std::vector<double>(uv.size(), 0.01 * fit));
+                        const std::optional<Edge> picture = curve && curve->size() == 1 ? curve->front() : CirclePicture(face.Map(), q, uv[1]);
+                        if (!picture) {
                             out.refused = "a contact on a " + std::string(KindOf(face.Map())) + " from " + PointText(q.front()) +
-                                          " is no line or arc in its (u, v): not imprinted yet";
+                                          " is no circle and no line in its (u, v): not imprinted yet";
                             return out;
                         }
-                        pictures.push_back(curve->front());
+                        pictures.push_back(*picture);
                     }
                     out.contacts.push_back({pc.a, pc.b, {pictures[0], pictures[1]}, from, to});
                 }
@@ -2675,13 +3123,17 @@ namespace planex2d::ssi {
             const auto xyzAt = [&](double t) { return PointOn(e.curve, t); };
             const Vertex near = other.UVOf(xyzAt(at[1]));
             const auto uvAt = [&](double t, const Vertex &from) { return CopyNear(other.Map(), PointOn(e.curve, t), Beside(other.Map(), from, near)); };
-            const ArcLength arc(uvAt, breaks, near, fit);
+            const SurfaceMap &mapA = a.Faces()[e.a].Map(), &mapB = b.Faces()[e.b].Map();
+            const std::array<std::optional<PolePicture>, 2> poles{cuts.isFork[e.start] ? std::nullopt : PoleLeft(other.Map(), mapA, mapB, cuts.points[e.start], xyzAt(at[1]), near, true),
+                                                                  cuts.isFork[e.end] ? std::nullopt : PoleLeft(other.Map(), mapA, mapB, cuts.points[e.end], xyzAt(at[at.size() - 2]), near, false)};
+            const auto uvThere = [&](double t, const Vertex &from) { return PoleOr(other.Map(), poles, at, t, from, uvAt); };
+            const ArcLength arc(uvThere, breaks, near, fit);
             double worst = 0.0;
-            pictures[k] = FittedCurves(uvAt, xyzAt, arc, other.Map(), a.Faces()[e.a].Map(), b.Faces()[e.b].Map(), at, cuts.points[e.start], cuts.points[e.end], near,
+            pictures[k] = FittedCurves(uvThere, xyzAt, arc, other.Map(), a.Faces()[e.a].Map(), b.Faces()[e.b].Map(), at, cuts.points[e.start], cuts.points[e.end], near,
                                        fit, worst, true, {cuts.isFork[e.start], cuts.isFork[e.end]},
                                        {EndUVs{UVOn(cuts.uvs[e.start], true, e.a), UVOn(cuts.uvs[e.start], false, e.b)},
                                         EndUVs{UVOn(cuts.uvs[e.end], true, e.a), UVOn(cuts.uvs[e.end], false, e.b)}},
-                                       Traced{&e.curve, e.isOnA});
+                                       Traced{&e.curve, e.isOnA}, poles);
         });
         for (uint32_t k = 0; k < (uint32_t)cuts.edges.size(); ++k) {
             const CutEdge &e = cuts.edges[k];

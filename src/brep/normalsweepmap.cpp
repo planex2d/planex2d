@@ -177,8 +177,8 @@ namespace planex2d {
         return *this;
     }
 
-    NormalSweepMap &NormalSweepMap::Rotate(const Axis &axis, double degrees) {
-        base.Rotate(axis, degrees);
+    NormalSweepMap &NormalSweepMap::Move(const RigidMotion &g) {
+        base.Move(g);
         return *this;
     }
 

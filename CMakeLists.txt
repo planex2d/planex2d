@@ -290,7 +290,8 @@ if(PLANEX_PYTHON AND PLANEX_CORE)
         src/python/bindings/binding_px3own.cpp
         src/python/bindings/bindingshape3d.cpp)
     if(PLANEX_CONSTRAINTS)
-        target_sources(_planex PRIVATE src/python/bindings/binding_solver.cpp src/python/bindings/binding_constraintsketch.cpp)
+        target_sources(_planex PRIVATE src/python/bindings/binding_solver.cpp src/python/bindings/binding_constraintsketch.cpp
+                       src/python/bindings/binding_assembly3d.cpp)
     endif()
     planex_check_headers(_planex ${planex_binding_headers})
 endif()

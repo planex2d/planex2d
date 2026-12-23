@@ -55,6 +55,7 @@
 #include "planex/brep/freecurves.hpp"
 #include "planex/brep/offset3d.hpp"
 #include "planex/brep/part3d.hpp"
+#include "planex/brep/readbody.hpp"
 #include "planex/brep/setbackpatch.hpp"
 #include "planex/brep/shape3d.hpp"
 #include "planex/brep/shape3dbuilder.hpp"
@@ -353,7 +354,52 @@ namespace {
 void BindBrepImport(py::module_ &m) {
     py::options options;
     options.disable_function_signatures();
-    m.def("_ImportedShape3d", [](const TopoDS_Shape &shape) { return Shape3dOf(shape); }, py::arg("shape"));
+    // a body written down by hand, as a file without pictures gives it: vertices (x, y, z); edges (kind, start, end, origin, normal, x, radius,
+    // first, last); faces (kind, origin, normal, x, radius, minor radius, half angle, loops of (edge, isReversed), isReversed); all one solid
+    m.def("_ReadShape3d", [](const std::vector<std::array<double, 3>> &vertices, const std::vector<py::tuple> &edges, const std::vector<py::tuple> &faces) {
+        const auto frameOf = [](const py::handle &origin, const py::handle &normal, const py::handle &x) {
+            const Vector3 n = Vec3(normal.cast<std::array<double, 3>>()), u = Vec3(x.cast<std::array<double, 3>>());
+            return ReadFrame{Pnt3(origin.cast<std::array<double, 3>>()), n, u, Cross(n, u)};
+        };
+        ReadBody body;
+        for (const std::array<double, 3> &p : vertices)
+            body.vertices.push_back({Pnt3(p), 0.0, nullptr});
+        for (const py::tuple &t : edges) {
+            ReadEdge e;
+            e.start = t[1].cast<uint32_t>();
+            e.end = t[2].cast<uint32_t>();
+            if (t[0].cast<std::string>() == "circle") {
+                e.curve.kind = ReadCurve::Kind::Circle;
+                e.curve.frame = frameOf(t[3], t[4], t[5]);
+                e.curve.radius = t[6].cast<double>();
+                e.curve.first = t[7].cast<double>();
+                e.curve.last = t[8].cast<double>();
+            }
+            body.edges.push_back(std::move(e));
+        }
+        static const std::map<std::string, ReadSurface::Kind> kinds{{"plane", ReadSurface::Kind::Plane}, {"cylinder", ReadSurface::Kind::Cylinder}, {"cone", ReadSurface::Kind::Cone},
+                                                                    {"sphere", ReadSurface::Kind::Sphere}, {"torus", ReadSurface::Kind::Torus}};
+        body.shells.emplace_back();
+        for (const py::tuple &t : faces) {
+            ReadFace f;
+            f.surface.kind = kinds.at(t[0].cast<std::string>());
+            f.surface.frame = frameOf(t[1], t[2], t[3]);
+            f.surface.radius = t[4].cast<double>();
+            f.surface.minorRadius = t[5].cast<double>();
+            f.surface.halfAngle = t[6].cast<double>();
+            for (const std::vector<std::pair<uint32_t, bool>> &loop : t[7].cast<std::vector<std::vector<std::pair<uint32_t, bool>>>>()) {
+                f.loops.emplace_back();
+                for (const auto &[edge, isReversed] : loop)
+                    f.loops.back().push_back({edge, isReversed ? body.edges[edge].end : body.edges[edge].start, isReversed, std::nullopt});
+            }
+            body.shells.back().push_back({(uint32_t)body.faces.size(), t[8].cast<bool>()});
+            body.faces.push_back(std::move(f));
+        }
+        body.solids.push_back({{0}, nullptr});
+        return Shape3dOf(body, "ReadBody");
+    }, py::arg("vertices"), py::arg("edges"), py::arg("faces"));
+    m.def("_ImportedShape3d", [](const TopoDS_Shape &shape, bool pictures) { return Shape3dOf(shape, pictures); }, py::arg("shape"), py::arg("pictures") = true,
+          "_ImportedShape3d(shape: TopoDS_Shape, pictures: bool = True) -> _Shape3d\n\ntest hook: the shape read into the own model, with or without its edges' stored pictures");
     m.def("_Shape3dOf", [](const TopoDS_Shape &shape, const std::vector<double> &fractions) {
         const Shape3d s = Shape3dOf(shape);
         TopTools_IndexedMapOfShape vertices, edges, faces;
@@ -729,7 +775,7 @@ void BindBrepImport(py::module_ &m) {
           "open; points: the isolated contact points inside both faces}");
     m.def("_SsiCutContacts", [](const TopoDS_Shape &a, const TopoDS_Shape &b) {
         const Shape3d sa = Shape3dOf(a), sb = Shape3dOf(b);
-        const ssi::Cuts cuts = ssi::CutsOf(sa, sb, true);
+        const ssi::Cuts cuts = ssi::CutsOf(sa, sb, ssi::Contacts::every);
         py::dict out;
         out["refused"] = cuts.refused ? py::cast(*cuts.refused) : py::none();
         py::list pairs;
@@ -1224,6 +1270,9 @@ void BindBrepImport(py::module_ &m) {
     }, py::arg("part"), py::arg("kind"), py::arg("index"),
           "_OwnOcc(part: object, kind: int, index: int) -> TopoDS_Shape\n\nfor px3's own parts: the part or one of its "
           "elements as netgen's shape");
+    m.def("_FromOccShape", [](const py::object &shape, const std::string &scope) { return Part3d(Shape3dOf(Shape3(ShapeArg(shape, "px3"))), scope); },
+          py::arg("shape"), py::arg("scope"),
+          "_FromOccShape(shape: object, scope: str) -> object\n\nnetgen's shape as a part of px3's own kernel, its elements numbered under scope");
     m.def("_SolidOf", [](const Shape3 &s) { return Shape3dOf(s); }, py::arg("shape"),
           "_SolidOf(shape: px3.Shape) -> _Shape3d\n\ntest hook: a px3 shape read into the own model");
     m.def("_OwnBoolean", [](const Shape3d &a, const Shape3d &b, const std::string &op) -> py::object {

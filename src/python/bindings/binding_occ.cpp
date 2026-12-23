@@ -18,8 +18,10 @@
 #include <array>
 #include <numbers>
 
+#include "planex/brep/part3d.hpp"
 #include "planex/integrations/netgenocc/blendsurface.hpp"
 #include "planex/integrations/netgenocc/boundaryface.hpp"
+#include "planex/integrations/netgenocc/brepimport.hpp"
 #include "planex/integrations/netgenocc/chamfers.hpp"
 #include "planex/integrations/netgenocc/emboss.hpp"
 #include "planex/integrations/netgenocc/featureorder.hpp"
@@ -489,6 +491,12 @@ void BindOCC(py::module_ &m) {
     const std::string exportSignature = ExportSignature();
     const std::string exportArgs = ExportArgs("None takes px.config.remove_free_edges, False for a wire");
     *occHooks = netgenHooks;
+    occHooks->shape3d = [](const py::handle &h, Shape3d &out) {
+        const std::optional<TopoDS_Shape> s = IsOCCShapeLike(h) ? OCCShapeOf(h) : std::nullopt;
+        if (s)
+            out = Shape3dOf(Shape3(*s));
+        return s.has_value();
+    };
     config::state->spline_fitter = planex2d::OccFittedCurve;
     AddOCCMethods(m);
     m.def("_OccBSpline", [](const std::vector<Vertex> &poles, const std::vector<double> &knots, int degree, const std::vector<double> &weights,
@@ -714,6 +722,9 @@ void BindOCC(py::module_ &m) {
     }, py::arg("shape"), py::pos_only(), EXPORT_ARGS, "");
     m.def("OCCGeometry", [geometry](const Shape3 &s) {
         return geometry(s.Exported(), s.Count(TopAbs_SOLID) > 0 ? 3 : s.Count(TopAbs_FACE) > 0 ? 2 : 1);
+    }, py::arg("shape"), py::pos_only(), "");
+    m.def("OCCGeometry", [geometry](const Part3d &p) {
+        return geometry(ShapeArg(py::cast(p), "OCCGeometry"), p.Count(Kind3d::Solid) > 0 ? 3 : p.Count(Kind3d::Face) > 0 ? 2 : 1);
     }, py::arg("shape"), py::pos_only(), "");
     py::module_ px3 = m.attr("_px3").cast<py::module_>();
     px3.def("_StackedPrismsOfSections", [](const ShapeList &sections, const std::vector<std::string> &names, const std::optional<Shape> &region,

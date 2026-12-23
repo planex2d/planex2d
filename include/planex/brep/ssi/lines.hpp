@@ -186,6 +186,12 @@ namespace planex2d::ssi {
             LineRun RunOf(double a, double b, int sign, bool isFoldA, bool isFoldB) const {
                 return {a, b, sign, isFoldA, isFoldB, isFoldA ? FoldRoot(a) : 0.0, isFoldB ? FoldRoot(b) : 0.0};
             }
+            void Begin() {
+                const double h = span / (double)n;
+                lo = isPeriodic ? u0 : u0 - h;
+                hi = isPeriodic ? u0 + span : u0 + span + h;
+                across.middle = u0 + 0.5 * span;
+            }
             // the equation along every sampled line a constant (its a and b within their rounding of 0) of one sign beyond
             // its rounding: parallel planes, coaxial cylinders, no cut (a constant read as two roots meeting gave the
             // pair up: fuzz seeds 5, 7, 9, a cylinder's caps)
@@ -228,10 +234,15 @@ namespace planex2d::ssi {
         public:
             QuadraticLines(const Along &along, Across across, double u0, double span, bool isPeriodic, size_t n)
                 : along(along), across(across), u0(u0), span(span), isPeriodic(isPeriodic), n(n) {
-                const double h = span / (double)n;
-                lo = isPeriodic ? u0 : u0 - h;
-                hi = isPeriodic ? u0 + span : u0 + span + h;
-                this->across.middle = u0 + 0.5 * span;
+                Begin();
+                // where a full turn begins is free. A fold on its first line is found a rounding before it or after the turn's
+                // end, once in both or in neither, and leaves an odd count: begun at the discriminant's break farthest from 0
+                if (isPeriodic && IsDoubleAt(u0))
+                    if (const Discriminant d = DiscriminantOf(along, this->across, u0 - span / (double)n, hi + span / (double)n); !d.isTouching) {
+                        const auto size = [&](double x) { return std::abs(along(this->across.U(d.S(x))).Discriminant()); };
+                        this->u0 = this->across.U(d.S(*std::ranges::max_element(d.at, {}, size)));
+                        Begin();
+                    }
             }
             bool IsPeriodic() const { return isPeriodic; }
             double Span() const { return span; }
@@ -278,9 +289,21 @@ namespace planex2d::ssi {
                 if (!folds)
                     return std::nullopt;
                 // two roots apart beyond their meeting (within it the line only touches the cut)
-                const auto isCut = [&](double a, double b) {
-                    const Quadratic q = along(0.5 * (a + b));
+                const auto isApart = [&](double u) {
+                    const Quadratic q = along(u);
                     return q.Discriminant() > q.rounding;
+                };
+                // on one line of the stretch: its middle, or where two branches cross or touch just there, the lines on which the discriminant turns
+                const auto isCut = [&](double a, double b) {
+                    if (isApart(0.5 * (a + b)))
+                        return true;
+                    const double h = span / (double)n;
+                    const Discriminant d = DiscriminantOf(along, across, u0 - h, u0 + span + h);
+                    return std::ranges::any_of(d.at, [&](double x) {
+                        const double u = across.U(d.S(x));
+                        const double held = isPeriodic ? u + span * std::ceil((a - u) / span) : u;
+                        return held > a && held < b && isApart(u);
+                    });
                 };
                 std::vector<LinePath> out;
                 if (isPeriodic && folds->empty()) {
@@ -351,11 +374,15 @@ namespace planex2d::ssi {
                 std::array<std::vector<std::optional<FoundEvent>>, 2> endedAt;
                 std::vector<size_t> forks, labels;
             };
-            // extrema: the polynomial's values at its extrema inside the window, in order along the line
+            // extrema: the polynomial's values at its extrema inside the window, in order along the line; side: the equation's
+            // sign all along a line without a root, 0 where that is within its rounding; isEndAbove: whether it is above 0 at the
+            // window's two ends
             struct Line {
                 double u;
                 std::vector<double> roots;
                 std::vector<double> extrema;
+                int side = 0;
+                std::array<bool, 2> isEndAbove{};
             };
 
             double lo = 0.0, hi = 0.0, span = 0.0;
@@ -602,8 +629,12 @@ namespace planex2d::ssi {
                 reg.emplace(lining);
                 std::vector<double> us{lo};
                 for (size_t k = 0; k + 1 < at.size(); ++k)
-                    if (at[k + 1] > at[k])
+                    if (at[k + 1] > at[k]) {
+                        if constexpr (requires { Self().IsBetweenForks(0.0, 0.0); })
+                            if (Self().IsBetweenForks(at[k], at[k + 1]))
+                                continue;
                         us.push_back(0.5 * (at[k] + at[k + 1]));
+                    }
                 us.push_back(hi);
                 std::vector<Line> lines;
                 static const Timer asked(IsAcross() ? "planex Shearing B-spline clean lines" : "planex Shearing clean lines", false);
@@ -619,6 +650,10 @@ namespace planex2d::ssi {
                     }
                     lines.push_back(*line);
                 }
+                if constexpr (requires { Self().NoteAlong(lines); })
+                    Self().NoteAlong(lines);
+                if constexpr (requires { Self().KeepWitnesses(lines); })
+                    Self().KeepWitnesses(lines);
                 reg.emplace(locating);
                 std::vector<Event> events;
                 for (size_t k = 0; k + 1 < lines.size(); ++k)
@@ -816,7 +851,10 @@ namespace planex2d::ssi {
             bool isPoleTouched;
             const std::vector<double> &folds;
             const std::vector<LineFork> &forks;
-            mutable std::optional<Vertex> unresolved;
+            mutable std::optional<Vertex> unresolved, along;
+            mutable std::vector<double> alongs;
+            // where a root crosses the window's lower and its upper end
+            mutable std::array<std::vector<double>, 2> leaving;
 
             std::vector<double> Coefficients(double u) const {
                 std::vector<double> values(degree + 1);
@@ -884,7 +922,18 @@ namespace planex2d::ssi {
                         return std::nullopt;
                     line.extrema.push_back(b.y[k]);
                 }
+                if (line.roots.empty() && !IsNearZero(u, b.at, b.y, 0))
+                    line.side = b.y.front() > 0.0 ? 1 : -1;
+                line.isEndAbove = {b.snapped.front() > 0.0, b.snapped.back() > 0.0};
                 return line;
+            }
+            // no line crosses a cut that runs along the lines: it lies between two neighbours without a root on which the
+            // equation has opposite signs, on the line where the sign changes
+            void NoteAlong(const std::vector<Line> &lines) const {
+                alongs.clear();
+                for (size_t k = 0; k + 1 < lines.size(); ++k)
+                    if (lines[k].side * lines[k + 1].side < 0)
+                        alongs.push_back(Bisected([&](double u) { return value(u, T(0.0)); }, lines[k].u, lines[k + 1].u));
             }
             // a fork's u round the face within the lines' range
             double ForkU(const LineFork &f) const {
@@ -899,16 +948,45 @@ namespace planex2d::ssi {
                         out.push_back(u);
                 const double s0 = across.S(this->lo), s1 = across.S(this->hi);
                 for (const double x : {-1.0, 1.0}) {
+                    std::vector<double> &end = leaving[x > 0.0];
+                    end.clear();
                     std::vector<double> values(across.degree + 1);
                     for (size_t i = 0; i <= across.degree; ++i) {
                         const double s = Node(s0, s1, i, across.degree);
                         values[i] = value(across.U(s), T(x)) * across.Lift(s);
                     }
                     for (const double r : ChebyshevRoots(ChebyshevOf(values)))
-                        out.push_back(across.U(0.5 * (s0 + s1) + 0.5 * (s1 - s0) * r));
+                        end.push_back(across.U(0.5 * (s0 + s1) + 0.5 * (s1 - s0) * r));
+                    out.insert(out.end(), end.begin(), end.end());
                 }
                 std::sort(out.begin(), out.end());
                 return out;
+            }
+            // where a root crosses an end of the window from one line on to the next: it ends there on its own, no fold
+            std::vector<FoundEvent> Leaving(double ua, double ub) const {
+                std::vector<FoundEvent> out;
+                for (size_t end = 0; end < 2; ++end)
+                    for (const double u : leaving[end])
+                        if (u >= ua && u < ub)
+                            out.push_back({u, u, u, toV(end == 0 ? w0 : w1), false});
+                return out;
+            }
+            // at an end of the window the equation changes its sign where a root crosses that end and nowhere else. A line whose
+            // signs there are not those of its place among the crossings lies closer to one of them than rounding tells (two
+            // crossings that are one place but for a mirror image's last digits): it says nothing of the roots, and goes. The
+            // signs are read against the line most others agree with
+            void KeepWitnesses(std::vector<Line> &lines) const {
+                const auto isAgreeing = [&](const Line &a, const Line &b) {
+                    for (size_t end = 0; end < 2; ++end) {
+                        const auto isBetween = [&](double u) { return u >= std::min(a.u, b.u) && u < std::max(a.u, b.u); };
+                        if ((a.isEndAbove[end] != b.isEndAbove[end]) != (std::count_if(leaving[end].begin(), leaving[end].end(), isBetween) % 2 != 0))
+                            return false;
+                    }
+                    return true;
+                };
+                const auto agreeing = [&](const Line &a) { return std::count_if(lines.begin(), lines.end(), [&](const Line &b) { return isAgreeing(a, b); }); };
+                const Line known = *std::max_element(lines.begin(), lines.end(), [&](const Line &a, const Line &b) { return agreeing(a) < agreeing(b); });
+                std::erase_if(lines, [&](const Line &l) { return l.u != this->lo && l.u != this->hi && !isAgreeing(known, l); });
             }
             // a fork an event at its own u, the count kept across it (else refused: a fold or the window's end there); on the
             // line through it the pair meeting at it from the label of the roots below its break (the critical point
@@ -1022,11 +1100,25 @@ namespace planex2d::ssi {
             }
             // the last point next to a fork whose place on its line was not resolved
             std::optional<Vertex> UnresolvedAt() const { return unresolved; }
+            // a point inside both faces of a cut that runs along a line, asked at 16 stretches of the line
+            template <class Inside>
+            bool IsAlong(const Inside &isInside) const {
+                for (const double u : alongs)
+                    for (int k = 0; k < 16; ++k) {
+                        const auto on = [&](double share) { return Vertex{u, toV(T(((double)k + share) / 8.0 - 1.0))}; };
+                        if (isInside(std::vector<Vertex>{on(0.25), on(0.5), on(0.75)}) != Where::Inside)
+                            continue;
+                        along = on(0.5);
+                        return true;
+                    }
+                return false;
+            }
+            std::optional<Vertex> AlongAt() const { return along; }
     };
 
     // the cut along the lines from one seed to the next, each point the root of its own line, every point placed to the band
     // (not where the surfaces cross at a tiny angle)
-    template <class Lines, class Placed, class At, class Equation>
+    template <class Lines, class Placed, class At, class Equation, class Rounding>
     class LineCut {
         private:
             struct Position {
@@ -1038,6 +1130,7 @@ namespace planex2d::ssi {
             const Placed &placedTo;
             const At &at;
             const Equation &equation;
+            const Rounding &rounding;
 
             // the B-spline pairs' lines (a whole line's crossings search per root) counted apart from the others
             static constexpr bool isAcross = requires(const Lines &l) { l.AcrossRoot(0.0, 0.0, 0.0); };
@@ -1098,15 +1191,19 @@ namespace planex2d::ssi {
             // the cut from a seed or a fold to the next. A run's end that is no fold (the start of a turn round the face,
             // another branch's event) is nothing on the cut: its legs are joined there, ends each leg's end as a share of the
             // stretch. At a fold end u moves with tau squared: the cut turns there like a square root of u, so v is smooth
-            // in tau
+            // in tau. A stretch that begins or ends beside a fold (a seed there) lies on that same square root: its start and end
+            // as lengths of u along the runs from the one fold (0) to the other (whole)
             struct Stretch {
                 std::vector<Leg> legs;
                 std::vector<double> ends;
+                double start = 0.0, end = 0.0, whole = 0.0;
 
                 bool IsFoldA() const { return legs.front().ta == 0.0 && legs.front().run->isFoldFrom; }
                 bool IsFoldB() const { return legs.back().tb == 1.0 && legs.back().run->isFoldTo; }
                 bool IsForkA() const { return legs.front().ta == 0.0 && legs.front().run->forkFrom != none; }
                 bool IsForkB() const { return legs.back().tb == 1.0 && legs.back().run->forkTo != none; }
+                bool IsBesideA() const { return start > 0.0 && legs.front().run->isFoldFrom; }
+                bool IsBesideB() const { return end < whole && legs.back().run->isFoldTo; }
                 double Length() const {
                     double length = 0.0;
                     for (const Leg &leg : legs)
@@ -1121,10 +1218,29 @@ namespace planex2d::ssi {
                         ends.push_back(sum / length);
                     }
                     ends.back() = 1.0;
+                    const Leg &first = legs.front(), &last = legs.back();
+                    start = first.ta * std::abs(first.run->to - first.run->from);
+                    end = start + length;
+                    whole = last.tb == 1.0 ? end : end + (1.0 - last.tb) * std::abs(last.run->to - last.run->from);
+                }
+                // the share of the stretch's u done at tau
+                double ShareAt(double tau) const {
+                    const bool a = IsFoldA(), b = IsFoldB();
+                    if ((!IsBesideA() && !IsBesideB()) || tau == 0.0 || tau == 1.0)
+                        return a && b ? tau * tau * (3.0 - 2.0 * tau) : a ? tau * tau : b ? 1.0 - (1.0 - tau) * (1.0 - tau) : tau;
+                    const auto between = [&](double x, double y) { return x + (y - x) * tau; };
+                    const bool isBefore = a || IsBesideA(), isAfter = b || IsBesideB();
+                    double at;
+                    if (isBefore && isAfter)
+                        at = whole * std::pow(std::sin(between(std::asin(std::sqrt(start / whole)), std::asin(std::min(1.0, std::sqrt(end / whole))))), 2);
+                    else if (isBefore)
+                        at = std::pow(between(std::sqrt(start), std::sqrt(end)), 2);
+                    else
+                        at = whole - std::pow(between(std::sqrt(whole - start), std::sqrt(whole - end)), 2);
+                    return std::clamp((at - start) / (end - start), 0.0, 1.0);
                 }
                 LegPoint PointAt(double tau) const {
-                    const bool a = IsFoldA(), b = IsFoldB();
-                    const double g = a && b ? tau * tau * (3.0 - 2.0 * tau) : a ? tau * tau : b ? 1.0 - (1.0 - tau) * (1.0 - tau) : tau;
+                    const double g = ShareAt(tau);
                     size_t k = 0;
                     while (k + 1 < legs.size() && g > ends[k])
                         ++k;
@@ -1147,14 +1263,27 @@ namespace planex2d::ssi {
                 }
                 return tail;
             }
-            static bool IsAcrossFold(const Stretch &s, double alpha, double beta) { return (alpha == 0.0 && s.IsFoldA()) || (beta == 1.0 && s.IsFoldB()); }
+            // a span taken across the lines: at a fold, and beside one where the cut runs more along the lines than across them
+            bool IsAcrossAt(const Stretch &s, double alpha, double beta) const {
+                if ((alpha == 0.0 && s.IsFoldA()) || (beta == 1.0 && s.IsFoldB()))
+                    return true;
+                if (!(alpha == 0.0 && s.IsBesideA()) && !(beta == 1.0 && s.IsBesideB()))
+                    return false;
+                const LegPoint a = s.PointAt(alpha), b = s.PointAt(beta);
+                const double va = lines.Root(a.u, *a.run), vb = lines.Root(b.u, *b.run);
+                if (!std::isfinite(va) || !std::isfinite(vb))
+                    return false;
+                const Vector3 x = at(a.u, va);
+                return Norm(at(a.u, vb) - x) > Norm(at(b.u, va) - x);
+            }
             // a span's (u, v) at the Chebyshev points of tau in [alpha, beta]: along the lines each u's root on its line;
             // next to a fold end across them, v from the span's one end to its other, each u bisected on the equation
             // along that v's line: there two roots meet on a line, each known only to the equation's rounding over its
             // slope along the line, which goes to 0 (fuzz seeds 29, 2029: no span resolved), while the cut crosses the v
             // lines at a simple root. None across where the equation keeps its sign between the two ends' u (v turns on
-            // the span: halved)
-            std::optional<std::vector<Vertex>> PointsOf(const Stretch &s, double alpha, double beta, std::array<double, SeededPiece::degree + 1> &offset) const {
+            // the span: halved); an end where the equation lies within its rounding of 0 at that v is the point
+            std::optional<std::vector<Vertex>> PointsOf(const Stretch &s, double alpha, double beta, bool isAcrossLines,
+                                                        std::array<double, SeededPiece::degree + 1> &offset) const {
                 const size_t d = SeededPiece::degree;
                 const auto fraction = [&](size_t j) { return 0.5 * (1.0 - std::cos(std::numbers::pi * (double)j / (double)d)); };
                 static const Timer spanLines(isAcross ? "planex Shearing B-spline span lines" : "planex Shearing span lines", false),
@@ -1167,7 +1296,7 @@ namespace planex2d::ssi {
                                                                         : lines.Root(p.u, *p.run);
                 };
                 std::vector<Vertex> uv(d + 1);
-                if (!IsAcrossFold(s, alpha, beta)) {
+                if (!isAcrossLines) {
                     for (size_t j = 0; j <= d; ++j) {
                         const double tau = j == 0 ? alpha : j == d ? beta : alpha + (beta - alpha) * fraction(j);
                         const LegPoint p = s.PointAt(tau);
@@ -1176,7 +1305,7 @@ namespace planex2d::ssi {
                     }
                     return uv;
                 }
-                const bool isFoldA = alpha == 0.0 && s.IsFoldA();
+                const bool isFoldA = alpha == 0.0 && (s.IsFoldA() || (s.IsBesideA() && !(beta == 1.0 && s.IsFoldB())));
                 const LegPoint a = s.PointAt(alpha), b = s.PointAt(beta), fold = isFoldA ? a : b;
                 // across the fold in the u of the fold's own leg
                 const double ua = a.u + (a.offset - fold.offset), ub = b.u + (b.offset - fold.offset);
@@ -1197,9 +1326,14 @@ namespace planex2d::ssi {
                         uv[j] = Vertex{*u, v};
                     } else {
                         const auto f = [&](double u) { return equation(u, v); };
-                        if ((f(uFold) >= 0.0) == (f(uOther) >= 0.0))
+                        if ((f(uFold) >= 0.0) != (f(uOther) >= 0.0))
+                            uv[j] = Vertex{Bisected(f, uFold, uOther), v};
+                        else if (std::abs(f(uFold)) <= rounding(uFold, v))
+                            uv[j] = Vertex{uFold, v};
+                        else if (std::abs(f(uOther)) <= rounding(uOther, v))
+                            uv[j] = Vertex{uOther, v};
+                        else
                             return std::nullopt;
-                        uv[j] = Vertex{Bisected(f, uFold, uOther), v};
                     }
                 }
                 return uv;
@@ -1213,7 +1347,8 @@ namespace planex2d::ssi {
                     halved(isAcross ? "planex Shearing B-spline spans halved" : "planex Shearing spans halved", false);
                 Counted(spans);
                 std::array<double, SeededPiece::degree + 1> offset{};
-                std::optional<std::vector<Vertex>> span = PointsOf(s, alpha, beta, offset);
+                const bool isAcrossLines = IsAcrossAt(s, alpha, beta);
+                std::optional<std::vector<Vertex>> span = PointsOf(s, alpha, beta, isAcrossLines, offset);
                 bool isResolved = span.has_value();
                 if (span) {
                     std::array<std::array<double, SeededPiece::degree + 1>, 4> values;
@@ -1222,14 +1357,15 @@ namespace planex2d::ssi {
                         const double u = (*span)[j].x, v = (*span)[j].y;
                         if (!std::isfinite(v))
                             return false;
-                        const double off = placedTo(u, v);
+                        // a fork's place is known by its own search: both slopes that would place it are 0 there
+                        const double off = (j == 0 && alpha == 0.0 && s.IsForkA()) || (j == d && beta == 1.0 && s.IsForkB()) ? 0.0 : placedTo(u, v);
                         if (!std::isfinite(off)) {
                             return false;
                         }
                         known = std::max(known, off);
                         const Vector3 x = at(u, v);
                         (*span)[j].x = u + offset[j];
-                        values[0][j] = IsAcrossFold(s, alpha, beta) ? u : v;
+                        values[0][j] = isAcrossLines ? u : v;
                         values[1][j] = x.x;
                         values[2][j] = x.y;
                         values[3][j] = x.z;
@@ -1336,8 +1472,8 @@ namespace planex2d::ssi {
             }
 
         public:
-            LineCut(const Lines &lines, const Placed &placedTo, const At &at, const Equation &equation)
-                : lines(lines), placedTo(placedTo), at(at), equation(equation) {}
+            LineCut(const Lines &lines, const Placed &placedTo, const At &at, const Equation &equation, const Rounding &rounding)
+                : lines(lines), placedTo(placedTo), at(at), equation(equation), rounding(rounding) {}
 
             // a seed that is a fork placed by its identity on each run that ends at it; a fork on neither face no seed
             template <class Inside>
@@ -1351,6 +1487,9 @@ namespace planex2d::ssi {
                 if (!paths)
                     return std::nullopt;
                 Region reg(spanning);
+                if constexpr (requires { lines.IsAlong(isInside); })
+                    if (lines.IsAlong(isInside))
+                        return std::nullopt;
                 // no cut: its junctions are touches (an edge touching the other face), left out
                 if (paths->empty())
                     return std::vector<SeededPiece>{};

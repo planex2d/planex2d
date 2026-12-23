@@ -12,6 +12,7 @@
 #include <utility>
 #include <variant>
 
+#include "planex/brep/facecurvature.hpp"
 #include "planex/core/config.hpp"
 
 namespace planex2d {
@@ -71,31 +72,123 @@ namespace planex2d {
     }
 
     Vector3 Snapped(const std::vector<const SurfaceMap *> &maps, Vector3 p) {
-        // where two surfaces touch, each step halves the distance: from 1e-3 to rounding takes about 40
+        // where two surfaces touch, each step halves the distance: from 1e-3 to rounding takes about 40. After the first a
+        // B-spline surface's foot is run on from its last, no farther off than that one and the step together
+        std::vector<std::optional<Vertex>> feet(maps.size());
+        std::vector<double> off(maps.size(), 0.0);
+        double moved = 0.0;
         for (int step = 0; step < 100; ++step) {
             std::vector<Vector3> normals;
             std::vector<double> r;
-            for (const SurfaceMap *m : maps) {
-                const Vertex uv = ToUV(*m, p);
-                normals.push_back(Normal(*m, uv));
-                r.push_back(Dot(ToXYZ(*m, uv) - p, normals.back()));
+            for (size_t k = 0; k < maps.size(); ++k) {
+                const SurfaceMap &m = *maps[k];
+                const BSplineMap *s = std::get_if<BSplineMap>(&m);
+                const std::optional<Vertex> near = s && feet[k] ? s->FootNear(p, *feet[k], off[k] + moved + Tol(Norm(p))) : std::nullopt;
+                const Vertex uv = near ? *near : ToUV(m, p);
+                const Vector3 to = ToXYZ(m, uv) - p;
+                feet[k] = uv;
+                off[k] = Norm(to);
+                normals.push_back(Normal(m, uv));
+                r.push_back(Dot(to, normals.back()));
             }
             const Vector3 d = LeastChange(normals, r);
             p = p + d;
+            moved = Norm(d);
             if (Norm(d) <= Tol(Norm(p)))
                 break;
         }
         return p;
     }
 
-    // a cone's periods are turns about its axis: the sector's turns overlap in the plane
+    // three surfaces or more touch where their normals lie in one plane, and there their equations fix a point along the
+    // touching direction to second order only. Along the cut of the two that cross most steeply, a secant on the part of the
+    // others' normal most out of those two's plane, from p's place on it and toward's
+    std::optional<Vector3> TouchingPoint(const std::vector<const SurfaceMap *> &maps, const Vector3 &p, const Vector3 &toward) {
+        const auto normalAt = [&](size_t k, const Vector3 &x) { return Normalized(Normal(*maps[k], ToUV(*maps[k], x))); };
+        std::vector<Vector3> normals;
+        for (size_t k = 0; k < maps.size(); ++k)
+            normals.push_back(normalAt(k, p));
+        size_t a = 0, b = 0, c = 0;
+        for (size_t i = 0; i < maps.size(); ++i)
+            for (size_t j = i + 1; j < maps.size(); ++j)
+                if (Norm(Cross(normals[i], normals[j])) > Norm(Cross(normals[a], normals[b]))) {
+                    a = i;
+                    b = j;
+                }
+        if (a == b)
+            return std::nullopt;
+        const Vector3 along = Normalized(Cross(normals[a], normals[b]));
+        for (size_t k = 0; k < maps.size(); ++k)
+            if (std::abs(Dot(normals[k], along)) > std::abs(Dot(normals[c], along)))
+                c = k;
+        const auto placeAt = [&](double h) { return Snapped({maps[a], maps[b]}, p + along * h); };
+        const auto outOfPlane = [&](const Vector3 &x) { return Dot(normalAt(c, x), Normalized(Cross(normalAt(a, x), normalAt(b, x)))); };
+        double h0 = 0.0, h1 = Dot(toward - p, along);
+        Vector3 at = placeAt(h1);
+        double g0 = outOfPlane(placeAt(h0)), g1 = outOfPlane(at);
+        for (int step = 0; step < 100 && g1 != g0; ++step) {
+            const double h = h1 - g1 * (h1 - h0) / (g1 - g0);
+            const bool isSettled = std::abs(h - h1) <= Tol(Norm(p));
+            h0 = h1;
+            g0 = g1;
+            h1 = h;
+            at = placeAt(h1);
+            if (isSettled)
+                return at;
+            g1 = outOfPlane(at);
+        }
+        return g1 == 0.0 ? std::optional(at) : std::nullopt;
+    }
+
+    // two of the surfaces, the most nearly parallel at p, touch along a line: their heights over the tangent plane differ by a form that bends
+    // in one direction only, across that line. The least change onto all the surfaces with the two's slopes alike across it: along it p keeps
+    // its place, or the others fix it. Whether the point is one is the caller's to ask: two that cross have none near
+    std::optional<Vector3> TouchingLinePoint(const std::vector<const SurfaceMap *> &maps, Vector3 p) {
+        double previous = std::numeric_limits<double>::infinity();
+        for (int step = 0; step < 16; ++step) {
+            std::vector<Vector3> normals;
+            std::vector<double> r;
+            for (const SurfaceMap *m : maps) {
+                const Vertex uv = ToUV(*m, p);
+                normals.push_back(Normalized(Normal(*m, uv)));
+                r.push_back(Dot(ToXYZ(*m, uv) - p, normals.back()));
+            }
+            size_t a = 0, b = 1;
+            for (size_t i = 0; i < maps.size(); ++i)
+                for (size_t j = i + 1; j < maps.size(); ++j)
+                    if (Norm(Cross(normals[i], normals[j])) < Norm(Cross(normals[a], normals[b]))) {
+                        a = i;
+                        b = j;
+                    }
+            const Vector3 n = normals[a], other = normals[b] * (Dot(n, normals[b]) < 0.0 ? -1.0 : 1.0);
+            const Vector3 e = Normalized(Norm(Cross(n, Vector3{1.0, 0.0, 0.0})) > 0.5 ? Cross(n, Vector3{1.0, 0.0, 0.0}) : Cross(n, Vector3{0.0, 1.0, 0.0})), f = Cross(n, e);
+            const auto bend = [&](const Vector3 &d) { return NormalCurvatureAlong(*maps[a], p, n, d) - NormalCurvatureAlong(*maps[b], p, n, d); };
+            const double ee = bend(e), ff = bend(f), ef = bend(Normalized(e + f)) - 0.5 * (ee + ff);
+            // the eigenvector of the larger eigenvalue of ((ee, ef), (ef, ff))
+            const double turn = 0.5 * std::atan2(2.0 * ef, ee - ff), first = 0.5 * (ee + ff) + 0.5 * std::hypot(ee - ff, 2.0 * ef), second = ee + ff - first;
+            const Vector3 g = e * std::cos(turn) + f * std::sin(turn), across = std::abs(first) >= std::abs(second) ? g : Cross(n, g);
+            const double most = std::abs(first) >= std::abs(second) ? first : second;
+            if (!(std::abs(most) > 0.0))
+                return std::nullopt;
+            // the two are one row, half way between them: their normals' difference, rounding or the file's error, fixes nothing along the line
+            r[a] = 0.5 * (r[a] + (Dot(n, normals[b]) < 0.0 ? -r[b] : r[b]));
+            normals[b] = across;
+            r[b] = -Dot(other - n * Dot(other, n), across) / most;
+            const Vector3 d = LeastChange(normals, r);
+            const double length = Norm(d);
+            // no longer halving: down at the file's own error, or on a surface's end
+            if (!(length < 0.5 * previous))
+                return p;
+            p = p + d;
+            if (length <= Tol(Norm(p)))
+                return p;
+            previous = length;
+        }
+        return std::nullopt;
+    }
+
     Vertex NearestCopy(const SurfaceMap &map, const Vector3 &p, const Vertex &near) {
         const Vertex at = ToUV(map, p);
-        if (const ConeMap *c = std::get_if<ConeMap>(&map)) {
-            const double turn = 2.0 * std::numbers::pi, theta = PositiveAngleOf(c->frame.ToHV(p));
-            const double phi = (theta + turn * std::round((c->AngleAboutAxis(near) - theta) / turn)) * std::sin(c->halfAngle);
-            return Vertex{std::cos(phi), -std::sin(phi)} * Norm(at);
-        }
         // at a sphere's pole every u is the point: near's; so on a spindle's points on the axis
         if (const SphereMap *s = std::get_if<SphereMap>(&map); s && Norm(s->frame.ToHV(p)) <= Tol(s->radius))
             return {near.x, at.y};
@@ -104,8 +197,13 @@ namespace planex2d {
         return NearestCopy(map, at, near);
     }
 
-    // across seams that are translations; a cone's turn is not one (its copies go through its 3D point)
+    // the other seams are translations; a cone's periods are turns about its axis, counted there: the sector's turns overlap in the plane
     Vertex NearestCopy(const SurfaceMap &map, const Vertex &uv, const Vertex &near) {
+        if (const ConeMap *c = std::get_if<ConeMap>(&map)) {
+            const double turns = std::round((c->AngleAboutAxis(near) - c->AngleAboutAxis(uv)) / (2.0 * std::numbers::pi));
+            const double phi = 2.0 * std::numbers::pi * turns * std::sin(c->halfAngle);
+            return turns == 0.0 ? uv : Vertex{uv.x * std::cos(phi) + uv.y * std::sin(phi), uv.y * std::cos(phi) - uv.x * std::sin(phi)};
+        }
         Vertex out = uv;
         for (const Affine2 &g : Seams(map))
             out = out + g.t * std::round(Dot(near - uv, g.t) / Dot(g.t, g.t));

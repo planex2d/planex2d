@@ -33,6 +33,34 @@ namespace planex2d::ssi {
             return 0.0;
         }
 
+        // the equation a Newton steps on: the signed distance from the surface, straight along its normal, where the squared equation bends (a
+        // torus's quartic), has no gradient (on an axis, at a tip) or holds on a cone's other half as well: an almost flat cone moved by a radius
+        // has its tip beside the start, or past it. On an axis and for a spindle torus the squared one
+        Implicit EquationToSettle(const SurfaceMap &map, const Vector3 &x) {
+            return std::visit([&](const auto &m) -> Implicit {
+                using M = std::decay_t<decltype(m)>;
+                if constexpr (std::is_same_v<M, SphereMap>) {
+                    const Vector3 y = x - m.frame.Origin();
+                    if (const double reach = Norm(y); reach > 0.0)
+                        return {reach - m.radius, y * (1.0 / reach), {}};
+                } else if constexpr (std::is_same_v<M, CylinderMap> || std::is_same_v<M, ConeMap> || std::is_same_v<M, TorusMap>) {
+                    const Vector3 y = x - m.frame.Origin(), axis = m.frame.Normal();
+                    const double height = Dot(y, axis);
+                    Vector3 out = y - axis * height;
+                    if (const double distance = Norm(out); distance > 0.0) {
+                        out = out * (1.0 / distance);
+                        if constexpr (std::is_same_v<M, CylinderMap>)
+                            return {distance - m.radius, out, {}};
+                        else if constexpr (std::is_same_v<M, ConeMap>)
+                            return {distance * std::cos(m.halfAngle) - height * std::sin(m.halfAngle), out * std::cos(m.halfAngle) - axis * std::sin(m.halfAngle), {}};
+                        else if (const double off = distance - m.majorRadius, reach = std::hypot(off, height); reach > 0.0 && !m.IsSpindle())
+                            return {reach - m.minorRadius, (out * off + axis * height) * (1.0 / reach), {}};
+                    }
+                }
+                return EquationNear(map, x);
+            }, map);
+        }
+
         // the x with a.x = p, b.x = q, c.x = w
         std::optional<Vector3> Solved(const Vector3 &a, const Vector3 &b, const Vector3 &c, double p, double q, double w) {
             const Vector3 bc = Cross(b, c), ca = Cross(c, a), ab = Cross(a, b);
@@ -284,8 +312,36 @@ namespace planex2d::ssi {
     // along the normal from a's second derivative, the part across t from the third, 3 t.M.k = -(Fb''' - l Fa''')(t, t, t)
     // (the gradients' terms cancel). The third derivative needs the fourth order: left not a number
     std::optional<CutPoint> ForkBranch(const SurfaceMap &a, const SurfaceMap &b, const Vector3 &x, const Vector3 &toward) {
-        if (ParametricOf(a) || ParametricOf(b))
-            return std::nullopt;
+        // with a face known by its points only: both faces as heights over the common tangent plane, to third order from their partials. d the difference of the
+        // heights: along the cut d2(t, t) = 0, and in third order d3(t, t, t) + 3 d2(t, k) = 0, k the curvature's part in the plane
+        if (ParametricOf(a) || ParametricOf(b)) {
+            const std::array<SurfacePartials, 2> s{Partials(a, ToUV(a, x)), Partials(b, ToUV(b, x))};
+            const Vector3 n = Normalized(Cross(s[0].u, s[0].v)), e1 = Normalized(s[0].u), e2 = Cross(n, e1);
+            // (u, v) steps that move by d in the plane
+            const auto steps = [](const SurfacePartials &p, const Vector3 &d) {
+                const double e = Dot(p.u, p.u), f = Dot(p.u, p.v), g = Dot(p.v, p.v), det = e * g - f * f, ru = Dot(p.u, d), rv = Dot(p.v, d);
+                return Vertex{(g * ru - f * rv) / det, (e * rv - f * ru) / det};
+            };
+            const auto second = [](const SurfacePartials &p, const Vertex &c, const Vertex &d) { return p.uu * (c.x * d.x) + p.uv * (c.x * d.y + c.y * d.x) + p.vv * (c.y * d.y); };
+            const auto bend = [&](size_t k, const Vector3 &c, const Vector3 &d) { return Dot(n, second(s[k], steps(s[k], c), steps(s[k], d))); };
+            const auto third = [&](size_t k, const Vector3 &t) {
+                const SurfacePartials &p = s[k];
+                const Vertex c = steps(p, t);
+                const Vector3 pull = second(p, c, c);
+                const Vertex d = steps(p, (pull - n * Dot(n, pull)) * -1.0);
+                return Dot(n, p.uuu * (c.x * c.x * c.x) + p.uuv * (3.0 * c.x * c.x * c.y) + p.uvv * (3.0 * c.x * c.y * c.y) + p.vvv * (c.y * c.y * c.y) + second(p, c, d) * 3.0);
+            };
+            const auto d2 = [&](const Vector3 &c, const Vector3 &d) { return bend(0, c, d) - bend(1, c, d); };
+            const double p = d2(e1, e1), q = d2(e1, e2), r = d2(e2, e2), d = q * q - p * r;
+            if (!(d > 0.0))
+                return std::nullopt;
+            const double w = -q - std::copysign(std::sqrt(d), q);
+            const Vector3 first = Normalized(e1 * w + e2 * p), other = Normalized(e1 * r + e2 * w), chord = toward - x;
+            const Vector3 &c = std::abs(Dot(first, chord)) >= std::abs(Dot(other, chord)) ? first : other;
+            const Vector3 t = c * (Dot(c, chord) < 0.0 ? -1.0 : 1.0), across = Cross(n, t);
+            const double turn = -(third(0, t) - third(1, t)) / (3.0 * d2(t, across)), none = std::numeric_limits<double>::quiet_NaN();
+            return CutPoint{x, t, n * bend(0, t, t) + across * turn, {none, none, none}, 0.0};
+        }
         const Implicit fa = ImplicitOf(a, x), fb = ImplicitOf(b, x);
         const double l = Dot(fb.gradient, fa.gradient) / Dot(fa.gradient, fa.gradient);
         const Matrix3 m = fb.hessian.Minus(fa.hessian.Scaled(l));
@@ -319,7 +375,7 @@ namespace planex2d::ssi {
 
     bool IsParametric(const SurfaceMap &map) { return ParametricOf(map).has_value(); }
 
-    // Newton steps on both surfaces' equations within the plane across the cut at the guess. Settled where a step is down
+    // Newton steps on both surfaces' distances (`EquationToSettle`) within the plane across the cut at the guess. Settled where a step is down
     // to rounding of the point's size, or stops shrinking (where the surfaces nearly touch their normals nearly agree, and
     // the steps stall at the equations' rounding magnified, about 1e-14: cone x torus seed 0), then kept only within a
     // thousandfold rounding of the point's size of both surfaces
@@ -341,11 +397,11 @@ namespace planex2d::ssi {
             return OnB(SplineCutPointNear(*s, a, guess, direction, start[1]));
         static const Timer stepping("planex brep cut point newton");
         std::optional<Region> phase(std::in_place, stepping);
-        const Vector3 across = Cross(ImplicitOf(a, guess).gradient, ImplicitOf(b, guess).gradient);
+        const Vector3 across = Cross(EquationToSettle(a, guess).gradient, EquationToSettle(b, guess).gradient);
         Vector3 x = guess;
         double previous = std::numeric_limits<double>::infinity();
         for (int k = 0;; ++k) {
-            const Implicit fa = ImplicitOf(a, x), fb = ImplicitOf(b, x);
+            const Implicit fa = EquationToSettle(a, x), fb = EquationToSettle(b, x);
             const std::optional<Vector3> step = Solved(fa.gradient, fb.gradient, across, fa.value, fb.value, 0.0);
             if (!step || k == 16)
                 return std::nullopt;
@@ -355,7 +411,7 @@ namespace planex2d::ssi {
                 break;
             previous = length;
         }
-        const Implicit fa = ImplicitOf(a, x), fb = ImplicitOf(b, x);
+        const Implicit fa = EquationToSettle(a, x), fb = EquationToSettle(b, x);
         const double limit = 1e3 * std::numeric_limits<double>::epsilon() * (1.0 + Norm(x));
         if (!(std::abs(fa.value) <= limit * Norm(fa.gradient) && std::abs(fb.value) <= limit * Norm(fb.gradient)))
             return std::nullopt;
@@ -368,7 +424,7 @@ namespace planex2d::ssi {
         Vector3 x = guess;
         double previous = std::numeric_limits<double>::infinity();
         for (int k = 0;; ++k) {
-            const Implicit fa = EquationNear(a, x), fb = EquationNear(b, x), fc = EquationNear(c, x);
+            const Implicit fa = EquationToSettle(a, x), fb = EquationToSettle(b, x), fc = EquationToSettle(c, x);
             const std::optional<Vector3> step = Solved(fa.gradient, fb.gradient, fc.gradient, fa.value, fb.value, fc.value);
             if (!step || k == 16)
                 return std::nullopt;
@@ -380,7 +436,7 @@ namespace planex2d::ssi {
         }
         const double limit = 1e3 * std::numeric_limits<double>::epsilon() * (1.0 + Norm(x));
         for (const SurfaceMap *m : {&a, &b, &c})
-            if (const Implicit f = EquationNear(*m, x); !(std::abs(f.value) <= limit * Norm(f.gradient)))
+            if (const Implicit f = EquationToSettle(*m, x); !(std::abs(f.value) <= limit * Norm(f.gradient)))
                 return std::nullopt;
         return x;
     }

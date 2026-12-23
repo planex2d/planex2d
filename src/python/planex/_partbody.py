@@ -85,11 +85,7 @@ def _mirror_plane(args, call):
     if len(args) != 1:
         raise TypeError(f"{call}: a plane (px.Plane, px.XY, a flat face of a part) or point, normal")
     if isinstance(args[0], _FACE_VIEWS):
-        try:
-            flat = args[0]._reference["primitive"] == "plane"
-        except NotImplementedError:  # the own kernel's reference exists for planar faces only
-            flat = False
-        if not flat:
+        if args[0].kind != "plane":
             raise ValueError(f"{call}(plane): the face is not flat; give a plane or a flat face")
         return _frame(args[0])
     return px.Plane(args[0])
@@ -1382,7 +1378,7 @@ class _OwnPart(Part):
     """test hook: px3.Part with its body on the own kernel, until px3's calls move there"""
 
     _calls = _OwnCalls
-    _not_own_yet = ("Draft", "RemoveFaces")
+    _not_own_yet = ("Draft",)
 
     def _add_step(self, kind, member, given, call, mode, id):
         if kind in self._not_own_yet:

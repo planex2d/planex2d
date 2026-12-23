@@ -23,11 +23,11 @@ namespace planex2d {
         Skip("Curve2ds");
         const size_t n2 = Count();
         for (size_t k = 0; k < n2; ++k)
-            SkipCurve(2);
+            flatCurves.push_back(CurveRecord(2));
         Skip("Curves");
         const size_t n3 = Count();
         for (size_t k = 0; k < n3; ++k)
-            curves.push_back(CurveRecord());
+            curves.push_back(CurveRecord(3));
         Skip("Polygon3D");
         const size_t np = Count();
         for (size_t k = 0; k < np; ++k) {
@@ -69,6 +69,7 @@ namespace planex2d {
         root = ChildRecord();
         if (!root)
             Fail("no root shape");
+        CheckNumbers();
     }
 
     std::vector<BrepReader::Part> BrepReader::Parts() {
@@ -130,7 +131,7 @@ namespace planex2d {
             if (index == 0)
                 return t;
             const long power = (long)Number();
-            Trsf l = locations.at(index - 1);
+            Trsf l = LocationAt(index);
             if (power < 0)
                 l = l.Inverse();
             for (long k = 0; k < std::abs(power); ++k)
@@ -138,45 +139,71 @@ namespace planex2d {
         }
     }
 
-    void BrepReader::SkipCurve(int dim) {
-        const size_t type = Count();
-        switch (type) {
-            case 1: SkipNumbers(2 * dim); break;
-            case 2: SkipNumbers(dim == 2 ? 7 : 13); break;
-            case 3: case 5: SkipNumbers(dim == 2 ? 8 : 14); break;
-            case 4: SkipNumbers(dim == 2 ? 7 : 13); break;
-            case 6: {
-                const bool rational = Count() != 0;
-                const size_t degree = Count();
-                SkipNumbers((degree + 1) * (dim + (rational ? 1 : 0)));
-                break;
-            }
-            case 7: {
-                const bool rational = Count() != 0;
-                Count();
-                Count();
-                const size_t poles = Count(), knots = Count();
-                SkipNumbers(poles * (dim + (rational ? 1 : 0)) + knots * 2);
-                break;
-            }
-            case 8: SkipNumbers(2); SkipCurve(dim); break;
-            case 9: SkipNumbers(dim == 2 ? 1 : 4); SkipCurve(dim); break;
-            default: Fail("a curve of type " + std::to_string(type));
-        }
+    // a B-spline's knots, each as often as its multiplicity: as many as its poles and degree ask for; a periodic one's last run is its first again
+    void BrepReader::CheckKnots(const std::vector<double> &knots, int degree, size_t poles, bool isPeriodic) const {
+        const std::string text = "a B-spline of degree " + std::to_string(degree) + " with " + std::to_string(poles) + " poles";
+        if (degree < 1 || poles < 2 || knots.empty() || !std::is_sorted(knots.begin(), knots.end()) || knots.front() == knots.back())
+            Fail(text + " and " + std::to_string(knots.size()) + " knots, or knots that do not grow");
+        const size_t first = (size_t)std::count(knots.begin(), knots.end(), knots.front()), last = (size_t)std::count(knots.begin(), knots.end(), knots.back());
+        if (isPeriodic && first != last)
+            Fail("a periodic B-spline's first and last knot have the multiplicities " + std::to_string(first) + " and " + std::to_string(last));
+        const size_t expected = isPeriodic ? poles + last : poles + (size_t)degree + 1;
+        if (knots.size() != expected)
+            Fail(text + " has " + std::to_string(knots.size()) + " knots, not " + std::to_string(expected));
     }
 
-    BrepReader::CurveData BrepReader::CurveRecord() {
+    // every number a shape names exists, and what it holds comes before it in the file: no shape holds itself
+    void BrepReader::CheckNumbers() const {
+        const auto check = [](size_t shape, const char *kind, size_t number, size_t count, bool isNeeded) {
+            if (number > count || (isNeeded && number == 0))
+                throw std::invalid_argument("FromBrep: shape " + std::to_string(shape + 1) + " names " + kind + " " + std::to_string(number) + ", the file has " + std::to_string(count));
+        };
+        for (size_t k = 0; k < shapes.size(); ++k) {
+            const TShape &t = shapes[k];
+            check(k, "curve", t.curve, curves.size(), false);
+            check(k, "surface", t.surface, surfaces.size(), false);
+            for (const PictureData &p : t.pictures) {
+                check(k, "flat curve", p.curve, flatCurves.size(), true);
+                check(k, "flat curve", p.second, flatCurves.size(), false);
+                check(k, "surface", p.surface, surfaces.size(), true);
+            }
+            for (const Child &c : t.children) {
+                check(k, "shape", c.shape + 1, shapes.size(), true);
+                if (c.shape <= k)
+                    throw std::invalid_argument("FromBrep: shape " + std::to_string(k + 1) + " holds shape " + std::to_string(c.shape + 1) + ", which comes after it or is itself");
+            }
+        }
+        if (root->shape >= shapes.size())
+            throw std::invalid_argument("FromBrep: the file's root is shape " + std::to_string(root->shape + 1) + ", it has " + std::to_string(shapes.size()));
+    }
+
+    BrepReader::CurveData BrepReader::CurveRecord(int dim) {
         CurveData c;
         c.type = (int)Count();
+        const auto point = [&] {
+            const double x = Number(), y = Number();
+            return Vector3{x, y, dim == 3 ? Number() : 0.0};
+        };
         const auto pole = [&](bool rational) {
-            c.poles.push_back(Xyz());
+            c.poles.push_back(point());
             if (rational)
                 c.weights.push_back(Number());
         };
+        const auto vectors = [&](size_t n) {
+            for (size_t k = 0; k < n; ++k) {
+                // a conic's normal, which a flat one has none of
+                const Vector3 p = dim == 2 && n > 2 && k == 1 ? Vector3{0.0, 0.0, 1.0} : point();
+                c.numbers.insert(c.numbers.end(), {p.x, p.y, p.z});
+            }
+        };
         switch (c.type) {
-            case 1: c.numbers = Numbers(6); break;
-            case 2: case 4: c.numbers = Numbers(13); break;
-            case 3: case 5: c.numbers = Numbers(14); break;
+            case 1: vectors(2); break;
+            case 2: case 3: case 4: case 5: {
+                vectors(4);
+                for (size_t k = 0; k < (c.type == 3 || c.type == 5 ? 2 : 1); ++k)
+                    c.numbers.push_back(Number());
+                break;
+            }
             case 6: {
                 const bool rational = Count() != 0;
                 c.degree = (int)Count();
@@ -200,41 +227,67 @@ namespace planex2d {
                 }
                 break;
             }
-            case 8: c.numbers = Numbers(2); c.basis.push_back(CurveRecord()); break;
-            default: Unread("FromBrep", "a 3d curve of type " + std::to_string(c.type) + " (offset or unknown) is not read");
+            case 8: c.numbers = Numbers(2); c.basis.push_back(CurveRecord(dim)); break;
+            case 9: c.numbers = Numbers(dim == 2 ? 1 : 4); c.basis.push_back(CurveRecord(dim)); break;
+            default: Fail("a curve of type " + std::to_string(c.type));
         }
+        if (c.type == 7)
+            CheckKnots(c.knots, c.degree, c.poles.size(), c.periodic);
         return c;
     }
 
     BrepReader::SurfaceData BrepReader::SurfaceRecord() {
         SurfaceData f;
         f.type = (int)Count();
+        const auto poles = [&](size_t n, bool rational) {
+            for (size_t k = 0; k < n; ++k) {
+                f.poles.push_back(Xyz());
+                if (rational)
+                    f.weights.push_back(Number());
+            }
+        };
         switch (f.type) {
             case 1: f.numbers = Numbers(12); break;
-            case 2: case 4: SkipNumbers(13); break;
-            case 3: case 5: SkipNumbers(14); break;
-            case 6: SkipNumbers(3); SkipCurve(3); break;
-            case 7: SkipNumbers(6); SkipCurve(3); break;
+            case 2: case 4: f.numbers = Numbers(13); break;
+            case 3: case 5: f.numbers = Numbers(14); break;
+            case 6: f.numbers = Numbers(3); f.curve.push_back(CurveRecord(3)); break;
+            case 7: f.numbers = Numbers(6); f.curve.push_back(CurveRecord(3)); break;
             case 8: {
                 const bool ur = Count() != 0, vr = Count() != 0;
-                const size_t ud = Count(), vd = Count();
-                SkipNumbers((ud + 1) * (vd + 1) * (3 + (ur || vr ? 1 : 0)));
+                for (size_t d = 0; d < 2; ++d) {
+                    f.degree[d] = (int)Count();
+                    f.knots[d].assign((size_t)f.degree[d] + 1, 0.0);
+                    f.knots[d].resize(2 * ((size_t)f.degree[d] + 1), 1.0);
+                }
+                f.count = {(size_t)f.degree[0] + 1, (size_t)f.degree[1] + 1};
+                poles(f.count[0] * f.count[1], ur || vr);
+                f.type = 9;
                 break;
             }
             case 9: {
                 const bool ur = Count() != 0, vr = Count() != 0;
-                Count();
-                Count();
-                Count();
-                Count();
-                const size_t nu = Count(), nv = Count(), ku = Count(), kv = Count();
-                SkipNumbers(nu * nv * (3 + (ur || vr ? 1 : 0)) + 2 * (ku + kv));
+                for (bool &isPeriodic : f.periodic)
+                    isPeriodic = Count() != 0;
+                for (int &degree : f.degree)
+                    degree = (int)Count();
+                for (size_t &count : f.count)
+                    count = Count();
+                const std::array<size_t, 2> distinct{Count(), Count()};
+                poles(f.count[0] * f.count[1], ur || vr);
+                for (size_t d = 0; d < 2; ++d)
+                    for (size_t k = 0; k < distinct[d]; ++k) {
+                        const double u = Number();
+                        f.knots[d].insert(f.knots[d].end(), Count(), u);
+                    }
                 break;
             }
-            case 10: SkipNumbers(4); f.basis.push_back(SurfaceRecord()); break;
+            case 10: f.numbers = Numbers(4); f.basis.push_back(SurfaceRecord()); break;
             case 11: f.numbers = Numbers(1); f.basis.push_back(SurfaceRecord()); break;
             default: Fail("a surface of type " + std::to_string(f.type));
         }
+        if (f.type == 9)
+            for (size_t d = 0; d < 2; ++d)
+                CheckKnots(f.knots[d], f.degree[d], f.count[d], f.periodic[d]);
         return f;
     }
 
@@ -251,27 +304,28 @@ namespace planex2d {
     }
 
     void BrepReader::VertexRecord(TShape &t) {
-        Number();
+        t.tolerance = Number();
         t.point = Xyz();
         while (true) {
+            // the point's parameter comes before what it is a parameter on: a curve, a flat curve and its surface, or a surface with a
+            // second parameter; 0 0 ends the list
+            Number();
             const size_t rep = Count();
-            if (rep == 0) {
-                Count();
+            if (rep == 0)
                 break;
-            }
             if (rep == 1)
+                SkipNumbers(2);
+            else if (rep == 2 || rep == 3)
                 SkipNumbers(3);
-            else if (rep == 2)
-                SkipNumbers(4);
-            else if (rep == 3)
-                SkipNumbers(4);
             else
                 Fail("a vertex representation " + std::to_string(rep));
         }
     }
 
     void BrepReader::EdgeRecord(TShape &t) {
-        SkipNumbers(4);
+        t.tolerance = Number();
+        SkipNumbers(2);
+        t.isDegenerated = Count() != 0;
         while (true) {
             const size_t rep = Count();
             if (rep == 0)
@@ -285,10 +339,20 @@ namespace planex2d {
                 // a curve on a surface: pcurve, surface, location, first, last; on a closed surface (3) a second
                 // pcurve and the continuity before the surface (OCC writes them as one word, "4CN"); the uv
                 // points of the ends in format 2
-                Count();
-                if (rep == 3 && NumberOf(Token()))
-                    Token();
-                SkipNumbers(4);
+                PictureData p;
+                p.curve = Count();
+                if (rep == 3) {
+                    const std::string_view word = Token();
+                    const size_t digits = std::min(word.find_first_not_of("0123456789"), word.size());
+                    p.second = (size_t)NumberOf(word.substr(0, digits)).value_or(0.0);
+                    if (digits == word.size())
+                        Token();
+                }
+                p.surface = Count();
+                p.location = LocationAt(Count());
+                p.first = Number();
+                p.last = Number();
+                t.pictures.push_back(p);
                 if (version == 2)
                     SkipNumbers(rep == 3 ? 8 : 4);
             } else if (rep == 4) {
@@ -311,7 +375,7 @@ namespace planex2d {
             EdgeRecord(t);
         } else if (t.type == "Fa") {
             Number();
-            Number();
+            t.tolerance = Number();
             t.surface = Count();
             t.surfaceLocation = LocationAt(Count());
         } else if (t.type != "Wi" && t.type != "Sh" && t.type != "So" && t.type != "CS" && t.type != "Co") {
@@ -420,7 +484,7 @@ namespace planex2d {
             Ends(out, p, q);
             return out;
         }
-        Unread("FromBrep", "a curve of type " + std::to_string(c.type) + " is not read");
+        Unread("FromBrep", "a 3d curve of type " + std::to_string(c.type) + " (offset or unknown) is not read");
     }
 
     Shape BrepReader::PartShape(const std::vector<Child> &items) {

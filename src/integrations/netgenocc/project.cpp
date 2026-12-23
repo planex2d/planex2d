@@ -181,8 +181,8 @@ namespace planex2d {
                     std::vector<Spline> pieces = ProjectedSpline(g, f, l, axes, start, end);
                     // the ends exactly on the vertices, so that neighbouring edges meet exactly, and a closed curve's on its one
                     // vertex, so that it closes (a section curve of a loft closes only within the edge's tolerance)
-                    pieces.front().Trim(start, pieces.front().End());
-                    pieces.back().Trim(pieces.back().Start(), end);
+                    pieces.front().Trim<true>(start, pieces.front().End());
+                    pieces.back().Trim<true>(pieces.back().Start(), end);
                     for (Spline &piece : pieces)
                         Add(std::move(piece));
                 } catch (const Standard_Failure &e) {
@@ -218,9 +218,7 @@ namespace planex2d {
             void MoveStart(const Vertex &to) {
                 std::visit([&](auto &x) {
                     using T = std::decay_t<decltype(x)>;
-                    if constexpr (std::is_same_v<T, Spline>)
-                        reversed ? x.Trim(x.Start(), to) : x.Trim(to, x.End());
-                    else if constexpr (!std::is_same_v<T, Circle>)
+                    if constexpr (!std::is_same_v<T, Circle>)
                         reversed ? x.template Trim<true>(x.Start(), to) : x.template Trim<true>(to, x.End());
                 }, reversed ? pieces.back() : pieces.front());
             }

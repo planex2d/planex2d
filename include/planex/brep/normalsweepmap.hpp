@@ -40,7 +40,7 @@ namespace planex2d {
         std::vector<Affine2> Seams() const;
         BBox3 Box() const;
         NormalSweepMap &Translate(const Vector3 &v);
-        NormalSweepMap &Rotate(const Axis &axis, double degrees);
+        NormalSweepMap &Move(const RigidMotion &g);
         std::array<Vertex, 2> Mirror(const AxisSystem &plane);
         NormalSweepMap &Scale(const Vector3 &p, double s);
         // the base's patches the line runs on (its own U or V at `at` within their range), in order along it

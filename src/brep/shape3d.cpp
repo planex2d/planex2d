@@ -235,15 +235,13 @@ namespace planex2d {
         return *this;
     }
 
-    Shape3d &Shape3d::Rotate(const Axis &axis, double degrees) {
-        const double rad = Radians(degrees), c = std::cos(rad), s = std::sin(rad);
-        const Vector3 k = Normalized(axis.direction);
+    Shape3d &Shape3d::Move(const RigidMotion &g) {
         for (Vertex3d &p : vertices)
-            p.point = axis.origin + planex2d::Rotated(p.point - axis.origin, k, c, s);
+            p.point = g.Point(p.point);
         for (Edge3d &e : edges)
-            e.Rotate(axis, degrees);
+            e.Move(g);
         for (Face3d &f : faces)
-            f.Rotate(axis, degrees);
+            f.Move(g);
         return *this;
     }
 
@@ -396,6 +394,19 @@ namespace planex2d {
             out.push_back(side);
         }
         return out;
+    }
+
+    bool Shape3d::IsTurned(uint32_t face) const {
+        for (uint32_t h = 0; h < (uint32_t)shells.size(); ++h)
+            for (const OrientedFace &o : shells[h].faces)
+                if (o.face == face) {
+                    for (const Solid3d &s : solids)
+                        for (const OrientedShell &l : s.shells)
+                            if (l.shell == h)
+                                return o.isReversed != l.isReversed;
+                    return o.isReversed;
+                }
+        return false;
     }
 
     void Shape3d::Disassemble() {
@@ -655,9 +666,38 @@ namespace planex2d {
         Region timed(timing);
         // the tube: OCC's and a file's stored data lies within it, the own fits inside it
         static constexpr double tube = 1e-7;
-        // a wrong picture takes the wrong path (another copy across a seam, across the wrong part of the surface) and
-        // leaves the curve over most of its length: its ends and seven points between find it
+        // a wrong picture takes the wrong path (another copy across a seam, across the wrong part of the surface) and leaves the curve over most of its
+        // length: its ends and seven points between find it. A spline can be wrong on some of its spans only: the middle of each as well, by the
+        // length of the chords before it. The curve is asked against the picture the same way: it is another face's picture, and may be the wrong one
         static constexpr int samples = 8;
+        struct Point {
+            double fraction = 0.0;
+            Vertex uv;
+        };
+        const auto pointsOf = [](const Edge &e, bool isEven) {
+            std::vector<Point> out;
+            for (int k = 0; isEven && k <= samples; ++k)
+                out.push_back({(double)k / samples, ExactPointAtFraction(e, (double)k / samples)});
+            if (const Spline *spline = std::get_if<Spline>(&e)) {
+                const Curve<double, Vertex> &c = spline->Segment();
+                const size_t from = out.size();
+                Vertex last = c.At(c.First());
+                double u = c.First(), length = 0.0;
+                for (const double knot : c.knots) {
+                    if (knot <= u || knot > c.Last())
+                        continue;
+                    const Vertex middle = c.At(0.5 * (u + knot)), next = c.At(knot);
+                    length += Norm(middle - last);
+                    out.push_back({length, middle});
+                    length += Norm(next - middle);
+                    last = next;
+                    u = knot;
+                }
+                for (size_t k = from; k < out.size() && length > 0.0; ++k)
+                    out[k].fraction /= length;
+            }
+            return out;
+        };
         for (uint32_t f = 0; f < (uint32_t)faces.size(); ++f) {
             std::vector<Edge> pictures = faces[f].Domain().Edges().Edges();
             pictures.insert(pictures.end(), faces[f].Inner().begin(), faces[f].Inner().end());
@@ -667,6 +707,16 @@ namespace planex2d {
                     continue;
                 static const Timer one("planex brep check picture");
                 Region timedOne(one);
+                // a fitted picture's ends are moved onto its neighbours' by less than the fit and its approximation's tolerance; one moved ten times as far ends on
+                // another copy of its vertex
+                if (const Spline *s = std::get_if<Spline>(&picture)) {
+                    const auto [first, last] = s->ExactEnds();
+                    if (const double moved = std::max(Norm(StartOf(picture) - first), Norm(EndOf(picture) - last)); moved > 10.0 * (tube + config::state->spline_tol * Norm(BoxOf(picture).Size()))) {
+                        std::ostringstream o;
+                        o << "edge " << *props->edge3d << ", face " << f << ": its picture's end lies " << std::setprecision(3) << moved << " off its curve's";
+                        problems.push_back(o.str());
+                    }
+                }
                 const auto at = [&](int k) { return ToXYZ(faces[f].Map(), ExactPointAtFraction(picture, (double)k / samples)); };
                 const double off = std::visit([&](const auto &c) {
                     double worst = 0.0;
@@ -690,17 +740,25 @@ namespace planex2d {
                             return 0.0;
                         // near the course's same fraction first (run the way the ends say): a distance found there bounds the
                         // nearest's from above, so one within the tube settles the point; else the whole course is searched
-                        std::vector<Vector3> points;
-                        for (int k = 0; k <= samples; ++k)
-                            points.push_back(at(k));
                         const Vector3 first = ToXYZ(c.map, ca);
-                        const bool isAlong = Norm(points.front() - first) <= Norm(points.back() - first);
-                        for (int k = 0; k <= samples; ++k) {
-                            const double g = isAlong ? (double)k / samples : 1.0 - (double)k / samples;
-                            const auto off = [&](double t) { return Norm(ToXYZ(c.map, ExactPointAtFraction(course, t)) - points[k]); };
-                            const double near = off(LeastAt(std::max(g - 0.5 / samples, 0.0), std::min(g + 0.5 / samples, 1.0), off));
-                            worst = std::max(worst, near <= tube ? near : OffCourse(c.map, course, points[k]));
-                        }
+                        const bool isAlong = Norm(ToXYZ(faces[f].Map(), a) - first) <= Norm(ToXYZ(faces[f].Map(), b) - first);
+                        const auto ask = [&](const SurfaceMap &map, const Edge &e, bool isEven, const SurfaceMap &onto, const Edge &other) {
+                            for (const Point &x : pointsOf(e, isEven)) {
+                                const Vector3 p = ToXYZ(map, x.uv);
+                                const double g = isAlong ? x.fraction : 1.0 - x.fraction;
+                                const auto from = [&](double t) { return ToXYZ(onto, ExactPointAtFraction(other, t)) - p; };
+                                const double lo = std::max(g - 0.5 / samples, 0.0), hi = std::min(g + 0.5 / samples, 1.0);
+                                const double t = LeastByParabolas(lo, hi, [&](double x) { const Vector3 d = from(x); return Dot(d, d); });
+                                // to sqrt(eps) of the edge, more than the tube on a long one: one step along the chord to a neighbour onto the foot
+                                const double step = t + 1e-5 <= hi ? 1e-5 : -1e-5;
+                                const Vector3 d = from(t), chord = from(t + step) - d;
+                                const double foot = std::clamp(t - step * Dot(d, chord) / std::max(Dot(chord, chord), std::numeric_limits<double>::min()), lo, hi);
+                                const double near = std::min(Norm(d), Norm(from(foot)));
+                                worst = std::max(worst, near <= tube ? near : OffCourse(onto, other, p));
+                            }
+                        };
+                        ask(faces[f].Map(), picture, true, c.map, course);
+                        ask(c.map, course, !std::holds_alternative<Spline>(course), faces[f].Map(), picture);
                     }
                     return worst;
                 }, edges[*props->edge3d].curve);
@@ -741,7 +799,15 @@ namespace planex2d {
                 for (const auto &[e, u] : EdgeUses(shells[l.shell]))
                     if (u.size() == 1)
                         problems.push_back(solid + ", shell " + std::to_string(l.shell) + ", edge " + std::to_string(e) + ": used 1 time, by face " + names(u));
-            const std::optional<uint32_t> outer = solids[s].Outer(*this);
+            // one shell alone is asked for its sign only
+            std::vector<double> volumes;
+            for (const OrientedShell &l : solids[s].shells) {
+                if (solids[s].shells.size() > 1)
+                    volumes.push_back(shells[l.shell].SignedVolume(*this));
+                if (problems.empty() && !(volumes.empty() ? shells[l.shell].IsFacingOut(*this) : volumes.back() > 0.0))
+                    problems.push_back(solid + ", shell " + std::to_string(l.shell) + ": faces into what it encloses");
+            }
+            const std::optional<uint32_t> outer = solids[s].Outer(*this, volumes);
             if (!outer)
                 problems.push_back(solid + ": no shell holds the others");
             else

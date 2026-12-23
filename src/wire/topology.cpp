@@ -45,6 +45,16 @@ namespace planex2d {
         }
     }
 
+    namespace {
+        // Markov's bound as `Spline::DirectionSpread`'s, of degree 1 for a line, of degree 2 for an arc's first radian
+        double DirectionSpread(const Edge &e, bool atstart, double fit) {
+            if (const Spline *s = std::get_if<Spline>(&e))
+                return s->DirectionSpread(atstart, fit);
+            const double bend = std::abs(Leaving(e, atstart).curvature), length = LengthOf(e);
+            return bend == 0.0 ? 2.0 * fit / length : 8.0 * fit / std::min(length, 1.0 / bend);
+        }
+    }
+
     // the cycles of an arrangement in which every edge bounds a face on both sides: each half edge (edge, true:
     // start to end) once, the face on its left; at a vertex the walk turns into the edge next clockwise
     template <class F, class Side>
@@ -93,15 +103,13 @@ namespace planex2d {
 
     // for an arrangement whose vertices lie on the splines' exact curves (a 3D face cut at points given in 3D); the
     // vertices a 2D cut made lie on the splines' arcs, which FaceCycles orders consistently with that cut
-    // a spline's direction at its end known within its fit alone: directions apart by no more are one, ordered by the side the edges run on
+    // an edge's direction at its end known within its fit alone: directions apart by no more are one, ordered by the side the edges run on
     std::vector<Loop> Wire::ExactFaceCycles(double fit) const {
         return CyclesLeaving(
             [&](const Edge &e, bool atstart) {
                 Departure d = ExactLeaving(e, atstart);
-                if (const Spline *s = std::get_if<Spline>(&e)) {
-                    d.spread += s->DirectionSpread(atstart, fit);
-                    d.curvatureSpread = std::numeric_limits<double>::infinity();
-                }
+                d.spread += DirectionSpread(e, atstart, fit);
+                d.curvatureSpread = std::numeric_limits<double>::infinity();
                 return d;
             },
             RunsRightOf);

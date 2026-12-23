@@ -144,16 +144,20 @@ namespace planex2d::ssi {
     std::optional<CutPoint> RollingBall::CentreNear(const Vector3 &guess, const Vector3 &direction) const {
         // a moved surface with no equation: its Newton in (u, v) stalls from a guess as far as the radius off (an edge's
         // corner); it starts from the guess moved into both faces' tangent planes moved by their moves, c = x + a n_a + b n_b
-        // with (c - x_a) . n_a = da and (c - x_b) . n_b = db (x_a, x_b the guess's feet, n the unit map normals there)
-        if (IsParametric(movedA) || IsParametric(movedB)) {
+        // with (c - x_a) . n_a = da and (c - x_b) . n_b = db (x_a, x_b the guess's feet, n the unit map normals there). Two with an equation: only where the
+        // search from the guess itself fails, a moved surface bent more sharply than the ball is large
+        const auto fromTangentPlanes = [&]() -> std::optional<CutPoint> {
             const Vertex ua = ToUV(a, guess), ub = ToUV(b, guess);
             const Vector3 na = Normalized(Normal(a, ua)), nb = Normalized(Normal(b, ub));
             const double ra = da - Dot(guess - ToXYZ(a, ua), na), rb = db - Dot(guess - ToXYZ(b, ub), nb), c = Dot(na, nb), det = 1.0 - c * c;
-            if (det > 0.0)
-                if (const std::optional<CutPoint> found = CutPointNear(movedA, movedB, guess + na * ((ra - c * rb) / det) + nb * ((rb - c * ra) / det), direction))
-                    return found;
-        }
-        return CutPointNear(movedA, movedB, guess, direction);
+            return det > 0.0 ? CutPointNear(movedA, movedB, guess + na * ((ra - c * rb) / det) + nb * ((rb - c * ra) / det), direction) : std::nullopt;
+        };
+        const bool isTangentFirst = IsParametric(movedA) || IsParametric(movedB);
+        if (isTangentFirst)
+            if (const std::optional<CutPoint> found = fromTangentPlanes())
+                return found;
+        const std::optional<CutPoint> found = CutPointNear(movedA, movedB, guess, direction);
+        return found || isTangentFirst ? found : fromTangentPlanes();
     }
 
     // the centre line's point nearest x: on both moved surfaces, x - c across the line there (T = grad F_a x grad F_b, not
@@ -335,15 +339,15 @@ namespace planex2d::ssi {
     }
 
     // the ball's surface as a torus: where both faces can be turned about one line the centre line is a circle about it.
-    // u = 0 lies on the centre's side of that line. None where the faces share no such line, or the circle's radius is
-    // not above the ball's (the kernel's torus has its tube's radius below its ring's)
+    // u = 0 lies on the centre's side of that line. None where the faces share no such line or the centre lies on it (a
+    // sphere); a circle no larger than the ball's is a spindle, of which a fillet uses one part
     std::optional<TorusMap> RollingBall::TorusAt(const Vector3 &centre) const {
         const std::optional<Axis> axis = CommonAxis();
         if (!axis)
             return std::nullopt;
         const Vector3 foot = axis->origin + axis->direction * Dot(centre - axis->origin, axis->direction);
         const double ring = Norm(centre - foot);
-        if (!(ring > Radius()))
+        if (!(ring > PointRounding(Norm(centre))))
             return std::nullopt;
         return TorusMap{AxisSystem(foot, axis->direction, centre - foot), ring, Radius()};
     }
@@ -357,13 +361,7 @@ namespace planex2d::ssi {
         const Edge3d &e = s.Edges()[edge];
         if (e.faces.size() != 2 || e.faces[0] == e.faces[1])
             throw std::invalid_argument("Fillet: edge " + std::to_string(edge) + " does not lie between two faces");
-        std::vector<bool> isVoid(s.Shells().size(), false), isReversed(s.Faces().size(), false);
-        for (const Solid3d &solid : s.Solids())
-            for (const OrientedShell &l : solid.shells)
-                isVoid[l.shell] = l.isReversed;
-        for (uint32_t h = 0; h < (uint32_t)s.Shells().size(); ++h)
-            for (const OrientedFace &o : s.Shells()[h].faces)
-                isReversed[o.face] = o.isReversed != isVoid[h];
+        const bool isReversedA = s.IsTurned(e.faces[0]), isReversedB = s.IsTurned(e.faces[1]);
         const Face3d &a = s.Faces()[e.faces[0]], &b = s.Faces()[e.faces[1]];
         for (const Wire &loop : a.Domain().Loops())
             for (const Edge &picture : loop.Edges()) {
@@ -373,8 +371,8 @@ namespace planex2d::ssi {
                 const Vertex uv = ExactPointAtFraction(picture, 0.5), along = TangentAtFraction(picture, 0.5);
                 const SurfacePartials partials = Partials(a.Map(), uv);
                 const Vector3 intoA = partials.u * -along.y + partials.v * along.x, at = a.PointAt(uv);
-                const Vector3 outOfB = b.NormalAt(b.UVOf(at)) * (isReversed[e.faces[1]] ? -1.0 : 1.0);
-                return {Dot(intoA, outOfB) < 0.0, isReversed[e.faces[0]], isReversed[e.faces[1]]};
+                const Vector3 outOfB = b.NormalAt(b.UVOf(at)) * (isReversedB ? -1.0 : 1.0);
+                return {Dot(intoA, outOfB) < 0.0, isReversedA, isReversedB};
             }
         throw std::invalid_argument("Fillet: edge " + std::to_string(edge) + " has no picture on its first face");
     }
@@ -491,6 +489,24 @@ namespace planex2d::ssi {
         return {map, d};
     }
 
+    EdgeBall SmallBallAt(const Shape3d &s, uint32_t edge, double reach) {
+        const Edge3d &e = s.Edges()[edge];
+        const EdgeSide side = SideOfEdge(s, edge);
+        const double towards = side.isOuter ? -reach : reach;
+        const std::vector<BallEnd> ends = EndsOf(s, edge, reach);
+        const auto [a, da] = BallSupportOf(s.Faces()[e.faces[0]].Map(), towards * (side.isReversedA ? -1.0 : 1.0), ends);
+        const auto [b, db] = BallSupportOf(s.Faces()[e.faces[1]].Map(), towards * (side.isReversedB ? -1.0 : 1.0), ends);
+        double share = 1.0;
+        for (const SurfaceMap *map : {&a, &b})
+            std::visit([&](const auto &m) {
+                using M = std::decay_t<decltype(m)>;
+                if constexpr (std::is_same_v<M, CylinderMap> || std::is_same_v<M, SphereMap>)
+                    share = std::min(share, 0.5 * m.radius / reach);
+                else if constexpr (std::is_same_v<M, TorusMap>)
+                    share = std::min(share, 0.5 * std::min(m.minorRadius, m.majorRadius - m.minorRadius) / reach);
+            }, *map);
+        return {RollingBall(a, da * share, b, db * share), e.faces[0], e.faces[1], side.isOuter};
+    }
     EdgeBall RollingBallAt(const Shape3d &s, uint32_t edge, double r) {
         const Edge3d &e = s.Edges()[edge];
         const EdgeSide side = SideOfEdge(s, edge);
@@ -504,6 +520,12 @@ namespace planex2d::ssi {
     RollingBall &RollingBall::Translate(const Vector3 &v) {
         for (SurfaceMap *map : {&a, &b, &movedA, &movedB})
             planex2d::Translate(*map, v);
+        return *this;
+    }
+
+    RollingBall &RollingBall::Move(const RigidMotion &g) {
+        for (SurfaceMap *m : {&a, &b, &movedA, &movedB})
+            planex2d::Move(*m, g);
         return *this;
     }
 
@@ -718,7 +740,7 @@ namespace planex2d::ssi {
     }
 
     // p on the surface: its centre from the nearest of the guide's knots, the u whose normal plane holds that centre
-    // (Newton on (c - g(u)) . g'(u)), its angle from the contact direction on a as the opening's share
+    // (Newton on (c - g(u)) . g'(u), a closed guide's u within its turn: its first knot is its last), its angle from the contact direction on a as the opening's share
     Vertex RollingBallSurface::UVOf(const Vector3 &p) const {
         static const Timer timing("planex brep rolling ball uv of");
         Region timed(timing);
@@ -730,7 +752,7 @@ namespace planex2d::ssi {
         for (int k = 0; k < 30; ++k) {
             const Vector3 off = c->x - guide.At(u), g1 = guide.At(u, 1);
             const double step = Dot(off, g1) / (Dot(g1, g1) - Dot(off, guide.At(u, 2)));
-            u = std::clamp(u + step, 0.0, guide.Last());
+            u = isClosed ? u + step - guide.Last() * std::floor((u + step) / guide.Last()) : std::clamp(u + step, 0.0, guide.Last());
             if (std::abs(step) <= 4.0 * std::numeric_limits<double>::epsilon() * guide.Last())
                 break;
         }
@@ -816,6 +838,16 @@ namespace planex2d::ssi {
             p = p + v;
         for (Vector3 &p : knots)
             p = p + v;
+        return *this;
+    }
+
+    // the centres' (u, v) on the moved faces stay
+    RollingBallSurface &RollingBallSurface::Move(const RigidMotion &g) {
+        ball.Move(g);
+        for (Vector3 &p : guide.poles)
+            p = g.Point(p);
+        for (Vector3 &p : knots)
+            p = g.Point(p);
         return *this;
     }
 

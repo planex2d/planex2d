@@ -41,8 +41,11 @@ namespace planex2d {
         return *this;
     }
 
-    RollingBallMap &RollingBallMap::Rotate(const Axis &, double) {
-        throw std::invalid_argument("a fillet face cannot be turned yet");
+    RollingBallMap &RollingBallMap::Move(const RigidMotion &g) {
+        ssi::RollingBallSurface moved = *surface;
+        moved.Move(g);
+        surface = std::make_shared<const ssi::RollingBallSurface>(std::move(moved));
+        return *this;
     }
 
     // v turns (the ball's two faces swapped): the pictures mirror in v = across / 2

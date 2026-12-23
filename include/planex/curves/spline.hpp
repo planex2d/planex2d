@@ -242,15 +242,26 @@ namespace planex2d {
             double EndParam() const { return data->params[last]; }
             double ExactCurvatureAt(double u) const { return data->curve.Curvature(u); }
             // how far its direction at an end may lie off that of a curve it follows within fit: Markov's bound 2 n^2 fit / h on the slope of a
-            // polynomial of degree n no larger than fit on its span, h long
+            // polynomial of degree n no larger than fit on its span, h long. Of a later span as well, with the curve's own turn up to it, once for
+            // this curve and once for the followed one: beside a short span at the end (a split a rounding off a knot) the next one tells more
             double DirectionSpread(bool atStart, double fit) const {
                 const Curve<double, Vertex> &c = data->curve;
-                const double from = atStart ? StartParam() : EndParam();
-                double to = atStart ? EndParam() : StartParam();
+                const double from = atStart ? StartParam() : EndParam(), end = atStart ? EndParam() : StartParam();
+                std::vector<double> at{from, end};
                 for (const double k : c.knots)
-                    if (atStart ? k > from && k < to : k < from && k > to)
-                        to = k;
-                return 2.0 * (double)(c.degree * c.degree) * fit / Norm(c.At(to) - c.At(from));
+                    if (k > std::min(from, end) && k < std::max(from, end))
+                        at.push_back(k);
+                std::ranges::sort(at);
+                at.erase(std::unique(at.begin(), at.end()), at.end());
+                if (!atStart)
+                    std::ranges::reverse(at);
+                double spread = std::numeric_limits<double>::infinity(), turn = 0.0;
+                for (size_t i = 0; i + 1 < at.size() && 2.0 * turn < spread; ++i) {
+                    spread = std::min(spread, 2.0 * (double)(c.degree * c.degree) * fit / Norm(c.At(at[i + 1]) - c.At(at[i])) + 2.0 * turn);
+                    const Vertex a = c.Direction(at[i]), b = c.Direction(at[i + 1]);
+                    turn += std::abs(std::atan2(Cross(a, b), Dot(a, b)));
+                }
+                return spread;
             }
             // closed to Start() and End() by lines, so that the stretches of one loop add up
             double ExactSignedArea(const Vertex &o) const {

@@ -1250,14 +1250,10 @@ namespace planex2d {
                     return CollapsedOffset(s, isTurned, isGone, d, corners);
                 loops.push_back(k);
             }
-            Shape3dBuilder builder(s, "Offset", isGone, s.Sources(0));
+            Shape3dBuilder builder(s, "Offset", isGone);
             for (uint32_t k : loops)
                 builder.TakeOut(k);
-            FaceSources sources;
-            Shape3d reduced = builder.Build(nullptr, &sources);
-            reduced.Assemble();
-            reduced.TakeSolidProps(sources);
-            return MovedSolid(reduced, d, corners);
+            return MovedSolid(builder.Build(), d, corners);
         }
 
         Shape3d CollapsedOffset(const Shape3d &s, const std::vector<bool> &isTurned, const std::vector<bool> &isGone, double d, OffsetCorner corners) {

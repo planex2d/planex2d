@@ -2517,7 +2517,7 @@
   "Cone(a: Point3, b: Point3, r1: float, r2: float, plane: PlaneLike | None = None, angle: float = 360, *, id: str | None = None) -> px3.Shape"
  ],
  "px3.Constraint": [
-  "__init__(self: planex._planex._px3.Constraint, value: typing.SupportsInt | typing.SupportsIndex) -> None"
+  "__init__(self: planex._planex._px3own.Constraint, value: typing.SupportsInt | typing.SupportsIndex) -> None"
  ],
  "px3.Constraint.Angle": "member",
  "px3.Constraint.Coincident": "member",
@@ -2690,7 +2690,7 @@
  ],
  "px3.Opposite": "value",
  "px3.Orientation": [
-  "__init__(self: planex._planex._px3.Orientation, value: typing.SupportsInt | typing.SupportsIndex) -> None"
+  "__init__(self: planex._planex._px3own.Orientation, value: typing.SupportsInt | typing.SupportsIndex) -> None"
  ],
  "px3.Orientation.Auto": "member",
  "px3.Orientation.Opposite": "member",

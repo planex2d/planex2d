@@ -246,13 +246,7 @@ py::dict MeasureDict(const Thing &t) {
         return d;
     d["center"] = Tuple3(t.axes.ToXYZ(m.mass.center));
     d["inertia"] = MatrixTuple(Inertia(m.mass, t.axes));
-    const Section sec = SectionOf(m.mass);
-    d["Ih"] = sec.iu;
-    d["Iv"] = sec.iv;
-    d["Ihv"] = sec.iuv;
-    d["I1"] = sec.i1;
-    d["I2"] = sec.i2;
-    d["principal_angle"] = sec.angle;
+    AddSection(d, SectionOf(m.mass));
     if (m.circle) {
         d["center"] = Tuple3(t.axes.ToXYZ(m.circle->center));
         d["radius"] = m.circle->radius;

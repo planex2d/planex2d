@@ -80,11 +80,9 @@ struct ProjectionInput {
     std::optional<ProjectionSource> source;
 };
 ProjectionInput ProjectionInputOf(const py::handle &h, const std::string &call);
-Vector3 Point3Arg(const py::handle &h, const std::string &call);
 gp_Dir DirectionArg(const py::handle &h, const std::string &call);
 TopoDS_Face FaceArg(const py::handle &h, const std::string &call);
 
-extern const char *const PART_ID_ARG;
 extern const char *const FEATURE_ID_ARG;
 std::string ScopeOf(const py::object &id, const char *kind);
 

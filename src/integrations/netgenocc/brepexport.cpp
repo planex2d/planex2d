@@ -7,8 +7,10 @@
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
 #include <Geom2dAPI_Interpolate.hxx>
+#include <Geom2dConvert.hxx>
 #include <Geom2d_Circle.hxx>
 #include <Geom2d_Line.hxx>
+#include <Geom2d_TrimmedCurve.hxx>
 #include <GeomAPI.hxx>
 #include <Geom_Circle.hxx>
 #include <Geom_ConicalSurface.hxx>
@@ -22,6 +24,7 @@
 #include <Geom_Surface.hxx>
 #include <Geom_ToroidalSurface.hxx>
 #include <Precision.hxx>
+#include <TColStd_Array1OfReal.hxx>
 #include <TColStd_HArray1OfReal.hxx>
 #include <TColgp_HArray1OfPnt2d.hxx>
 #include <TopoDS.hxx>
@@ -40,6 +43,7 @@
 #include <array>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <numbers>
 #include <optional>
 #include <string>
@@ -47,11 +51,15 @@
 #include <variant>
 #include <vector>
 
+#include "planex/brep/face3d.hpp"
 #include "planex/brep/fittedmaps.hpp"
+#include "planex/brep/spacecurve.hpp"
+#include "planex/brep/ssi/lines.hpp"
 #include "planex/core/timer.hpp"
 #include "planex/integrations/netgenocc/convert.hpp"
 #include "planex/integrations/netgenocc/occbsplinesurface.hpp"
 #include "planex/integrations/netgenocc/occspline.hpp"
+#include "planex/shape/hull.hpp"
 
 namespace planex2d {
 
@@ -105,9 +113,18 @@ namespace planex2d {
                 } else if constexpr (std::is_same_v<M, NormalSweepMap>) {
                     const BBox domain = face.Domain().Edges().Box();
                     return OccSurfaceOf(FittedOf(m, domain.x0, domain.x1, 5e-8));
-                } else if constexpr (std::is_same_v<M, BSplineMap>)
-                    return OccSurfaceOf(m);
-                else if constexpr (std::is_same_v<M, OffsetMap>)
+                } else if constexpr (std::is_same_v<M, BSplineMap>) {
+                    const Handle(Geom_BSplineSurface) surface = OccSurfaceOf(m);
+                    // OCC goes on past a clamped surface's ends by its last span, the kernel round a closed one by whole turns: an outline over the seam needs the periodic form
+                    const BBox domain = face.Domain().Edges().Box();
+                    double u0, u1, v0, v1;
+                    surface->Bounds(u0, u1, v0, v1);
+                    if (m.isUClosed && !surface->IsUPeriodic() && (domain.x0 < u0 * m.uScale - Tol(domain.x0) || domain.x1 > u1 * m.uScale + Tol(domain.x1)))
+                        surface->SetUPeriodic();
+                    if (m.isVClosed && !surface->IsVPeriodic() && (domain.y0 < v0 * m.vScale - Tol(domain.y0) || domain.y1 > v1 * m.vScale + Tol(domain.y1)))
+                        surface->SetVPeriodic();
+                    return surface;
+                } else if constexpr (std::is_same_v<M, OffsetMap>)
                     return new Geom_OffsetSurface(OccSurfaceOf(m.base), m.distance, Standard_True);
                 else {
                     const gp_Ax3 frame = ToOCC(m.frame);
@@ -265,6 +282,147 @@ namespace planex2d {
             return FittedPcurve(map, surface, picture);
         }
 
+        // how far apart the picture and the edge's curve run at the same share of their ranges, in space: in each span of either, and in each 16th, four places and from the
+        // worst of them on to the largest. Not in the middle of quarters: a circle's angle and a B-spline surface's own parameter agree there and nowhere else
+        // counted: what of a distance counts at a share
+        template <class F>
+        double ApartAlong(const Handle(Geom_Surface) &surface, const Ranged<Geom2d_Curve> &picture, const Ranged<Geom_Curve> &curve, const F &counted) {
+            std::vector<double> shares;
+            for (int k = 0; k <= 16; ++k)
+                shares.push_back(k / 16.0);
+            const auto add = [&](const auto &c, double first, double last) {
+                if (!c.IsNull())
+                    for (int k = 1; k <= c->NbKnots(); ++k)
+                        if (const double t = (c->Knot(k) - first) / (last - first); t > 0.0 && t < 1.0)
+                            shares.push_back(t);
+            };
+            add(Handle(Geom2d_BSplineCurve)::DownCast(picture.curve), picture.first, picture.last);
+            add(Handle(Geom_BSplineCurve)::DownCast(curve.curve), curve.first, curve.last);
+            std::sort(shares.begin(), shares.end());
+            const auto apart = [&](double t) {
+                const gp_Pnt2d q = picture.curve->Value(std::lerp(picture.first, picture.last, t));
+                return counted(t, surface->Value(q.X(), q.Y()).Distance(curve.curve->Value(std::lerp(curve.first, curve.last, t))));
+            };
+            double worst = 0.0, lo = 0.0, hi = 0.0;
+            for (size_t k = 0; k + 1 < shares.size(); ++k)
+                for (int i = 0; i < 4; ++i)
+                    if (const double d = apart(std::lerp(shares[k], shares[k + 1], (i + 0.4) / 4.0)); d > worst) {
+                        worst = d;
+                        lo = std::lerp(shares[k], shares[k + 1], std::max(i - 0.6, 0.0) / 4.0);
+                        hi = std::lerp(shares[k], shares[k + 1], std::min(i + 1.4, 4.0) / 4.0);
+                    }
+            return std::max({worst, apart(0.0), apart(1.0), apart(LeastByParabolas(lo, hi, [&](double t) { return -apart(t); }))});
+        }
+
+        double ApartAlong(const Handle(Geom_Surface) &surface, const Ranged<Geom2d_Curve> &picture, const Ranged<Geom_Curve> &curve) {
+            return ApartAlong(surface, picture, curve, [](double, double d) { return d; });
+        }
+
+        // the same less what the body's own picture lies off the edge there, where that is above OCC's tolerance
+        double WorseThanOwn(const SurfaceMap &map, const Handle(Geom_Surface) &surface, const Edge &picture, const Ranged<Geom2d_Curve> &made, const Ranged<Geom_Curve> &curve) {
+            return ApartAlong(surface, made, curve, [&](double t, double d) {
+                return d <= Precision::Confusion() ? 0.0 : d - OffCourse(map, picture, Vector3Of(curve.curve->Value(std::lerp(curve.first, curve.last, t)).XYZ()));
+            });
+        }
+
+        // a picture on the edge's own parameter: a cubic through the places of the curve's points on the picture, where it crosses the plane square to the curve (isOnFeet: from
+        // there on to the points' feet on the face). Its chords are halved until it lies within half the fit of the places at a quarter, the middle and three quarters, which
+        // need not be the worst; its ends the picture's
+        Ranged<Geom2d_Curve> PcurveAlong(const SurfaceMap &map, const Handle(Geom_Surface) &surface, const Edge &picture, const Ranged<Geom_Curve> &curve, bool isOnFeet) {
+            const auto onPicture = [&](double x) {
+                const gp_Pnt2d q = OccUVAt(map, picture, x);
+                return surface->Value(q.X(), q.Y());
+            };
+            const auto onCurve = [&](double t) { return curve.curve->Value(std::lerp(curve.first, curve.last, t)); };
+            // both are one course in space: a place on the one is looked for where the other has come the same length along it
+            constexpr int chords = 128;
+            std::array<double, chords + 1> along{}, asked{};
+            for (int k = 1; k <= chords; ++k) {
+                along[k] = along[k - 1] + onPicture((double)k / chords).Distance(onPicture((k - 1.0) / chords));
+                asked[k] = asked[k - 1] + onCurve((double)k / chords).Distance(onCurve((k - 1.0) / chords));
+            }
+            const auto placeAt = [&](double t) -> gp_Pnt2d {
+                if (t <= 0.0 || t >= 1.0)
+                    return OccUVAt(map, picture, t);
+                const int i = std::min((int)(t * chords), chords - 1);
+                const double length = std::lerp(asked[i], asked[i + 1], t * chords - i) * along[chords] / asked[chords];
+                const int j = std::clamp((int)(std::upper_bound(along.begin(), along.end(), length) - along.begin()) - 1, 0, chords - 1);
+                const double start = (j + (length - along[j]) / (along[j + 1] - along[j])) / chords, lo = std::max(0.0, start - 2.0 / chords), hi = std::min(1.0, start + 2.0 / chords);
+                gp_Pnt p;
+                gp_Vec d;
+                curve.curve->D1(std::lerp(curve.first, curve.last, t), p, d);
+                const double speed = d.Magnitude() * (curve.last - curve.first);
+                const auto past = [&](double x) { return gp_Vec(p, onPicture(x)).Dot(d) / d.Magnitude(); };
+                double x0 = start, f0 = past(x0), x1 = std::clamp(start - f0 / speed, lo, hi);
+                for (int step = 0; step < 50 && x1 != x0; ++step) {
+                    const double f1 = past(x1), x2 = f1 == f0 ? x1 : std::clamp(x1 - f1 * (x1 - x0) / (f1 - f0), lo, hi);
+                    x0 = x1;
+                    f0 = f1;
+                    x1 = std::abs(x2 - x1) <= 4.0 * std::numeric_limits<double>::epsilon() ? x0 : x2;
+                }
+                if (std::abs(past(x1)) > fit && past(lo) < 0.0 && past(hi) > 0.0)
+                    x1 = ssi::Bisected(past, lo, hi);
+                const gp_Pnt2d q = OccUVAt(map, picture, x1);
+                if (!isOnFeet)
+                    return q;
+                gp_Pnt on;
+                gp_Vec u, v;
+                surface->D1(q.X(), q.Y(), on, u, v);
+                const gp_Vec to(on, p);
+                const double uu = u.Dot(u), uv = u.Dot(v), vv = v.Dot(v), det = uu * vv - uv * uv;
+                if (det <= std::numeric_limits<double>::epsilon() * uu * vv)
+                    return q;
+                return {q.X() + (vv * to.Dot(u) - uv * to.Dot(v)) / det, q.Y() + (uu * to.Dot(v) - uv * to.Dot(u)) / det};
+            };
+            std::vector<double> shares;
+            for (size_t k = 0; k <= 16; ++k)
+                shares.push_back((double)k / 16.0);
+            for (;;) {
+                const Handle(TColgp_HArray1OfPnt2d) points = new TColgp_HArray1OfPnt2d(1, (int)shares.size());
+                const Handle(TColStd_HArray1OfReal) at = new TColStd_HArray1OfReal(1, (int)shares.size());
+                for (size_t k = 0; k < shares.size(); ++k) {
+                    points->SetValue((int)k + 1, placeAt(shares[k]));
+                    at->SetValue((int)k + 1, std::lerp(curve.first, curve.last, shares[k]));
+                }
+                Geom2dAPI_Interpolate through(points, at, false, 0.0);
+                through.Perform();
+                const Handle(Geom2d_BSplineCurve) s = through.Curve();
+                std::vector<double> refined{0.0};
+                for (size_t k = 1; k < shares.size(); ++k) {
+                    const bool isWithin = std::ranges::all_of(std::array{0.25, 0.5, 0.75}, [&](double x) {
+                        const double t = std::lerp(shares[k - 1], shares[k], x);
+                        const gp_Pnt2d exact = placeAt(t), fitted = s->Value(std::lerp(curve.first, curve.last, t));
+                        return surface->Value(exact.X(), exact.Y()).Distance(surface->Value(fitted.X(), fitted.Y())) <= 0.5 * fit;
+                    });
+                    if (!isWithin && shares[k] - shares[k - 1] > 1e-9)
+                        refined.push_back(0.5 * (shares[k - 1] + shares[k]));
+                    refined.push_back(shares[k]);
+                }
+                // far past any edge's need: places that do not lie on one curve are not halved for ever, what is left is measured
+                if (refined.size() == shares.size() || refined.size() > 16384)
+                    return {s, curve.first, curve.last};
+                shares = std::move(refined);
+            }
+        }
+
+        // a picture that runs with the edge's curve at the same shares of their ranges, its parameter stretched onto the edge's range: OCC takes the two ranges for one and
+        // refuses an edge that runs past the end of its curve on a face by 1e-9
+        Ranged<Geom2d_Curve> OnRange(const Ranged<Geom2d_Curve> &own, double first, double last) {
+            Handle(Geom2d_BSplineCurve) s = Handle(Geom2d_BSplineCurve)::DownCast(own.curve);
+            if (s.IsNull())
+                s = Geom2dConvert::CurveToBSplineCurve(new Geom2d_TrimmedCurve(own.curve, own.first, own.last));
+            if (s->IsPeriodic() && s->FirstParameter() == first && s->LastParameter() == last)
+                return own;
+            const Handle(Geom2d_BSplineCurve) out = Handle(Geom2d_BSplineCurve)::DownCast(s->Copy());
+            TColStd_Array1OfReal knots(1, out->NbKnots());
+            for (int k = 1; k <= out->NbKnots(); ++k)
+                knots(k) = std::lerp(first, last, (out->Knot(k) - own.first) / (own.last - own.first));
+            knots(1) = first;
+            knots(out->NbKnots()) = last;
+            out->SetKnots(knots);
+            return {out, first, last};
+        }
+
         bool IsSameRange(const Ranged<Geom2d_Curve> &a, double first, double last) {
             return std::abs(a.first - first) <= Tol(std::abs(first)) && std::abs(a.last - last) <= Tol(std::abs(last));
         }
@@ -377,30 +535,73 @@ namespace planex2d {
                 first = p.first;
                 last = p.last;
             }
+            double stated = Precision::Confusion();
             for (size_t k = 0; k < on.size(); ++k) {
                 const auto twin = std::find_if(on.begin(), on.end(), [&](const Use &u) { return u.face == on[k].face && &u != &on[k]; });
                 if (twin != on.end() && !on[k].isAlong)
                     continue;
                 const SurfaceMap &map = s.Faces()[on[k].face].Map();
-                const std::optional<Ranged<Geom2d_Curve>> against = twin == on.end() ? std::nullopt : std::optional{PcurveOf(map, surfaces[on[k].face], twin->picture)};
-                Pcurve(e, on[k].face, PcurveOf(map, surfaces[on[k].face], on[k].picture), against, first, last);
+                double c0 = 0.0, c1 = 0.0;
+                const Handle(Geom_Curve) inSpace = BRep_Tool::Curve(e, c0, c1);
+                const Ranged<Geom_Curve> curve{inSpace, first, last};
+                // as it is where it runs with the edge's curve, else made on the edge's parameter; never written further off than OCC's tolerance
+                const auto pcurveOf = [&](const Edge &picture) {
+                    const Handle(Geom_Surface) &surface = surfaces[on[k].face];
+                    Ranged<Geom2d_Curve> own = PcurveOf(map, surface, picture);
+                    if (inSpace.IsNull() || IsSameRange(own, first, last) && ApartAlong(surface, own, curve) <= Precision::Confusion())
+                        return own;
+                    if (const Ranged<Geom2d_Curve> stretched = OnRange(own, first, last); ApartAlong(surface, stretched, curve) <= Precision::Confusion())
+                        return stretched;
+                    own = PcurveAlong(map, surface, picture, curve, false);
+                    double off = ApartAlong(surface, own, curve);
+                    // the picture and the edge's curve were fitted each on its own, apart within the face as well: the feet lie nearer, but for beside a pole
+                    if (off > Precision::Confusion()) {
+                        const Ranged<Geom2d_Curve> feet = PcurveAlong(map, surface, picture, curve, true);
+                        if (const double nearer = ApartAlong(surface, feet, curve); nearer < off) {
+                            own = feet;
+                            off = nearer;
+                        }
+                    }
+                    // what is measured is stated, and a twentieth more, as OCC does: the places asked need not hold the largest; further off than the body's own picture, by more than the fit, is no inaccuracy but a wrong curve
+                    if (off > Precision::Confusion()) {
+                        if (const double worse = WorseThanOwn(map, surface, picture, own, curve); worse > fit)
+                            throw std::invalid_argument("ToOCCShape: edge " + std::to_string(edge) + ", face " + std::to_string(on[k].face) + ": the curve on the face lies " + NumberText(off) +
+                                                        " off the edge, " + NumberText(worse) + " more than the body's own");
+                        stated = std::max(stated, 1.05 * off);
+                    }
+                    return own;
+                };
+                const std::optional<Ranged<Geom2d_Curve>> against = twin == on.end() ? std::nullopt : std::optional{pcurveOf(twin->picture)};
+                Pcurve(e, on[k].face, pcurveOf(on[k].picture), against, first, last);
             }
             const Edge3d &d = s.Edges()[edge];
             builder.Add(e, vertices[d.start].Oriented(TopAbs_FORWARD));
             builder.Add(e, vertices[d.end].Oriented(TopAbs_REVERSED));
-            builder.SameParameter(e, false);
-            BRepLib::SameParameter(e, Precision::Confusion());
+            // every curve on a face runs with the edge's by now, measured: OCC's own `SameParameter` is not asked (it takes ranges and curves for equal that are not, and
+            // ends the process on very short spans)
+            // on every curve: the two on a seam's face carry none of their own yet
+            builder.Range(e, first, last);
+            builder.UpdateEdge(e, stated);
+            builder.SameRange(e, true);
+            builder.SameParameter(e, true);
             return e;
         }
 
         TopoDS_Edge ShapeWriter::FreeEdgeOf(const Edge3d &edge) {
-            const Ranged<Geom_Curve> c = std::visit([](const auto &x) -> Ranged<Geom_Curve> {
-                if constexpr (requires { x.map; })
-                    return *ExactCurveOf(x.map, Edge(x.curve));
-                else {
-                    const Handle(Geom_BSplineCurve) s = OccCurveOf(x.curve);
-                    return {s, s->FirstParameter(), s->LastParameter()};
-                }
+            const auto asOcc = [](const Curve<double, Vector3> &x) -> Ranged<Geom_Curve> {
+                const Handle(Geom_BSplineCurve) c = OccCurveOf(x);
+                return {c, c->FirstParameter(), c->LastParameter()};
+            };
+            const Ranged<Geom_Curve> c = std::visit([&](const auto &x) -> Ranged<Geom_Curve> {
+                if constexpr (requires { x.map; }) {
+                    if (const std::optional<Ranged<Geom_Curve>> exact = ExactCurveOf(x.map, Edge(x.curve)))
+                        return *exact;
+                    const std::optional<Curve<double, Vector3>> fitted = SpaceCurve(edge, {s.Vertices()[edge.start].point, s.Vertices()[edge.end].point});
+                    if (!fitted)
+                        throw std::invalid_argument("ToOCCShape: a curve on a fillet's surface that bounds no face is not exported yet");
+                    return asOcc(*fitted);
+                } else
+                    return asOcc(x.curve);
             }, edge.curve);
             TopoDS_Edge e;
             builder.MakeEdge(e, c.curve, Precision::Confusion());

@@ -10,9 +10,7 @@
 #include <utility>
 #include <vector>
 
-#include <TDF_Label.hxx>
 #include <TopoDS_Shape.hxx>
-#include <XCAFDoc_ShapeTool.hxx>
 
 #include "planex/assembly/placements.hpp"
 #include "planex/core/axissystem.hpp"
@@ -21,7 +19,20 @@
 
 namespace planex2d {
 
-    using ShapeNames = std::vector<std::pair<TopoDS_Shape, std::string>>;
+    // an assembly's structure as a file writes it: a part or placed products, each after those it is made of, the
+    // assembly's own the last; a part used at several levels is one
+    struct Product3 {
+        struct Component {
+            size_t product;
+            std::string name;
+            AxisSystem at;
+        };
+        std::string name;
+        std::optional<Shape3> part;
+        std::vector<Component> components;
+    };
+    // a STEP file of the products, the coordinates multiplied by scale; the caller sets the file's unit
+    void WriteProducts(const std::vector<Product3> &products, const std::string &path, double scale);
 
     // parts placed as instances under constraints between their elements; each instance holds its part as it was last
     // read (in the part's own coordinates), a reference names an element by the instance's id and the element's id in
@@ -56,8 +67,7 @@ namespace planex2d {
             AxisSystem PlacementOf(size_t i) const;
             Shape3 Placed(size_t i) const;
             Shape3 Exported(const std::vector<std::vector<size_t>> &groups) const;
-            TDF_Label Label(const Handle(XCAFDoc_ShapeTool) &tool, double scale, ShapeNames &names) const;
-            void WriteStep(const std::string &path, double scale) const;
+            std::vector<Product3> Products() const;
 
         private:
             ObjectId id{"Assembly"};
@@ -70,6 +80,7 @@ namespace planex2d {
             std::pair<size_t, TopoDS_Shape> ElementAt(const std::string &reference) const;
             std::vector<assembly::Constraint> Resolved() const;
             void Resize();
+            size_t AddProducts(std::vector<Product3> &products) const;
             std::string NextConstraintId(assembly::Kind kind) const;
     };
 

@@ -838,8 +838,8 @@ namespace planex2d {
         return *this;
     }
 
-    OffsetMap &OffsetMap::Rotate(const Axis &axis, double degrees) {
-        base.Rotate(axis, degrees);
+    OffsetMap &OffsetMap::Move(const RigidMotion &g) {
+        base.Move(g);
         return *this;
     }
 

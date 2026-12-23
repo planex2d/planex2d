@@ -66,6 +66,8 @@ namespace planex2d {
             std::vector<std::optional<Course>> edges;
             std::vector<Edge3d> freeEdges;
             std::vector<Shell3d> shells;
+            // per shell: it lost a face when it was taken over
+            std::vector<bool> isOpened;
             std::vector<Solid3d> solids;
 
             std::vector<const SurfaceMap *> MapsOf(const std::vector<uint32_t> &links) const;
@@ -124,8 +126,12 @@ namespace planex2d {
             std::optional<uint32_t> EdgeBetween(uint32_t a, uint32_t b) const;
             uint32_t AddShell(Shell3d s) {
                 shells.push_back(std::move(s));
+                isOpened.push_back(false);
                 return (uint32_t)shells.size() - 1;
             }
+            // a new face in the place of a dropped one of s, the shape the builder took over: linked by every shell that linked the dropped one,
+            // turned as that shell turns it; isReversed: the new face's flag where `Shape3d::IsTurned` gives the dropped one's
+            void Replace(const Shape3d &s, uint32_t dropped, uint32_t face, bool isReversed);
             void AddSolid(Solid3d s) { solids.push_back(std::move(s)); }
 
             // a shape's cut: SplitEdges and SplitAt once, then per face SplitOutline, WithOutline and Cut

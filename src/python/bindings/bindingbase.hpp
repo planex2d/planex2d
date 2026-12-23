@@ -170,6 +170,10 @@ struct Pair3 {
                                   "(planex2d-occ, with netgen)");
 }
 
+namespace planex2d {
+    class Shape3d;
+}
+
 struct OCCHooks {
     std::optional<Vector3> (*point)(const py::handle &) = [](const py::handle &) -> std::optional<Vector3> { return std::nullopt; };
     std::optional<Vector3> (*direction)(const py::handle &) = [](const py::handle &) -> std::optional<Vector3> { return std::nullopt; };
@@ -177,6 +181,8 @@ struct OCCHooks {
         [](const py::handle &, const std::string &) -> std::optional<AxisSystem> { return std::nullopt; };
     bool (*isShape)(const py::handle &) = [](const py::handle &) { return false; };
     bool (*isAxes)(const py::handle &) = [](const py::handle &) { return false; };
+    // netgen's shape on px3's own kernel, false for anything else
+    bool (*shape3d)(const py::handle &, Shape3d &) = [](const py::handle &, Shape3d &) { return false; };
     std::optional<Projection> (*projected)(const py::handle &, const AxisSystem &, bool) =
         [](const py::handle &, const AxisSystem &, bool) -> std::optional<Projection> { return std::nullopt; };
     Wire (*across)(const Planar &, const AxisSystem &, const AxisSystem &) =

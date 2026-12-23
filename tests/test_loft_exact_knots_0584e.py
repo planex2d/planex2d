@@ -3,6 +3,7 @@ import re
 
 import numpy as np
 import planex as px
+from planex import px3  # noqa: F401
 
 OWN = px._planex._px3own
 

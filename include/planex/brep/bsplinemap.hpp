@@ -48,6 +48,8 @@ namespace planex2d {
         size_t VCount() const { return vKnots.size() - vDegree - 1; }
         Vector3 ToXYZ(const Vertex &uv) const;
         Vertex ToUV(const Vector3 &p) const;
+        // `ToUV`'s foot where it lies within reach of p, only the patches within reach asked
+        std::optional<Vertex> FootWithin(const Vector3 &p, double reach) const;
         // the foot of p by Newton from start (a picture (u, v)) where it settles inside the surface's range within reach of p,
         // as a picture (u, v); none where it does not (ToUV's global search then)
         std::optional<Vertex> FootNear(const Vector3 &p, const Vertex &start, double reach) const;
@@ -65,7 +67,7 @@ namespace planex2d {
         std::vector<Affine2> Seams() const;
         BBox3 Box() const;
         BSplineMap &Translate(const Vector3 &v);
-        BSplineMap &Rotate(const Axis &axis, double degrees);
+        BSplineMap &Move(const RigidMotion &g);
         std::array<Vertex, 2> Mirror(const AxisSystem &plane);
         BSplineMap &Scale(const Vector3 &p, double s);
         // the surface made longer past a border by a length of the picture's (u, v): the border span's polynomial goes on
@@ -110,6 +112,8 @@ namespace planex2d {
         struct KnownRoot {
             double t = 0.0;
             Vector3 point;
+            // a fork of the cut on the curve: a double root
+            bool isDouble = false;
         };
         // made once with the map and its moves (a map whose fields were set one by one makes them on each call)
         std::vector<Patch> Patches() const { return spans.empty() ? Spans() : spans; }
@@ -153,7 +157,7 @@ namespace planex2d {
         // on the swath about the root: the roots on the borders (`BorderTouchSystem`) then stand for the touches, and the
         // interior's unsettled swath is taken as theirs (unproven: a second touch inside that swath would be missed)
         template <class Curve, class Slope>
-        Crossings TouchesOf(const Curve &at, const Slope &slope, size_t degree, double t0, double t1, const BBox3 &reach) const;
+        Crossings TouchesOf(const Curve &at, const Slope &slope, size_t degree, double t0, double t1, const BBox3 &reach, bool isRunning = false) const;
         // CrossingsOf on one patch's own polynomial over (U, V) from lo to hi (also past its span), in order of t
         template <class Curve>
         Crossings CrossingsOn(const Patch &patch, const Curve &at, size_t degree, double t0, double t1, const Vertex &lo, const Vertex &hi) const;
@@ -515,10 +519,17 @@ namespace planex2d {
             const Patch &patch = patches[k];
             const auto system = make(patch, k);
             ssi::BoxSearch<std::remove_cv_t<decltype(system)>> search(system, {t0, patch.U0, patch.V0}, {t1, patch.U1, patch.V1});
+            for (const KnownRoot &k : known)
+                if (k.isDouble) {
+                    const Vertex uv = ToUV(k.point);
+                    search.ExcludeDouble({k.t, uv.x / uScale, uv.y / vScale});
+                }
             auto f = search.Solutions(budget);
             if (!known.empty() && (!f.isComplete || !f.unsettled.empty())) {
                 bool isExcluded = false;
                 for (const KnownRoot &k : known) {
+                    if (k.isDouble)
+                        continue;
                     const Vertex uv = ToUV(k.point);
                     isExcluded = search.ExcludeCorner({k.t, uv.x / uScale, uv.y / vScale}) || isExcluded;
                 }
@@ -549,8 +560,9 @@ namespace planex2d {
     }
 
     template <class Curve, class Slope>
-    BSplineMap::Crossings BSplineMap::TouchesOf(const Curve &at, const Slope &slope, size_t degree, double t0, double t1, const BBox3 &reach) const {
-        Crossings out = SearchPatches([&](const Patch &patch, size_t) { return TangencySystem<Curve, Slope>{*this, patch, at, slope, degree}; }, t0, t1, reach);
+    BSplineMap::Crossings BSplineMap::TouchesOf(const Curve &at, const Slope &slope, size_t degree, double t0, double t1, const BBox3 &reach, bool isRunning) const {
+        // a curve that runs in the surface for a stretch: no tangency inside is a single point
+        Crossings out = isRunning ? Crossings{{}, false} : SearchPatches([&](const Patch &patch, size_t) { return TangencySystem<Curve, Slope>{*this, patch, at, slope, degree}; }, t0, t1, reach);
         const double eps = std::numeric_limits<double>::epsilon();
         const double margin = 1e3 * eps * (1.0 + std::max({std::abs(reach.lo.x), std::abs(reach.lo.y), std::abs(reach.lo.z), std::abs(reach.hi.x),
                                                             std::abs(reach.hi.y), std::abs(reach.hi.z)}));

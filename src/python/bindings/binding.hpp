@@ -65,6 +65,9 @@ void BindIdentify(py::module_ &m);
 void BindStep(py::module_ &m);
 void BindBrep(py::module_ &m);
 void BindPx3Own(py::module_ &core);
+#ifdef PLANEX_CONSTRAINTS
+void BindAssembly3d(py::module_ &core);
+#endif
 
 namespace planex2d {
     class Shape3d;

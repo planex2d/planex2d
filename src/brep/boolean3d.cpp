@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Sebastian Hirnschall
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
+#include "planex/brep/drawncurves.hpp"
 #include "planex/brep/boolean3d.hpp"
 
 #include <algorithm>
@@ -21,9 +22,13 @@
 
 #include "planex/boolean/cut.hpp"
 #include "planex/boolean/snap.hpp"
+#include "planex/brep/freecurves.hpp"
+#include "planex/brep/facecurvature.hpp"
 #include "planex/brep/shape3dbuilder.hpp"
 #include "planex/brep/ssi/intersection.hpp"
+#include "planex/brep/ssi/implicit.hpp"
 #include "planex/brep/ssi/lines.hpp"
+#include "planex/brep/ssi/seamintheway.hpp"
 #include "planex/brep/ssi/sharedborder.hpp"
 #include "planex/core/bbox3.hpp"
 #include "planex/core/config.hpp"
@@ -140,6 +145,50 @@ namespace planex2d {
             return g;
         }
 
+        // from's outline in the (u, v) of a face on its surface, moved there by g; an edge that reaches the face again a turn
+        // of the surface on, across the face's seam, in that turn as well
+        std::vector<Edge> OutlineOn(const Face3d &face, const Face3d &from, const Affine2 &g) {
+            std::vector<Edge> out;
+            for (const Edge &e : from.Domain().Edges().Edges())
+                if (const Properties &q = PropsOf(e); q && q->edge3d)
+                    out.push_back(Moved(e, g));
+            const size_t whole = out.size();
+            const BBox box = face.Domain().Box();
+            const auto range = [](const BBox &b, const Vertex &d) {
+                const double p = Dot(d, Vertex{b.x0, b.y0}), r = Dot(d, Vertex{b.x1, b.y1});
+                return std::pair{std::min(p, r), std::max(p, r)};
+            };
+            for (size_t k = 0; k < whole; ++k) {
+                std::vector<Vertex> shifts{Vertex{}};
+                for (const Affine2 &seam : Seams(face.Map())) {
+                    const double turn = Norm(seam.t);
+                    const Vertex d = seam.t * (1.0 / turn);
+                    const auto [lo, hi] = range(box, d);
+                    const auto [first, last] = range(BoxOf(out[k]), d);
+                    const double inside = Tol(turn);
+                    std::vector<Vertex> all;
+                    for (double n = std::floor((lo - last) / turn); first + n * turn < hi - inside; ++n)
+                        if (last + n * turn > lo + inside)
+                            for (const Vertex &v : shifts)
+                                all.push_back(v + seam.t * n);
+                    shifts = std::move(all);
+                }
+                for (const Vertex &v : shifts) {
+                    if (v.x == 0.0 && v.y == 0.0)
+                        continue;
+                    const Edge there = Moved(out[k], Affine2::Translation(v));
+                    const double tol = Tol(NormInf(StartOf(there)) + NormInf(EndOf(there)));
+                    // a seam of from comes twice, a turn apart
+                    const bool isKnown = std::any_of(out.begin(), out.end(), [&](const Edge &x) {
+                        return PropsOf(x)->edge3d == PropsOf(there)->edge3d && MidPointOf(x).IsClose(MidPointOf(there), tol);
+                    });
+                    if (!isKnown)
+                        out.push_back(there);
+                }
+            }
+            return out;
+        }
+
         // the turn about the origin that takes a's direction to b's
         Affine2 TurnOnto(const Vertex &a, const Vertex &b) {
             const double scale = 1.0 / (Norm(a) * Norm(b));
@@ -157,37 +206,30 @@ namespace planex2d {
             return TurnOnto(*inner, ToUV(to.Map(), from.PointAt(*inner)));
         }
 
-        // an edge moved by a rigid motion: mirrored first where it turns the plane over, then turned and shifted
-        Edge Moved(Edge e, const Affine2 &g) {
-            std::visit([&](auto &x) {
-                if (g.Det() < 0.0)
-                    x.Mirror(Vertex{0.0, 0.0}, Vertex{1.0, 0.0});
-                x.Rotate(Vertex{0.0, 0.0}, g.m[0], g.m[2]);
-                x.Translate(g.t);
-            }, e);
-            return e;
-        }
+    }
+
+    Edge Moved(Edge e, const Affine2 &g) {
+        std::visit([&](auto &x) {
+            if (g.Det() < 0.0)
+                x.Mirror(Vertex{0.0, 0.0}, Vertex{1.0, 0.0});
+            x.Rotate(Vertex{0.0, 0.0}, g.m[0], g.m[2]);
+            x.Translate(g.t);
+        }, e);
+        return e;
+    }
+
+    namespace {
 
         // a picture on one cone face, in another's picture: cut where it crosses the other map's seam (the ray through a
         // point of that seam, as its own map reads it), each piece turned about the tip to where the other map reads its
         // middle. One motion for the whole face would put what lies beyond that seam on the wrong turn
         std::vector<Edge> CarriedAcross(const Edge &picture, const Face3d &from, const Face3d &to) {
-            const double tol = Tol(LengthScaleOf(picture));
             const Vertex along = Normalized(ToUV(from.Map(), std::get<ConeMap>(to.Map()).OnSeam()));
             double reach = 0.0;
             for (const Vertex &p : {StartOf(picture), MidPointOf(picture), EndOf(picture)})
                 reach = std::max(reach, Norm(p));
-            const Line ray(Vertex{}, along * (2.0 * reach));
-            std::vector<Vertex> cuts;
-            std::visit([&](const auto &c) {
-                ForEachPart(c, [&](const auto &part) {
-                    for (const Vertex &x : CommonPoints(ray, part, tol))
-                        if (!x.IsClose(StartOf(picture), tol) && !x.IsClose(EndOf(picture), tol))
-                            cuts.push_back(x);
-                });
-            }, picture);
             std::vector<Edge> out;
-            for (const Edge &piece : Pieces(picture, cuts)) {
+            for (const Edge &piece : PiecesBetween(picture, {Line(Vertex{}, along * (2.0 * reach))})) {
                 const Vertex middle = MidPointOf(piece);
                 out.push_back(Moved(piece, TurnOnto(middle, ToUV(to.Map(), from.PointAt(middle)))));
             }
@@ -199,6 +241,32 @@ namespace planex2d {
                 return;
             if (const std::vector<std::string> problems = s.Check(); !problems.empty())
                 throw std::invalid_argument(call + ": the result does not pass its check (" + problems.front() + (problems.size() > 1 ? ", and " + std::to_string(problems.size() - 1) + " more)" : ")"));
+        }
+
+        // where an edge went through the inside of a face the cut passes: a vertex of the result, for a seam or a smooth joint a
+        // point of one of its edges
+        void RefuseLostPierce(const Shape3d &s, const std::vector<ssi::Pierce> &pierces, const std::string &call) {
+            if (!config::state->check_on_3d_booleans || pierces.empty())
+                return;
+            static Timer timing("planex brep boolean pierces");
+            Region timed(timing);
+            std::vector<double> places;
+            places.reserve(s.Vertices().size());
+            std::vector<uint32_t> order(s.Vertices().size());
+            std::iota(order.begin(), order.end(), 0u);
+            std::ranges::sort(order, {}, [&](uint32_t v) { return s.Vertices()[v].point.x; });
+            for (const uint32_t v : order)
+                places.push_back(s.Vertices()[v].point.x);
+            constexpr double within = 2.0 * ssi::fitTolerance;
+            for (const ssi::Pierce &p : pierces) {
+                bool isKept = false;
+                for (size_t k = (size_t)(std::ranges::lower_bound(places, p.point.x - within) - places.begin()); !isKept && k < places.size() && places[k] <= p.point.x + within; ++k)
+                    isKept = Norm(s.Vertices()[order[k]].point - p.point) <= within;
+                if (!isKept && !p.isCorner)
+                    isKept = std::ranges::any_of(s.Edges(), [&](const Edge3d &e) { return Norm(e.PointAtFraction(e.NearestFraction(p.point)) - p.point) <= within; });
+                if (!isKept)
+                    throw std::invalid_argument(call + ": the cut through " + PointText(p.point) + " is missing in the result: not built yet");
+            }
         }
 
         // not on a cone: its (u, v) is the cone unrolled, where a sector of more than 180 degrees lies over its own copy
@@ -245,19 +313,21 @@ namespace planex2d {
             bool isReversed = false;
         };
 
-        // a circle or arc in a plane, lying on a sphere's face, in pieces: split at a pole it passes (every u there is the
-        // point) and where it crosses the face's seam (the half-plane of the axis at the domain's first u), each split's
-        // point by its closed form: the pole, the seam's own point of that latitude. The seam plane meets the circle in
+        // a circle or arc in a plane, lying on a sphere's or a cone's face, in pieces: split at a pole it passes (every u there is the
+        // point) and where it crosses the face's seam (the half-plane of the axis at the domain's first u, on a cone where its
+        // window begins: its map reads a picture in that window only), each split's
+        // point by its closed form: the pole, the seam's own point of that latitude or distance from the tip. The seam plane meets the circle in
         // two points (its two roots symmetric about the phase): a pole on it is one of them. A piece from a pole starts
         // at the pole's u of the piece: the longitude of its tangent there (one at a pole only at its end is reversed).
         // Any other edge whole
         std::vector<LyingPiece> LyingPieces(const Face3d &onto, const SurfaceMap &guideMap, const Edge &guide, const Vector3 &start, const Vector3 &end) {
             const auto nearOf = [&](const Edge &g) { return onto.UVOf(ToXYZ(guideMap, ExactPointAtFraction(g, 0.125))); };
             const SphereMap *sphere = std::get_if<SphereMap>(&onto.Map());
+            const ConeMap *cone = std::get_if<ConeMap>(&onto.Map());
             const PlaneMap *plane = std::get_if<PlaneMap>(&guideMap);
             const Circle *circle = std::get_if<Circle>(&guide);
             const Arc *arc = std::get_if<Arc>(&guide);
-            if (!sphere || !plane || (!circle && !arc))
+            if ((!sphere && !cone) || !plane || (!circle && !arc))
                 return {{guide, start, end, nearOf(guide)}};
             const double turn = 2.0 * std::numbers::pi;
             const double sweep = circle ? turn : arc->Sweep();
@@ -268,8 +338,9 @@ namespace planex2d {
             const auto angleOf = [&](const Vertex &p) { return circle ? circle->Param(p) : arc->Param(p); };
             const AxisSystem &f = plane->frame;
             const auto lifted = [&](const Vertex &w) { return f.XDirection() * w.x + f.YDirection() * w.y; };
-            const Vector3 o = sphere->frame.Origin(), n = sphere->frame.Normal();
-            const double scale = Norm(o) + sphere->radius;
+            const AxisSystem &about = sphere ? sphere->frame : cone->frame;
+            const Vector3 o = about.Origin(), n = about.Normal();
+            const double scale = Norm(o) + (sphere ? sphere->radius : Norm(start - o));
             const auto isInside = [&](double t) {
                 const Vertex p = at(t);
                 return t > 0.0 && t < sweep && Norm(p - from) > Tol(scale) && Norm(p - to) > Tol(scale);
@@ -282,7 +353,7 @@ namespace planex2d {
             std::vector<Split> splits{{0.0, start, false}, {sweep, end, false}};
             std::vector<double> poles;
             for (const double side : {-1.0, 1.0})
-                if (const Vector3 pole = o + n * (side * sphere->radius); f.IsOn(pole)) {
+                if (const Vector3 pole = o + n * (sphere ? side * sphere->radius : 0.0); sphere && f.IsOn(pole)) {
                     poles.push_back(angleOf(f.ToHV(pole)));
                     if (isInside(poles.back()))
                         splits.push_back({poles.back(), pole, true});
@@ -290,8 +361,8 @@ namespace planex2d {
                     splits[1].isPole = splits[1].isPole || Norm(at(poles.back()) - to) <= Tol(scale);
                 }
             const BBox box = onto.Domain().Box();
-            if (box.x1 - box.x0 >= turn * sphere->radius - Tol(turn * sphere->radius) && poles.size() < 2) {
-                const Vector3 d = sphere->frame.InPlaneDirection(box.x0 / sphere->radius), m = Cross(n, d);
+            if (cone || (box.x1 - box.x0 >= turn * sphere->radius - Tol(turn * sphere->radius) && poles.size() < 2)) {
+                const Vector3 d = about.InPlaneDirection(sphere ? box.x0 / sphere->radius : cone->windowMiddle - std::numbers::pi), m = Cross(n, d);
                 const double a = Dot(f.ToXYZ(centre) - o, m), b = Dot(lifted(w0), m), c = Dot(lifted(w1), m);
                 const double phase = std::atan2(c, b), size = std::hypot(b, c);
                 std::vector<double> roots;
@@ -303,7 +374,7 @@ namespace planex2d {
                     t -= turn * std::floor(t / turn);
                     const Vector3 p = f.ToXYZ(at(t));
                     if (isInside(t) && Dot(p - o, d) > 0.0 && (poles.empty() || Norm(at(t) - at(poles[0])) > Tol(scale)))
-                        splits.push_back({t, sphere->ToXYZ({box.x0, sphere->ToUV(p).y}), false});
+                        splits.push_back({t, sphere ? sphere->ToXYZ({box.x0, sphere->ToUV(p).y}) : o + Normalized(cone->OnSeam() - o) * Norm(p - o), false});
                 }
             }
             if (splits.size() == 2 && !splits[0].isPole && !splits[1].isPole)
@@ -370,147 +441,180 @@ namespace planex2d {
             return out;
         }
 
-        // both shapes imprinted with their cut, and faces on one surface each with the other's outline (carried by the
-        // motion between their pictures): the cut edges each received. withContacts (Glue's): the contact
-        // curves too, and the touches inside faces as inner vertices; sourcesA: per face of sa, handed on to its pieces
-        std::array<std::vector<uint32_t>, 2> Imprinted(Shape3d &sa, Shape3d &sb, const std::string &call, bool withContacts = false,
-                                                       FaceSources *sourcesA = nullptr) {
-            static Timer timing("planex brep boolean imprint");
+    }
+
+    std::array<std::vector<uint32_t>, 2> Imprinted(Shape3d &sa, Shape3d &sb, const std::string &call, ssi::Contacts contacts,
+                                                   FaceSources *sourcesA, std::vector<ssi::Pierce> *pierces) {
+        static Timer timing("planex brep boolean imprint");
+        Region timed(timing);
+        sa.ForgetCuts();
+        sb.ForgetCuts();
+        const ssi::CutEdges cuts = [&] {
+            try {
+                return ssi::Intersection(sa, sb, contacts);
+            } catch (const ssi::SeamInTheWay &w) {
+                throw ssi::SeamInTheWay(call + ": " + w.what(), w.isOfA, w.face, w.at);
+            }
+        }();
+        if (cuts.refused)
+            throw std::invalid_argument(call + ": " + *cuts.refused);
+        if (pierces)
+            *pierces = cuts.pierces;
+        std::array<std::vector<FaceCurve>, 2> curves;
+        if (!cuts.edges.empty() || !cuts.contacts.empty()) {
+            const std::optional<std::array<std::vector<FaceCurve>, 2>> traced = ssi::FaceCurvesOf(sa, sb, cuts);
+            if (!traced)
+                throw std::invalid_argument(call + ": a cut's picture not within the fit tolerance");
+            curves = *traced;
+        }
+        // a sheet's cut ends where its border pierces the other shape's face: there the cut on that face has a loose end
+        // and separates nothing, so it stays inside the face as a contact does
+        if (sa.Solids().empty())
+            for (FaceCurve &c : curves[1])
+                if (c.kind == FaceCurve::Kind::Cut)
+                    c.kind = FaceCurve::Kind::Contact;
+        uint32_t next = (uint32_t)(cuts.edges.size() + cuts.contacts.size());
+        for (const auto &[fa, fb] : cuts.onOneSurface) {
+            static Timer timing("planex brep boolean outlines");
             Region timed(timing);
-            sa.ForgetCuts();
-            sb.ForgetCuts();
-            const ssi::CutEdges cuts = ssi::Intersection(sa, sb, withContacts);
-            if (cuts.refused)
-                throw std::invalid_argument(call + ": " + *cuts.refused);
-            std::array<std::vector<FaceCurve>, 2> curves;
-            if (!cuts.edges.empty() || !cuts.contacts.empty()) {
-                const std::optional<std::array<std::vector<FaceCurve>, 2>> traced = ssi::FaceCurvesOf(sa, sb, cuts);
-                if (!traced)
-                    throw std::invalid_argument(call + ": a cut's picture not within the fit tolerance");
-                curves = *traced;
+            const Face3d &from = sb.Faces()[fb], &to = sa.Faces()[fa];
+            // a cone's outlines edge by edge, each 3D edge once
+            if (std::holds_alternative<ConeMap>(to.Map())) {
+                std::set<uint32_t> carried;
+                for (const Edge &e : from.Domain().Edges().Edges())
+                    if (const Properties &q = PropsOf(e); q && q->edge3d && carried.insert(*q->edge3d).second)
+                        for (const Edge &piece : CarriedAcross(e, from, to))
+                            curves[0].push_back({fa, AsCut(piece, next++), FaceCurve::Kind::Outline});
+                carried.clear();
+                for (const Edge &e : to.Domain().Edges().Edges())
+                    if (const Properties &q = PropsOf(e); q && q->edge3d && carried.insert(*q->edge3d).second)
+                        for (const Edge &piece : CarriedAcross(e, to, from))
+                            curves[1].push_back({fb, AsCut(piece, next++), FaceCurve::Kind::Outline});
+                continue;
             }
-            // a sheet's cut ends where its border pierces the other shape's face: there the cut on that face has a loose end
-            // and separates nothing, so it stays inside the face as a contact does
-            if (sa.Solids().empty())
-                for (FaceCurve &c : curves[1])
-                    if (c.kind == FaceCurve::Kind::Cut)
-                        c.kind = FaceCurve::Kind::Contact;
-            uint32_t next = (uint32_t)(cuts.edges.size() + cuts.contacts.size());
-            for (const auto &[fa, fb] : cuts.onOneSurface) {
-                static Timer timing("planex brep boolean outlines");
-                Region timed(timing);
-                const Face3d &from = sb.Faces()[fb], &to = sa.Faces()[fa];
-                // a cone's outlines edge by edge, each 3D edge once
-                if (std::holds_alternative<ConeMap>(to.Map())) {
-                    std::set<uint32_t> carried;
-                    for (const Edge &e : from.Domain().Edges().Edges())
-                        if (const Properties &q = PropsOf(e); q && q->edge3d && carried.insert(*q->edge3d).second)
-                            for (const Edge &piece : CarriedAcross(e, from, to))
-                                curves[0].push_back({fa, AsCut(piece, next++), FaceCurve::Kind::Outline});
-                    carried.clear();
-                    for (const Edge &e : to.Domain().Edges().Edges())
-                        if (const Properties &q = PropsOf(e); q && q->edge3d && carried.insert(*q->edge3d).second)
-                            for (const Edge &piece : CarriedAcross(e, to, from))
-                                curves[1].push_back({fb, AsCut(piece, next++), FaceCurve::Kind::Outline});
-                    continue;
-                }
-                const std::optional<Affine2> g = MotionBetween(from, to, ssi::fitTolerance);
-                if (!g)
-                    throw std::invalid_argument(call + ": two faces on one surface whose pictures differ by more than a motion");
-                for (const Edge &e : sb.Faces()[fb].Domain().Edges().Edges())
-                    if (const Properties &q = PropsOf(e); q && q->edge3d)
-                        curves[0].push_back({fa, AsCut(Moved(e, *g), next++), FaceCurve::Kind::Outline});
-                const Affine2 back = g->Inverse();
-                for (const Edge &e : sa.Faces()[fa].Domain().Edges().Edges())
-                    if (const Properties &q = PropsOf(e); q && q->edge3d)
-                        curves[1].push_back({fb, AsCut(Moved(e, back), next++), FaceCurve::Kind::Outline});
-            }
-            // an edge lying in a face of the other shape is the cut there (its own face flush with that face: its outline
-            // above); drawn as the cut of that face's surface with the one of its own two faces that crosses it most. Where
-            // none crosses it (each tangent to it along the edge, unit normals parallel within a thousandfold rounding: a
-            // cylinder's seam on the plane it lies on) the edge is a contact line, not a cut; so is
-            // one whose own faces all go to one side of the surface (their directions into themselves, left of their
-            // pictures as the loops run, against its normal), left out of the Booleans and kept by Glue as a contact. Not a
-            // solid's reflex edge (each face leaves it out of the other's material): the surface runs through the material on
-            // both sides of it, a cut that parts the material on the faces' side in two
-            std::array<std::vector<uint32_t>, 2> lying;
-            std::vector<Vector3> shared = cuts.points;
-            const std::array<std::vector<bool>, 2> isOut = cuts.lying.empty() ? std::array<std::vector<bool>, 2>{} : std::array{ReversedFaces(sa), ReversedFaces(sb)};
-            for (const ssi::LyingEdge &l : cuts.lying) {
-                static Timer timing("planex brep boolean lying edges");
-                Region timed(timing);
-                const Shape3d &own = l.isOfA ? sa : sb, &other = l.isOfA ? sb : sa;
-                const Edge3d &e = own.Edges()[l.edge];
-                const Face3d &onto = other.Faces()[l.face];
-                const auto isFlush = [&](uint32_t f) {
-                    return std::count(cuts.onOneSurface.begin(), cuts.onOneSurface.end(), l.isOfA ? std::pair{f, l.face} : std::pair{l.face, f}) > 0;
-                };
-                if (std::any_of(e.faces.begin(), e.faces.end(), isFlush))
-                    continue;
-                const std::optional<std::pair<SurfaceMap, Edge>> guide = std::visit([](const auto &c) -> std::optional<std::pair<SurfaceMap, Edge>> {
-                    if constexpr (std::is_same_v<std::decay_t<decltype(c)>, FreeSpline3d>)
-                        return std::nullopt;
-                    else
-                        return std::pair{c.map, Edge(c.curve)};
-                }, StretchOf(e.curve, l.from, l.to, call));
-                if (!guide)
-                    throw std::invalid_argument(call + ": an edge lying on a face has no picture to draw it from, at " + PointText(own.Vertices()[e.start].point));
-                const auto pointAt = [&](double t) { return ToXYZ(guide->first, ExactPointAtFraction(guide->second, t)); };
-                const Vector3 middle = pointAt(0.5), n = onto.NormalAt(onto.UVOf(middle));
-                const auto crossing = [&](uint32_t f) { return Norm(Cross(own.Faces()[f].NormalAt(own.Faces()[f].UVOf(middle)), n)); };
-                const uint32_t across = *std::max_element(e.faces.begin(), e.faces.end(), [&](uint32_t f, uint32_t g) { return crossing(f) < crossing(g); });
-                if (Norm(Cross(Normalized(own.Faces()[across].NormalAt(own.Faces()[across].UVOf(middle))), Normalized(n))) <= ssi::PointRounding(0.0))
-                    continue;
-                std::array<int, 3> sides{};
-                // per use its direction into the face and the normal out of the material
-                std::vector<std::array<Vector3, 2>> uses;
-                for (const uint32_t f : e.faces) {
-                    const Wire &domain = own.Faces()[f].Domain().Edges();
-                    const std::vector<char> isAgainst = domain.FaceOrientation();
-                    for (size_t k = 0; k < domain.Edges().size(); ++k)
-                        if (const Properties &q = PropsOf(domain.Edges()[k]); q && q->edge3d == l.edge) {
-                            const double half = 0.5 * (l.from + l.to), at = own.RunsAlong(f, domain.Edges()[k]) ? half : 1.0 - half;
-                            const Vertex uv = PointAtFraction(domain.Edges()[k], at), t = TangentAtFraction(domain.Edges()[k], at) * (isAgainst[k] ? -1.0 : 1.0);
-                            const SurfacePartials d = Partials(own.Faces()[f].Map(), uv);
-                            const bool isTangent = Norm(Cross(Normalized(own.Faces()[f].NormalAt(uv)), Normalized(n))) <= ssi::PointRounding(0.0);
-                            ++sides[isTangent ? 2 : Dot(d.u * -t.y + d.v * t.x, n) < 0.0 ? 0 : 1];
-                            uses.push_back({Normalized(d.u * -t.y + d.v * t.x), Normalized(own.Faces()[f].NormalAt(uv)) * (isOut[l.isOfA ? 0 : 1][f] ? -1.0 : 1.0)});
+            const std::optional<Affine2> g = MotionBetween(from, to, ssi::fitTolerance);
+            if (!g)
+                throw std::invalid_argument(call + ": two faces on one surface whose pictures differ by more than a motion");
+            for (const Edge &e : OutlineOn(to, from, *g))
+                curves[0].push_back({fa, AsCut(e, next++), FaceCurve::Kind::Outline});
+            for (const Edge &e : OutlineOn(from, to, g->Inverse()))
+                curves[1].push_back({fb, AsCut(e, next++), FaceCurve::Kind::Outline});
+        }
+        // an edge lying in a face of the other shape is the cut there (its own face flush with that face: its outline
+        // above); drawn as the cut of that face's surface with the one of its own two faces that crosses it most. Where
+        // none crosses it (each tangent to it along the edge, unit normals parallel within a thousandfold rounding: a
+        // cylinder's seam on the plane it lies on) the edge is a contact line, not a cut; so is
+        // one whose own faces all go to one side of the surface (their directions into themselves, left of their
+        // pictures as the loops run, against its normal), left out of the Booleans and kept by Glue as a contact. Not a
+        // solid's reflex edge (each face leaves it out of the other's material): the surface runs through the material on
+        // both sides of it, a cut that parts the material on the faces' side in two
+        std::array<std::vector<uint32_t>, 2> lying;
+        std::vector<Vector3> shared = cuts.points;
+        const std::array<std::vector<bool>, 2> isOut = cuts.lying.empty() ? std::array<std::vector<bool>, 2>{} : std::array{ReversedFaces(sa), ReversedFaces(sb)};
+        for (const ssi::LyingEdge &l : cuts.lying) {
+            static Timer timing("planex brep boolean lying edges");
+            Region timed(timing);
+            const Shape3d &own = l.isOfA ? sa : sb, &other = l.isOfA ? sb : sa;
+            const Edge3d &e = own.Edges()[l.edge];
+            const Face3d &onto = other.Faces()[l.face];
+            const auto isFlush = [&](uint32_t f) {
+                return std::count(cuts.onOneSurface.begin(), cuts.onOneSurface.end(), l.isOfA ? std::pair{f, l.face} : std::pair{l.face, f}) > 0;
+            };
+            if (std::any_of(e.faces.begin(), e.faces.end(), isFlush))
+                continue;
+            const std::optional<std::pair<SurfaceMap, Edge>> guide = std::visit([](const auto &c) -> std::optional<std::pair<SurfaceMap, Edge>> {
+                if constexpr (std::is_same_v<std::decay_t<decltype(c)>, FreeSpline3d>)
+                    return std::nullopt;
+                else
+                    return std::pair{c.map, Edge(c.curve)};
+            }, StretchOf(e.curve, l.from, l.to, call));
+            if (!guide)
+                throw std::invalid_argument(call + ": an edge lying on a face has no picture to draw it from, at " + PointText(own.Vertices()[e.start].point));
+            const auto pointAt = [&](double t) { return ToXYZ(guide->first, ExactPointAtFraction(guide->second, t)); };
+            const Vector3 middle = pointAt(0.5), n = onto.NormalAt(onto.UVOf(middle));
+            const auto crossing = [&](uint32_t f) { return Norm(Cross(own.Faces()[f].NormalAt(own.Faces()[f].UVOf(middle)), n)); };
+            const uint32_t across = *std::max_element(e.faces.begin(), e.faces.end(), [&](uint32_t f, uint32_t g) { return crossing(f) < crossing(g); });
+            // tangent to every face of the edge: each goes to the side its surface bends to across the edge, against the other's
+            const bool isTangentAll = Norm(Cross(Normalized(own.Faces()[across].NormalAt(own.Faces()[across].UVOf(middle))), Normalized(n))) <= ssi::PointRounding(0.0);
+            std::array<int, 3> sides{};
+            // per use its direction into the face and the normal out of the material
+            std::vector<std::array<Vector3, 2>> uses;
+            for (const uint32_t f : e.faces) {
+                const Wire &domain = own.Faces()[f].Domain().Edges();
+                const std::vector<char> isAgainst = domain.FaceOrientation();
+                for (size_t k = 0; k < domain.Edges().size(); ++k)
+                    if (const Properties &q = PropsOf(domain.Edges()[k]); q && q->edge3d == l.edge) {
+                        const double half = 0.5 * (l.from + l.to), at = own.RunsAlong(f, domain.Edges()[k]) ? half : 1.0 - half;
+                        const Vertex uv = PointAtFraction(domain.Edges()[k], at), t = TangentAtFraction(domain.Edges()[k], at) * (isAgainst[k] ? -1.0 : 1.0);
+                        const SurfacePartials d = Partials(own.Faces()[f].Map(), uv);
+                        const bool isTangent = Norm(Cross(Normalized(own.Faces()[f].NormalAt(uv)), Normalized(n))) <= ssi::PointRounding(0.0);
+                        int side = isTangent ? 2 : Dot(d.u * -t.y + d.v * t.x, n) < 0.0 ? 0 : 1;
+                        if (isTangentAll) {
+                            const Vector3 along = Normalized(d.u * t.x + d.v * t.y), into = d.u * -t.y + d.v * t.x, aside = Normalized(into - along * Dot(into, along));
+                            const Vector3 p = own.Faces()[f].PointAt(uv), up = Normalized(n);
+                            const double bend = NormalCurvatureAlong(own.Faces()[f].Map(), p, up, aside), other = NormalCurvatureAlong(onto.Map(), p, up, aside);
+                            side = std::abs(bend - other) <= ssi::PointRounding(0.0) * (std::abs(bend) + std::abs(other)) ? 2 : bend < other ? 0 : 1;
                         }
-                }
-                const bool isReflex = !own.Solids().empty() && uses.size() == 2 && Dot(uses[0][0], uses[1][1]) > ssi::PointRounding(0.0) &&
-                                      Dot(uses[1][0], uses[0][1]) > ssi::PointRounding(0.0);
-                const bool isContact = sides[2] == 0 && (sides[0] == 0) != (sides[1] == 0) && !isReflex;
-                if (isContact && !withContacts)
-                    continue;
-                const Vector3 start = l.from > 0.0 ? pointAt(0.0) : own.Vertices()[e.start].point, end = l.to < 1.0 ? pointAt(1.0) : own.Vertices()[e.end].point;
-                // the fit of the cuts' own pictures
-                const std::vector<LyingPiece> pieces = LyingPieces(onto, guide->first, guide->second, start, end);
-                for (const LyingPiece &piece : pieces) {
-                    const std::optional<Edge> picture = ssi::CutPicture(onto.Map(), own.Faces()[across].Map(), onto.Map(), guide->first, piece.guide, piece.start, piece.end,
-                                                                        piece.near, ssi::fitTolerance);
-                    if (!picture)
-                        throw std::invalid_argument(call + ": an edge lying on a face could not be drawn on it, at " + PointText(middle));
-                    curves[l.isOfA ? 1 : 0].push_back({l.face, AsCut(piece.isReversed ? ReversedOf(*picture) : *picture, next++), isContact ? FaceCurve::Kind::Contact : FaceCurve::Kind::Outline});
-                    if (&piece != &pieces.back())
-                        shared.push_back(piece.isReversed ? piece.start : piece.end);
-                }
-                lying[l.isOfA ? 0 : 1].push_back(l.edge);
+                        ++sides[side];
+                        uses.push_back({Normalized(d.u * -t.y + d.v * t.x), Normalized(own.Faces()[f].NormalAt(uv)) * (isOut[l.isOfA ? 0 : 1][f] ? -1.0 : 1.0)});
+                    }
             }
-            std::array<std::vector<std::pair<uint32_t, Vector3>>, 2> through, touches;
-            for (const ssi::EdgeAtFork &x : cuts.atForks)
-                through[x.isOfA ? 0 : 1].emplace_back(x.edge, cuts.points[x.fork]);
-            for (const ssi::FaceTouch &t : cuts.touches)
-                touches[t.isOfA ? 0 : 1].emplace_back(t.face, t.point);
-            // the two shapes imprinted on threads (each writes its own shape, reads the cut)
-            std::array<std::vector<uint32_t>, 2> made;
-            ForEachOnThreads(2, [&](size_t k) {
+            const bool isReflex = !own.Solids().empty() && uses.size() == 2 && Dot(uses[0][0], uses[1][1]) > ssi::PointRounding(0.0) &&
+                                  Dot(uses[1][0], uses[0][1]) > ssi::PointRounding(0.0);
+            const bool isContact = sides[2] == 0 && (sides[0] == 0) != (sides[1] == 0) && !isReflex;
+            if (isTangentAll && sides[2] > 0) {
+                // bent alike: the faces of one surface, their outlines carried as any flush pair's; else a joint that agrees to second order
+                if (std::ranges::any_of(e.faces, [&](uint32_t f) { return ssi::IsOnOneSurface(own.Faces()[f], onto); }))
+                    continue;
+                throw std::invalid_argument(call + ": an edge lying on a face that bends across it as the edge's own face does is not built yet, at " + PointText(middle));
+            }
+            if (isContact && (contacts != ssi::Contacts::every || isTangentAll))
+                continue;
+            const Vector3 start = l.from > 0.0 ? pointAt(0.0) : own.Vertices()[e.start].point, end = l.to < 1.0 ? pointAt(1.0) : own.Vertices()[e.end].point;
+            // the fit of the cuts' own pictures
+            const std::vector<LyingPiece> pieces = LyingPieces(onto, guide->first, guide->second, start, end);
+            for (const LyingPiece &piece : pieces) {
+                const std::optional<Edge> picture = ssi::CutPicture(onto.Map(), own.Faces()[across].Map(), onto.Map(), guide->first, piece.guide, piece.start, piece.end,
+                                                                    piece.near, ssi::fitTolerance);
+                if (!picture)
+                    throw std::invalid_argument(call + ": an edge lying on a face could not be drawn on it, at " + PointText(middle));
+                curves[l.isOfA ? 1 : 0].push_back({l.face, AsCut(piece.isReversed ? ReversedOf(*picture) : *picture, next++), isContact ? FaceCurve::Kind::Contact : FaceCurve::Kind::Outline});
+                if (&piece != &pieces.back())
+                    shared.push_back(piece.isReversed ? piece.start : piece.end);
+            }
+            lying[l.isOfA ? 0 : 1].push_back(l.edge);
+            // the other shape's own edge along it (that face's seam: each lies in the other's face and both ends are shared points) is the cut there as well
+            if (isTangentAll)
+                for (const ssi::LyingEdge &m : cuts.lying)
+                    if (m.isOfA != l.isOfA && std::ranges::count(e.faces, m.face) > 0 && std::ranges::count(other.Edges()[m.edge].faces, l.face) > 0 &&
+                        std::ranges::count_if(cuts.foundOn, [&](const auto &on) {
+                            return std::ranges::count(on, std::pair{l.isOfA, l.edge}) > 0 && std::ranges::count(on, std::pair{m.isOfA, m.edge}) > 0;
+                        }) >= (e.start == e.end ? 1 : 2) &&
+                        std::ranges::count(lying[m.isOfA ? 0 : 1], m.edge) == 0)
+                        lying[m.isOfA ? 0 : 1].push_back(m.edge);
+        }
+        std::array<std::vector<std::pair<uint32_t, Vector3>>, 2> through, touches;
+        for (const ssi::EdgeAtFork &x : cuts.atForks)
+            through[x.isOfA ? 0 : 1].emplace_back(x.edge, cuts.points[x.fork]);
+        for (const ssi::FaceTouch &t : cuts.touches)
+            touches[t.isOfA ? 0 : 1].emplace_back(t.face, t.point);
+        // the two shapes imprinted on threads (each writes its own shape, reads the cut)
+        std::array<std::vector<uint32_t>, 2> made;
+        ForEachOnThreads(2, [&](size_t k) {
+            try {
                 if (k == 0 && (!curves[0].empty() || !lying[0].empty() || !touches[0].empty()))
                     made[0] = sa.Imprint(curves[0], shared, lying[0], through[0], sourcesA, touches[0]);
                 if (k == 1 && (!curves[1].empty() || !lying[1].empty() || !touches[1].empty()))
                     made[1] = sb.Imprint(curves[1], shared, lying[1], through[1], nullptr, touches[1]);
-            });
-            return made;
-        }
+            } catch (ssi::SeamInTheWay &w) {
+                w.isOfA = k == 0;
+                throw;
+            }
+        });
+        return made;
+    }
+
+    namespace {
 
         // per solid, per face of it: its flag facing out of that solid's material
         std::vector<std::map<uint32_t, bool>> MaterialFlags(const Shape3d &s) {
@@ -552,6 +656,40 @@ namespace planex2d {
             if (groupsOf[face].empty())
                 groupsOf[face].push_back(SolidHolding(a, out, face));
             return groupsOf[face][0];
+        }
+
+        // after the imprint no piece crosses the other shape, so each edge inside a piece lies on the side its one point told: a cut that was lost ends on
+        // the borders of the faces it should divide and leaves whole edges on both sides. Only a face the other shape comes near can have lost one; within the
+        // fit of the other shape an edge has no side
+        void RefuseTwoSided(const Shape3d &s, const std::vector<Shell3d> &pieces, const std::vector<std::optional<Side>> &sideOf, const std::vector<uint32_t> &apart, const Shape3d &other,
+                            const std::string &call) {
+            if (!config::state->check_on_3d_booleans)
+                return;
+            static Timer timing("planex brep boolean two-sided");
+            Region timed(timing);
+            std::vector<bool> isDone(s.Edges().size(), false);
+            for (const uint32_t e : apart)
+                isDone[e] = true;
+            for (size_t k = 0; k < pieces.size(); ++k) {
+                if (*sideOf[k] != Side::Inside && *sideOf[k] != Side::Outside)
+                    continue;
+                for (const OrientedFace &o : pieces[k].faces) {
+                    const Face3d &face = s.Faces()[o.face];
+                    if (std::ranges::none_of(other.Faces(), [&](const Face3d &f) { return f.Box().Overlaps(face.Box(), ssi::fitTolerance); }))
+                        continue;
+                    for (const uint32_t e : face.Edges3d()) {
+                        if (isDone[e])
+                            continue;
+                        isDone[e] = true;
+                        const Vector3 p = s.Edges()[e].PointAtFraction(0.5);
+                        const std::optional<Where> at = other.Locate(p);
+                        if (!at || *at == Where::Boundary || (*at == Where::Inside) == (*sideOf[k] == Side::Inside))
+                            continue;
+                        if (std::ranges::none_of(other.Faces(), [&](const Face3d &f) { return f.Box().Overlaps(BBox3{p, p}, ssi::fitTolerance) && f.Distance(p) <= ssi::fitTolerance; }))
+                            throw std::invalid_argument(call + ": a cut is missing: face " + s.FaceText(o.face) + " lies on both sides of the other shape, near " + PointText(p) + ": not built yet");
+                    }
+                }
+            }
         }
 
         // each piece's side of the other shape; a face on one surface with one of the other's is a piece of its own, on
@@ -602,6 +740,7 @@ namespace planex2d {
                         throw std::invalid_argument(call + ": a piece of a face could not be told inside, outside or on the other shape");
                     out.emplace_back(pieces[k], *sideOf[k]);
                 }
+                RefuseTwoSided(s, pieces, sideOf, apart, other, call);
             }
             return out;
         }
@@ -750,8 +889,8 @@ namespace planex2d {
         }
 
         // a cone's seam, given by a point of it, in another face's own picture: the ray from the tip between the face's
-        // nearest and farthest outline points, where the face's map reads it; none where it does not run through the
-        // face. Its copies a turn on are not tried: in the plane they lie over a wide cone's own picture
+        // nearest and farthest outline points, where the face's map reads it; none where the outline stays on one side of
+        // it, by the angles about the axis: in the plane a wide cone's picture reaches the ray from its other end as well
         std::optional<Edge> RayAcross(const Face3d &f, const Vector3 &onSeam) {
             double near = std::numeric_limits<double>::infinity(), far = 0.0;
             for (const Edge &e : f.Domain().Edges().Edges())
@@ -759,12 +898,41 @@ namespace planex2d {
                     near = std::min(near, Norm(p));
                     far = std::max(far, Norm(p));
                 }
-            const Planar region{f.Domain().Edges(), Wire()};
-            const Vertex d = Normalized(ToUV(f.Map(), onSeam));
-            for (const double t : {0.25, 0.5, 0.75})
-                if (Locate(region, d * (near + (far - near) * t)) == Where::Inside)
-                    return Line(d * near, d * far);
-            return std::nullopt;
+            const ConeMap &cone = std::get<ConeMap>(f.Map());
+            const Vertex d = Normalized(cone.ToUV(onSeam));
+            const double seam = cone.AngleAboutAxis(d);
+            bool isBelow = false, isAbove = false;
+            for (const Edge &e : f.Domain().Edges().Edges())
+                for (const Vertex &p : {StartOf(e), MidPointOf(e)}) {
+                    const double off = (cone.AngleAboutAxis(p) - seam) * std::sin(cone.halfAngle) * Norm(p);
+                    isBelow = isBelow || off < -ssi::fitTolerance;
+                    isAbove = isAbove || off > ssi::fitTolerance;
+                }
+            return isBelow && isAbove ? std::optional<Edge>(Line(d * near, d * far)) : std::nullopt;
+        }
+
+        // the stretches of a straight line inside a face, from one crossing with its outline to the next, each on the outline's
+        // exact curve: cuts that meet the outline at their ends only. None where the face only touches the line
+        void AddStretches(const Face3d &f, uint32_t face, const Edge &straight, std::vector<FaceCurve> &out) {
+            const Line &line = std::get<Line>(straight);
+            const Wire &outline = f.Domain().Edges();
+            const Vertex d = Normalized(line.End() - line.Start());
+            std::vector<std::pair<double, Vertex>> at;
+            const auto add = [&](const Vertex &p) { at.emplace_back(Dot(d, p - line.Start()), p); };
+            for (const Edge &e : outline.Edges()) {
+                const std::vector<Edge> pieces = PiecesBetween(e, {line});
+                for (size_t k = 1; k < pieces.size(); ++k)
+                    add(StartOf(pieces[k]));
+                for (const Vertex &p : {StartOf(e), EndOf(e)})
+                    if (std::abs(Cross(d, p - line.Start())) <= 2.0 * outline.Tol())
+                        add(p);
+            }
+            std::sort(at.begin(), at.end(), [](const auto &x, const auto &y) { return x.first < y.first; });
+            at.erase(std::unique(at.begin(), at.end(), [](const auto &x, const auto &y) { return y.first - x.first <= ssi::fitTolerance; }), at.end());
+            const Planar region{outline, Wire()};
+            for (size_t k = 0; k + 1 < at.size(); ++k)
+                if (Locate(region, (at[k].second + at[k + 1].second) * 0.5) == Where::Inside)
+                    out.push_back({face, Line(at[k].second, at[k + 1].second), FaceCurve::Kind::Cut});
         }
 
         // by the nearer of the known candidates, q or its copy a turn on: no distance decides
@@ -862,8 +1030,44 @@ namespace planex2d {
             std::vector<uint32_t> base(faces.size());
             for (uint32_t f = 0; f < (uint32_t)faces.size(); ++f)
                 base[f] = holder[find(f)].value_or(find(f));
-            const auto isOnCone = [&](uint32_t f) { return !window[base[f]].empty() && std::holds_alternative<ConeMap>(faces[base[f]].Map()); };
+            // a point of the seam of a cone's group: the held one's, else, where the group goes round, its first face's map's own
+            std::vector<std::optional<Vector3>> coneSeam(faces.size());
+            for (uint32_t f = 0; f < (uint32_t)faces.size(); ++f)
+                if (!window[f].empty() && std::holds_alternative<ConeMap>(faces[f].Map()))
+                    coneSeam[f] = faces[f].PointAt(MidPointOf(window[f].front().first));
+            const auto isOnCone = [&](uint32_t f) { return coneSeam[base[f]].has_value(); };
             std::vector<std::optional<Affine2>> motion(faces.size());
+            // how far a cone's face is moved about the axis from where its own map reads it to where its group's first does
+            std::vector<double> turned(faces.size(), 0.0);
+            const auto angleOn = [&](uint32_t f, uint32_t e) {
+                const ConeMap *cone = std::get_if<ConeMap>(&faces[f].Map());
+                return cone ? cone->AngleAboutAxis(MidPointOf(PictureOfEdge(faces[f], e))) : 0.0;
+            };
+            // a joined face's map: a cone's window about the middle of what it holds where that reaches out of the first face's. The tip
+            // is at no angle: what its last digits say there reaches anywhere
+            const auto mapOf = [&](uint32_t r, const auto &isHeld) {
+                SurfaceMap map = faces[r].Map();
+                ConeMap *cone = std::get_if<ConeMap>(&map);
+                if (!cone)
+                    return map;
+                double lo = std::numeric_limits<double>::infinity(), hi = -lo;
+                for (uint32_t f = 0; f < (uint32_t)faces.size(); ++f) {
+                    if (!isHeld(f))
+                        continue;
+                    for (const Edge &e : faces[f].Domain().Edges().Edges())
+                        for (const Vertex &p : {StartOf(e), MidPointOf(e)}) {
+                            if (Norm(p) <= ssi::fitTolerance)
+                                continue;
+                            const double at = std::get<ConeMap>(faces[f].Map()).AngleAboutAxis(p) + turned[f] - turned[r];
+                            lo = std::min(lo, at);
+                            hi = std::max(hi, at);
+                        }
+                }
+                const double half = std::numbers::pi + ssi::PointRounding(std::numbers::pi);
+                if (lo < cone->windowMiddle - half || hi > cone->windowMiddle + half)
+                    cone->windowMiddle = 0.5 * (lo + hi);
+                return map;
+            };
             for (uint32_t f = 0; f < (uint32_t)faces.size(); ++f)
                 if (base[f] != f && isOnCone(f)) {
                     motion[f] = TurnBetween(faces[f], faces[base[f]]);
@@ -883,10 +1087,24 @@ namespace planex2d {
                             if (!step)
                                 return s;
                             motion[g] = *motion[f] * *step;
+                            turned[g] = turned[f] + angleOn(f, e) - angleOn(g, e);
                             todo.push_back(g);
                         }
                 }
             }
+            const auto isTurnApart = [&](uint32_t e) {
+                const std::vector<uint32_t> &held = s.Edges()[e].faces;
+                const auto middleOf = [&](uint32_t f) { return (*motion[f])(MidPointOf(PictureOfEdge(faces[f], e))); };
+                return base[held[0]] == base[held[1]] && IsTurnApart(faces[base[held[0]]].Map(), middleOf(held[0]), middleOf(held[1]));
+            };
+            for (const uint32_t e : shared)
+                if (const uint32_t r = base[s.Edges()[e].faces[0]]; !coneSeam[r] && isTurnApart(e))
+                    if (const ConeMap *cone = std::get_if<ConeMap>(&faces[r].Map())) {
+                        coneSeam[r] = cone->OnSeam();
+                        for (uint32_t f = 0; f < (uint32_t)faces.size(); ++f)
+                            if (base[f] == r && f != r && !(motion[f] = TurnBetween(faces[f], faces[r])))
+                                return s;
+                    }
             for (uint32_t f = 0; f < (uint32_t)faces.size(); ++f)
                 if (const std::vector<HeldSeam> &held = window[base[f]]; base[f] != f && !held.empty() && !isOnCone(f)) {
                     const std::optional<Vertex> inner = faces[f].Domain().Edges().InteriorPoint();
@@ -898,14 +1116,13 @@ namespace planex2d {
             std::vector<FaceCurve> carriers;
             for (uint32_t f = 0; f < (uint32_t)faces.size(); ++f)
                 if (base[f] != f && isOnCone(f)) {
-                    const Vector3 onSeam = faces[base[f]].PointAt(MidPointOf(window[base[f]].front().first));
-                    if (const std::optional<Edge> carrier = RayAcross(faces[f], onSeam))
-                        carriers.push_back({f, *carrier, FaceCurve::Kind::Drawn});
+                    if (const std::optional<Edge> carrier = RayAcross(faces[f], *coneSeam[base[f]]))
+                        AddStretches(faces[f], f, *carrier, carriers);
                 } else if (base[f] != f) {
                     for (const HeldSeam &seam : window[base[f]])
                         for (const Edge &picture : {seam.first, seam.second})
                             if (const std::optional<Edge> carrier = CarrierAcross(faces[f], motion[f]->Inverse(), picture))
-                                carriers.push_back({f, *carrier, FaceCurve::Kind::Drawn});
+                                AddStretches(faces[f], f, *carrier, carriers);
                 }
             if (!carriers.empty()) {
                 if (isSplit)
@@ -918,8 +1135,7 @@ namespace planex2d {
             }
             for (const uint32_t e : shared)
                 if (const std::vector<uint32_t> &held = s.Edges()[e].faces; base[held[0]] == base[held[1]])
-                    isInside[e] = !IsTurnApart(faces[base[held[0]]].Map(), (*motion[held[0]])(MidPointOf(PictureOfEdge(faces[held[0]], e))),
-                                               (*motion[held[1]])(MidPointOf(PictureOfEdge(faces[held[1]], e))));
+                    isInside[e] = !isTurnApart(e);
             // one face from the faces that meet in an edge taken out, in the base's (u, v) where it is one of them: a face
             // that touches its group's others across a seam only stays a face of its own
             std::iota(root.begin(), root.end(), 0u);
@@ -978,7 +1194,8 @@ namespace planex2d {
                     }
                 // a face's pictures meet bitwise; the moved ones round off the first's by a turn's rotation, beyond the
                 // snap where the motion was found from the pictures: an end then takes its vertex's first picture, the
-                // copy of it nearest where a seam repeats it. At a pole every u is the vertex: an end its face's pole line meets
+                // copy of it nearest where a seam repeats it, that copy the first picture moved by whole turns to the bit: the face
+                // is a turn wide and no more. At a pole every u is the vertex: an end its face's pole line meets
                 // keeps its own
                 if (isJoined) {
                     SnapEndpoints(w, w.Tol(), [](size_t) { return true; });
@@ -997,13 +1214,16 @@ namespace planex2d {
                                     continue;
                                 std::vector<Vertex> &known = at[(*ends[i])[isEnd]];
                                 const auto same = std::find_if(known.begin(), known.end(), [&](const Vertex &c) { return NearestCopy(faces[r].Map(), c, p) == c; });
+                                const Vertex copy = same != known.end() ? *same : known.empty() ? p : NearestCopy(faces[r].Map(), known.front(), p);
+                                const Vertex q = same != known.end() || Norm(copy - p) <= 2.0 * ssi::fitTolerance ? copy : p;
                                 if (same == known.end())
-                                    known.push_back(p);
-                                else if (!(*same == p))
-                                    Wire::MoveEnd(w[i], isEnd, *same);
+                                    known.push_back(q);
+                                if (!(q == p))
+                                    Wire::MoveEnd(w[i], isEnd, q);
                             }
                 }
-                out.SetFaceProps(out.AddFace(Face3d(faces[r].Map(), Face(std::move(w)))), props);
+                const SurfaceMap map = coneSeam[base[r]] ? faces[r].Map() : mapOf(r, [&](uint32_t f) { return leadOf(f) == r; });
+                out.SetFaceProps(out.AddFace(Face3d(map, Face(std::move(w)))), props);
                 out.SetFaceTolerance(faceId[r], tolerance);
             }
             // a joined face keeps its first face's map, and so that face's flag
@@ -1014,6 +1234,8 @@ namespace planex2d {
                         kept.faces.push_back({faceId[o.face], o.isReversed});
                 out.AddShell(std::move(kept));
             }
+            for (const Solid3d &solid : s.Solids())
+                out.AddSolid(solid);
             sources = std::move(joined);
             group = std::move(joinedGroup);
             return out;
@@ -1024,7 +1246,20 @@ namespace planex2d {
             return Merged(s, sources, group);
         }
 
-        // a joined edge takes its edges' properties merged, in their order
+        // a seam piece's picture on the side of the line own runs along
+        const Edge &PictureOnSide(const Face3d &f, uint32_t edge, const Edge &own) {
+            const Vertex along = EndOf(own) - StartOf(own);
+            const Edge *best = nullptr;
+            for (const Edge &e : f.Domain().Edges().Edges())
+                if (const Properties &q = PropsOf(e); q && q->edge3d == edge)
+                    if (!best || std::abs(Cross(along, StartOf(e) - StartOf(own))) < std::abs(Cross(along, StartOf(*best) - StartOf(own))))
+                        best = &e;
+            return *best;
+        }
+
+        // a joined edge takes its edges' properties merged, in their order. Two edges between two surfaces that cross at their
+        // vertex are one curve: one cut runs through a point where the normals are not parallel (a cone's tip has none). Where a file stored one of
+        // them within a tolerance their course decides alone. A seam's pieces join side by side
         Shape3d EdgesJoined(const Shape3d &s) {
             static Timer timing("planex brep boolean join edges");
             Region timed(timing);
@@ -1054,6 +1289,28 @@ namespace planex2d {
                     e = root[e] = root[root[e]];
                 return e;
             };
+            // the two pieces of a seam meeting at v, once on each of its sides, and nothing else there. A seam cut in two has two such
+            // vertices, and one may be the corner where a torus's other seam ends
+            const auto isOneSeam = [&](uint32_t f, uint32_t v) {
+                const std::vector<Edge> &pictures = s.Faces()[f].Domain().Edges().Edges();
+                std::array<std::vector<const Line *>, 2> sides;
+                for (const Edge &e : pictures)
+                    for (size_t k = 0; k < 2; ++k)
+                        if (const Properties &q = PropsOf(e); q && q->edge3d == at[v][k] && std::holds_alternative<Line>(e))
+                            sides[k].push_back(&std::get<Line>(e));
+                if (sides[0].size() != 2 || sides[1].size() != 2)
+                    return false;
+                const auto endAt = [&](size_t k, const Line *p) { return (v == edges[at[v][k]].start) == s.RunsAlong(f, *p) ? p->Start() : p->End(); };
+                size_t joined = 0;
+                for (const Line *p : sides[0])
+                    for (const Line *q : sides[1]) {
+                        const Vertex m = endAt(0, p), dp = p->End() - p->Start(), dq = q->End() - q->Start();
+                        const double tol = Tol(NormInf(m));
+                        if (m.IsClose(endAt(1, q), tol) && std::abs(Cross(dp, dq)) <= tol * (Norm(dp) + Norm(dq)))
+                            joined += (size_t)(std::count_if(pictures.begin(), pictures.end(), [&](const Edge &x) { return StartOf(x).IsClose(m, tol) || EndOf(x).IsClose(m, tol); }) == 2);
+                    }
+                return joined == 2;
+            };
             std::vector<bool> isGone(s.Vertices().size(), false);
             for (uint32_t v = 0; v < (uint32_t)at.size(); ++v) {
                 if (at[v].size() != 2)
@@ -1062,12 +1319,32 @@ namespace planex2d {
                 std::vector<uint32_t> fa = a.faces, fb = b.faces;
                 std::sort(fa.begin(), fa.end());
                 std::sort(fb.begin(), fb.end());
+                if (fa.size() == 1 && fa == fb && isOneSeam(fa[0], v)) {
+                    isGone[v] = true;
+                    const uint32_t x = find(at[v][0]), y = find(at[v][1]);
+                    root[std::max(x, y)] = std::min(x, y);
+                    continue;
+                }
                 if (fa.size() != 2 || fa != fb || fa[0] == fa[1])
                     continue;
                 const Vector3 da = point(a.end) - point(a.start), db = point(b.end) - point(b.start);
                 const bool isOneLine = std::holds_alternative<Line3d>(a.curve) && std::holds_alternative<Line3d>(b.curve) &&
                                        Norm(Cross(da, db)) <= Tol(Norm(point(v))) * (Norm(da) + Norm(db));
-                if (!isOneLine && !isOneCircle(a, b))
+                const auto normalAt = [&](uint32_t f) {
+                    const Edge &p = pictureOf(f, at[v][0]);
+                    return Normalized(s.Faces()[f].NormalAt((v == a.start) == s.RunsAlong(f, p) ? StartOf(p) : EndOf(p)));
+                };
+                const bool isStored = a.tolerance > 0.0 || b.tolerance > 0.0 || s.Vertices()[v].tolerance > 0.0;
+                // no normal there: a plane through a cone's tip cuts two rulings
+                const auto isTip = [&](uint32_t f) {
+                    const ConeMap *cone = std::get_if<ConeMap>(&s.Faces()[f].Map());
+                    return cone && Norm(point(v) - cone->frame.Origin()) <= ssi::PointRounding(Norm(point(v)));
+                };
+                const auto isOneCut = [&] {
+                    return !isStored && a.curve.index() == b.curve.index() && !isTip(fa[0]) && !isTip(fa[1]) &&
+                           Norm(Cross(normalAt(fa[0]), normalAt(fa[1]))) > curveAngular;
+                };
+                if (!isOneLine && !isOneCircle(a, b) && !isOneCut())
                     continue;
                 const auto isDrawn = [&](uint32_t f) {
                     const Edge &p = pictureOf(f, at[v][0]), &q = pictureOf(f, at[v][1]);
@@ -1116,23 +1393,31 @@ namespace planex2d {
                         chains[r] = {first, last, start, end};
                     }
                 }
+            // each chain's longest edge: a short arc's centre is known far worse than its points
+            std::map<uint32_t, uint32_t> longest;
+            for (uint32_t e = 0; e < (uint32_t)edges.size(); ++e)
+                if (const uint32_t r = find(e); chains.count(r))
+                    if (const auto [at, isNew] = longest.emplace(r, e); !isNew && edges[e].Length() > edges[at->second].Length())
+                        at->second = e;
             // from the chain's start to its end
-            const auto joined = [&](uint32_t f, uint32_t r) -> Edge {
+            // own: the root's picture, on a seam the one of the side to join
+            const auto joined = [&](uint32_t f, uint32_t r, const Edge &own) -> Edge {
                 const Chain &c = chains.at(r);
                 const auto uvAt = [&](uint32_t e, uint32_t v) {
-                    const Edge &p = pictureOf(f, e);
+                    const Edge &p = edges[e].faces.size() == 1 ? PictureOnSide(s.Faces()[f], e, own) : pictureOf(f, e);
                     return (v == edges[e].start) == s.RunsAlong(f, p) ? StartOf(p) : EndOf(p);
                 };
-                const Edge &own = pictureOf(f, r);
                 const bool isAlong = s.RunsAlong(f, own);
                 const Vertex from = uvAt(c.first, c.start), to = uvAt(c.last, c.end);
                 return std::visit([&](const auto &x) -> Edge {
                     if constexpr (std::is_same_v<std::decay_t<decltype(x)>, Arc>) {
                         // closed where its two ends are one point of this face's own (u, v): on a cone a circle about
                         // the axis runs between the seam's two copies
+                        const Arc *whole = std::get_if<Arc>(&pictureOf(f, longest.at(r)));
+                        const Vertex centre = whole ? whole->Center() : x.Center();
                         if (from.IsClose(to, Tol(NormInf(from) + NormInf(to))))
-                            return Circle(x.Center(), from, x.CCW() == isAlong);
-                        return Arc(from, to, x.Center(), x.CCW() == isAlong);
+                            return Circle(centre, from, x.CCW() == isAlong);
+                        return Arc(from, to, centre, x.CCW() == isAlong);
                     } else
                         return Line(from, to);
                 }, own);
@@ -1167,10 +1452,11 @@ namespace planex2d {
                 }
                 const Chain &c = it->second;
                 const std::vector<uint32_t> &held = edges[e].faces;
-                const uint32_t creator =
-                    std::pair{CreatorRank(s.Faces()[held[0]].Map()), held[0]} < std::pair{CreatorRank(s.Faces()[held[1]].Map()), held[1]} ? held[0] : held[1];
+                const uint32_t creator = *std::min_element(held.begin(), held.end(), [&](uint32_t f, uint32_t g) {
+                    return std::pair{CreatorRank(s.Faces()[f].Map()), f} < std::pair{CreatorRank(s.Faces()[g].Map()), g};
+                });
                 const Curve3d curve =
-                    std::visit([&](const auto &x) -> Curve3d { return Mapped<std::decay_t<decltype(x)>>{s.Faces()[creator].Map(), x}; }, joined(creator, e));
+                    std::visit([&](const auto &x) -> Curve3d { return Mapped<std::decay_t<decltype(x)>>{s.Faces()[creator].Map(), x}; }, joined(creator, e, pictureOf(creator, e)));
                 edgeId[e] = out.Add(Edge3d{curve, vertex(c.start), vertex(c.end), {}, props[e], tolerance[e]});
             }
             for (uint32_t f = 0; f < (uint32_t)s.Faces().size(); ++f) {
@@ -1184,10 +1470,11 @@ namespace planex2d {
                         w.Add(q && q->edge3d ? Linked(e, edgeId[*q->edge3d]) : e);
                         continue;
                     }
-                    if (!drawn.insert(it->first).second)
+                    const bool isSeam = edges[it->first].faces.size() == 1;
+                    if (isSeam ? *q->edge3d != it->first : !drawn.insert(it->first).second)
                         continue;
-                    const Edge &own = pictureOf(f, it->first);
-                    Edge picture = s.RunsAlong(f, own) ? joined(f, it->first) : ReversedOf(joined(f, it->first));
+                    const Edge &own = isSeam ? e : pictureOf(f, it->first);
+                    Edge picture = s.RunsAlong(f, own) ? joined(f, it->first, own) : ReversedOf(joined(f, it->first, own));
                     SetProps(picture, PropsOf(own));
                     w.Add(Linked(picture, edgeId[it->first]));
                 }
@@ -1196,10 +1483,86 @@ namespace planex2d {
             }
             for (const Shell3d &shell : s.Shells())
                 out.AddShell(shell);
+            for (const Solid3d &solid : s.Solids())
+                out.AddSolid(solid);
             return out;
         }
 
-        // bend: where two faces leave the edge along one direction, which turns ahead about it: the face's normal curvature
+        // an edge, or two copies of one, that a face holds on both its sides in one place of its (u, v) bounds nothing there: its
+        // pictures go from the face, the copies are one edge between the faces left at it. None where no face holds one
+        std::optional<Shape3d> SlitsDropped(const Shape3d &s) {
+            static Timer timing("planex brep boolean slits dropped");
+            Region timed(timing);
+            DisjointSets edgeOf(s.Edges().size()), vertexOf(s.Vertices().size());
+            std::vector<std::vector<bool>> isGone(s.Faces().size());
+            bool isAny = false;
+            const auto linkOf = [](const Edge &e) -> std::optional<uint32_t> {
+                const Properties &q = PropsOf(e);
+                return q ? q->edge3d : std::nullopt;
+            };
+            const auto isOnOneCourse = [](const Edge &p, const Edge &q, double tol) {
+                const bool isAlong = StartOf(p).IsClose(StartOf(q), tol) && EndOf(p).IsClose(EndOf(q), tol);
+                const bool isAgainst = StartOf(p).IsClose(EndOf(q), tol) && EndOf(p).IsClose(StartOf(q), tol);
+                return (isAlong || isAgainst) && PointAtFraction(p, 0.5).IsClose(PointAtFraction(q, 0.5), tol);
+            };
+            const auto joinCopies = [&](uint32_t e, uint32_t f) {
+                const Edge3d &a = s.Edges()[e], &b = s.Edges()[f];
+                const auto off = [&](uint32_t v) { return Norm(s.Vertices()[a.start].point - s.Vertices()[v].point); };
+                const bool isTurned = off(b.end) < off(b.start);
+                edgeOf.Join(e, f);
+                vertexOf.Join(a.start, isTurned ? b.end : b.start);
+                vertexOf.Join(a.end, isTurned ? b.start : b.end);
+            };
+            for (uint32_t f = 0; f < (uint32_t)s.Faces().size(); ++f) {
+                const Wire &domain = s.Faces()[f].Domain().Edges();
+                const std::vector<Edge> &pictures = domain.Edges();
+                const double tol = domain.Tol();
+                isGone[f].assign(pictures.size(), false);
+                for (size_t i = 0; i < pictures.size(); ++i)
+                    for (size_t j = i + 1; j < pictures.size() && !isGone[f][i] && linkOf(pictures[i]); ++j)
+                        if (!isGone[f][j] && linkOf(pictures[j]) && isOnOneCourse(pictures[i], pictures[j], tol)) {
+                            isGone[f][i] = isGone[f][j] = isAny = true;
+                            joinCopies(*linkOf(pictures[i]), *linkOf(pictures[j]));
+                        }
+            }
+            if (!isAny)
+                return std::nullopt;
+            Shape3d out;
+            std::vector<std::optional<uint32_t>> vertexId(s.Vertices().size()), edgeId(s.Edges().size());
+            const auto vertex = [&](uint32_t v) {
+                std::optional<uint32_t> &id = vertexId[v = (uint32_t)vertexOf.Find(v)];
+                if (!id) {
+                    id = out.AddVertex(s.Vertices()[v].point);
+                    out.SetVertexProps(*id, s.Vertices()[v].props);
+                    out.SetVertexTolerance(*id, s.Vertices()[v].tolerance);
+                }
+                return *id;
+            };
+            const auto edge = [&](uint32_t e) {
+                std::optional<uint32_t> &id = edgeId[e = (uint32_t)edgeOf.Find(e)];
+                if (const Edge3d &x = s.Edges()[e]; !id)
+                    id = out.Add(Edge3d{x.curve, vertex(x.start), vertex(x.end), {}, x.props, x.tolerance});
+                return *id;
+            };
+            for (uint32_t f = 0; f < (uint32_t)s.Faces().size(); ++f) {
+                const Face3d &face = s.Faces()[f];
+                const std::vector<Edge> &pictures = face.Domain().Edges().Edges();
+                Wire w;
+                for (size_t k = 0; k < pictures.size(); ++k)
+                    if (!isGone[f][k])
+                        w.Add(linkOf(pictures[k]) ? Linked(pictures[k], edge(*linkOf(pictures[k]))) : pictures[k]);
+                out.SetFaceTolerance(out.AddFace(Face3d(face.Map(), Face(std::move(w)))), face.Tolerance());
+                out.SetFaceProps(f, face.Domain().Props());
+            }
+            for (const Shell3d &shell : s.Shells())
+                out.AddShell(shell);
+            for (const Solid3d &solid : s.Solids())
+                out.AddSolid(solid);
+            return out;
+        }
+
+        // angle: about the edge, turned by the bend over the fit tolerance; bend: where two faces leave the edge along one
+        // direction, which turns ahead about it: the face's normal curvature
         // in its direction into itself, times the side its normal lies to
         struct MaterialUse {
             uint32_t face;
@@ -1209,48 +1572,55 @@ namespace planex2d {
             double bend = 0.0;
         };
 
-        // at an edge more than two of the faces use (their flags facing out of the material), each use paired with the
+        // at an edge of more than two uses by the faces (their flags facing out of the material), each use paired with the
         // neighbour, about the edge, on the side its material lies (its direction into its face, left of its picture as
         // the face's loop runs, sorted by angle; the material against its outward normal); per edge, none where two or fewer
         std::vector<std::vector<std::array<MaterialUse, 2>>> MaterialPairs(const Shape3d &s, const std::vector<OrientedFace> &held, const std::string &call) {
             std::vector<std::optional<bool>> isReversed(s.Faces().size());
             for (const OrientedFace &o : held)
                 isReversed[o.face] = o.isReversed;
+            std::vector<std::vector<std::pair<uint32_t, size_t>>> usesOf(s.Edges().size());
+            std::vector<std::vector<char>> isAgainst(s.Faces().size());
+            for (uint32_t f = 0; f < (uint32_t)s.Faces().size(); ++f) {
+                if (!isReversed[f])
+                    continue;
+                const std::vector<Edge> &pictures = s.Faces()[f].Domain().Edges().Edges();
+                for (size_t k = 0; k < pictures.size(); ++k)
+                    if (const Properties &q = PropsOf(pictures[k]); q && q->edge3d)
+                        usesOf[*q->edge3d].emplace_back(f, k);
+            }
             std::vector<std::vector<std::array<MaterialUse, 2>>> pairsOf(s.Edges().size());
             for (uint32_t e = 0; e < (uint32_t)s.Edges().size(); ++e) {
-                std::vector<uint32_t> faces;
-                for (const uint32_t f : s.Edges()[e].faces)
-                    if (isReversed[f])
-                        faces.push_back(f);
-                if (faces.size() <= 2)
+                if (usesOf[e].size() <= 2)
                     continue;
                 std::vector<MaterialUse> uses;
                 std::optional<Vector3> axis;
-                for (uint32_t f = 0; f < (uint32_t)s.Faces().size(); ++f) {
-                    if (std::find(faces.begin(), faces.end(), f) == faces.end())
-                        continue;
+                for (const auto &[f, k] : usesOf[e]) {
                     const Wire &domain = s.Faces()[f].Domain().Edges();
-                    const std::vector<Edge> &pictures = domain.Edges();
-                    const std::vector<char> isAgainst = domain.FaceOrientation();
-                    for (size_t k = 0; k < pictures.size(); ++k)
-                        if (const Properties &q = PropsOf(pictures[k]); q && q->edge3d == e) {
-                            const Vertex uv = PointAtFraction(pictures[k], 0.5), t = TangentAtFraction(pictures[k], 0.5) * (isAgainst[k] ? -1.0 : 1.0);
-                            const SurfacePartials d = Partials(s.Faces()[f].Map(), uv);
-                            if (!axis)
-                                axis = Normalized(d.u * t.x + d.v * t.y);
-                            const Vector3 along = d.u * -t.y + d.v * t.x, second = d.uu * (t.y * t.y) - d.uv * (2.0 * t.x * t.y) + d.vv * (t.x * t.x);
-                            const Vector3 into = Normalized(along - *axis * Dot(along, *axis)), normal = Normal(s.Faces()[f].Map(), uv);
-                            uses.push_back({f, k, 0.0, into, normal * (*isReversed[f] ? -1.0 : 1.0),
-                                            Dot(second, normal) / Dot(along, along) * Dot(normal, Cross(*axis, into))});
-                        }
+                    if (isAgainst[f].empty())
+                        isAgainst[f] = domain.FaceOrientation();
+                    const Edge &picture = domain.Edges()[k];
+                    const Vertex uv = PointAtFraction(picture, 0.5), t = TangentAtFraction(picture, 0.5) * (isAgainst[f][k] ? -1.0 : 1.0);
+                    const SurfacePartials d = Partials(s.Faces()[f].Map(), uv);
+                    if (!axis)
+                        axis = Normalized(d.u * t.x + d.v * t.y);
+                    const Vector3 along = d.u * -t.y + d.v * t.x, second = d.uu * (t.y * t.y) - d.uv * (2.0 * t.x * t.y) + d.vv * (t.x * t.x);
+                    const Vector3 into = Normalized(along - *axis * Dot(along, *axis)), normal = Normal(s.Faces()[f].Map(), uv);
+                    uses.push_back({f, k, 0.0, into, normal * (*isReversed[f] ? -1.0 : 1.0), Dot(second, normal) / Dot(along, along) * Dot(normal, Cross(*axis, into))});
                 }
                 const Vector3 x = uses.front().direction, y = Cross(*axis, x);
-                for (MaterialUse &u : uses)
-                    u.angle = std::atan2(Dot(u.direction, y), Dot(u.direction, x));
-                // one direction: angles equal within rounding
-                std::sort(uses.begin(), uses.end(), [](const MaterialUse &a, const MaterialUse &b) {
-                    return std::abs(a.angle - b.angle) <= ssi::PointRounding(0.0) ? a.bend < b.bend : a.angle < b.angle;
-                });
+                // the edge lies within the fit of where its faces meet, which turns two that touch there by the fit times what
+                // their bends differ by: directions no further apart lie as they bend. The direction opposite the first
+                // use's one place, not both ends of the turn
+                double largest = 0.0;
+                for (const MaterialUse &u : uses)
+                    largest = std::max(largest, std::abs(u.bend));
+                for (MaterialUse &u : uses) {
+                    u.angle = std::atan2(Dot(u.direction, y), Dot(u.direction, x)) + u.bend * ssi::fitTolerance;
+                    if (u.angle <= 2.0 * largest * ssi::fitTolerance + ssi::PointRounding(0.0) - std::numbers::pi)
+                        u.angle += 2.0 * std::numbers::pi;
+                }
+                std::ranges::sort(uses, {}, &MaterialUse::angle);
                 const size_t m = uses.size();
                 std::vector<size_t> partner(m);
                 for (size_t k = 0; k < m; ++k)
@@ -1266,107 +1636,315 @@ namespace planex2d {
             return pairsOf;
         }
 
-        // solids that meet only along an edge or at a point are two solids sharing nothing. At an edge
-        // of more than two uses the uses paired by their material (`MaterialPairs`); a pair of two faces keeps a copy of the
-        // edge, and so does a seam (one face's two sides a period apart); one face's two sides lying on each other are a
-        // slit that separates nothing and goes; a vertex the parts share is copied for each
-        Shape3d Separated(const Shape3d &s, const std::string &call) {
-            std::vector<OrientedFace> all;
-            for (uint32_t f = 0; f < (uint32_t)s.Faces().size(); ++f)
-                all.push_back({f, false});
-            for (const Shell3d &shell : s.Shells())
-                for (const OrientedFace &o : shell.faces)
-                    all[o.face].isReversed = o.isReversed;
-            // (edge, face, picture) to the pair's own copy of the edge, none for a slit's picture
-            std::map<std::tuple<uint32_t, uint32_t, size_t>, std::optional<size_t>> paired;
-            const std::vector<std::vector<std::array<MaterialUse, 2>>> pairsOf = MaterialPairs(s, all, call);
-            DisjointSets part(s.Faces().size());
-            for (uint32_t e = 0; e < (uint32_t)s.Edges().size(); ++e) {
-                const std::vector<uint32_t> &faces = s.Edges()[e].faces;
-                if (faces.size() <= 2)
-                    for (size_t k = 1; k < faces.size(); ++k)
-                        part.Join(faces[0], faces[k]);
-                for (const std::array<MaterialUse, 2> &pair : pairsOf[e])
-                    part.Join(pair[0].face, pair[1].face);
-            }
-            const auto component = [&](uint32_t f) { return part.Find(f); };
-            std::vector<size_t> owner(s.Vertices().size(), (size_t)-1);
-            bool isShared = std::any_of(pairsOf.begin(), pairsOf.end(), [](const auto &p) { return !p.empty(); });
-            for (uint32_t e = 0; e < (uint32_t)s.Edges().size() && !isShared; ++e)
-                for (const uint32_t f : s.Edges()[e].faces)
-                    for (const uint32_t v : {s.Edges()[e].start, s.Edges()[e].end}) {
-                        if (owner[v] == (size_t)-1)
-                            owner[v] = component(f);
-                        isShared = isShared || owner[v] != component(f);
-                    }
-            if (!isShared)
-                return s;
-            Shape3d out;
-            std::map<std::pair<uint32_t, size_t>, uint32_t> vertexCopy;
-            const auto vertex = [&](uint32_t v, size_t at) {
-                const auto [it, isNew] = vertexCopy.try_emplace({v, at}, 0);
-                if (isNew) {
-                    it->second = out.AddVertex(s.Vertices()[v].point);
-                    out.SetVertexProps(it->second, s.Vertices()[v].props);
-                    out.SetVertexTolerance(it->second, s.Vertices()[v].tolerance);
+    }
+
+    Shape3d Separated(const Shape3d &s, const std::string &call) {
+        std::vector<OrientedFace> all;
+        for (uint32_t f = 0; f < (uint32_t)s.Faces().size(); ++f)
+            all.push_back({f, false});
+        for (const Shell3d &shell : s.Shells())
+            for (const OrientedFace &o : shell.faces)
+                all[o.face].isReversed = o.isReversed;
+        // (edge, face, picture) to the pair's own copy of the edge, none for a slit's picture
+        std::map<std::tuple<uint32_t, uint32_t, size_t>, std::optional<size_t>> paired;
+        const std::vector<std::vector<std::array<MaterialUse, 2>>> pairsOf = MaterialPairs(s, all, call);
+        DisjointSets part(s.Faces().size());
+        for (uint32_t e = 0; e < (uint32_t)s.Edges().size(); ++e) {
+            const std::vector<uint32_t> &faces = s.Edges()[e].faces;
+            if (pairsOf[e].empty())
+                for (size_t k = 1; k < faces.size(); ++k)
+                    part.Join(faces[0], faces[k]);
+            for (const std::array<MaterialUse, 2> &pair : pairsOf[e])
+                part.Join(pair[0].face, pair[1].face);
+        }
+        const auto component = [&](uint32_t f) { return part.Find(f); };
+        std::vector<size_t> owner(s.Vertices().size(), (size_t)-1);
+        bool isShared = std::any_of(pairsOf.begin(), pairsOf.end(), [](const auto &p) { return !p.empty(); });
+        for (uint32_t e = 0; e < (uint32_t)s.Edges().size() && !isShared; ++e)
+            for (const uint32_t f : s.Edges()[e].faces)
+                for (const uint32_t v : {s.Edges()[e].start, s.Edges()[e].end}) {
+                    if (owner[v] == (size_t)-1)
+                        owner[v] = component(f);
+                    isShared = isShared || owner[v] != component(f);
                 }
-                return it->second;
-            };
-            const auto copy = [&](uint32_t e, size_t at) {
-                const Edge3d &edge = s.Edges()[e];
-                return out.Add(Edge3d{edge.curve, vertex(edge.start, at), vertex(edge.end, at), {}, edge.props, edge.tolerance});
-            };
-            // one face's two pictures lying on each other in (u, v); a seam's lie a period apart
-            const auto isSlit = [&](const std::array<MaterialUse, 2> &pair) {
-                if (pair[0].face != pair[1].face)
-                    return false;
-                const Wire &domain = s.Faces()[pair[0].face].Domain().Edges();
-                return Norm(PointAtFraction(domain.Edges()[pair[0].picture], 0.5) - PointAtFraction(domain.Edges()[pair[1].picture], 0.5)) <= domain.Tol();
-            };
-            std::vector<std::optional<uint32_t>> edgeId(s.Edges().size());
-            for (uint32_t e = 0; e < (uint32_t)s.Edges().size(); ++e) {
-                const Edge3d &edge = s.Edges()[e];
-                if (!pairsOf[e].empty()) {
-                    for (const std::array<MaterialUse, 2> &pair : pairsOf[e]) {
-                        const std::optional<size_t> id = isSlit(pair) ? std::nullopt : std::optional<size_t>(copy(e, component(pair[0].face)));
-                        for (const MaterialUse &u : pair)
-                            paired[{e, u.face, u.picture}] = id;
-                    }
+        if (!isShared)
+            return s;
+        Shape3d out;
+        std::map<std::pair<uint32_t, size_t>, uint32_t> vertexCopy;
+        const auto vertex = [&](uint32_t v, size_t at) {
+            const auto [it, isNew] = vertexCopy.try_emplace({v, at}, 0);
+            if (isNew) {
+                it->second = out.AddVertex(s.Vertices()[v].point);
+                out.SetVertexProps(it->second, s.Vertices()[v].props);
+                out.SetVertexTolerance(it->second, s.Vertices()[v].tolerance);
+            }
+            return it->second;
+        };
+        const auto copy = [&](uint32_t e, size_t at) {
+            const Edge3d &edge = s.Edges()[e];
+            return out.Add(Edge3d{edge.curve, vertex(edge.start, at), vertex(edge.end, at), {}, edge.props, edge.tolerance});
+        };
+        // one face's two pictures lying on each other in (u, v); a seam's lie a period apart
+        const auto isSlit = [&](const std::array<MaterialUse, 2> &pair) {
+            if (pair[0].face != pair[1].face)
+                return false;
+            const Wire &domain = s.Faces()[pair[0].face].Domain().Edges();
+            return Norm(PointAtFraction(domain.Edges()[pair[0].picture], 0.5) - PointAtFraction(domain.Edges()[pair[1].picture], 0.5)) <= domain.Tol();
+        };
+        std::vector<std::optional<uint32_t>> edgeId(s.Edges().size());
+        for (uint32_t e = 0; e < (uint32_t)s.Edges().size(); ++e) {
+            const Edge3d &edge = s.Edges()[e];
+            if (!pairsOf[e].empty()) {
+                for (const std::array<MaterialUse, 2> &pair : pairsOf[e]) {
+                    const std::optional<size_t> id = isSlit(pair) ? std::nullopt : std::optional<size_t>(copy(e, component(pair[0].face)));
+                    for (const MaterialUse &u : pair)
+                        paired[{e, u.face, u.picture}] = id;
+                }
+                continue;
+            }
+            edgeId[e] = copy(e, edge.faces.empty() ? (size_t)-1 : component(edge.faces[0]));
+        }
+        for (uint32_t f = 0; f < (uint32_t)s.Faces().size(); ++f) {
+            const Face3d &face = s.Faces()[f];
+            const std::vector<Edge> &pictures = face.Domain().Edges().Edges();
+            Wire w;
+            for (size_t k = 0; k < pictures.size(); ++k) {
+                const Properties &q = PropsOf(pictures[k]);
+                if (!q || !q->edge3d) {
+                    w.Add(pictures[k]);
                     continue;
                 }
-                edgeId[e] = copy(e, edge.faces.empty() ? (size_t)-1 : component(edge.faces[0]));
+                if (const auto it = paired.find({*q->edge3d, f, k}); it != paired.end()) {
+                    if (it->second)
+                        w.Add(Linked(pictures[k], (uint32_t)*it->second));
+                    continue;
+                }
+                w.Add(Linked(pictures[k], *edgeId[*q->edge3d]));
+            }
+            out.SetFaceTolerance(out.AddFace(Face3d(face.Map(), Face(std::move(w)))), face.Tolerance());
+            out.SetFaceProps(f, face.Domain().Props());
+        }
+        for (const Shell3d &shell : s.Shells())
+            out.AddShell(shell);
+        for (const Solid3d &solid : s.Solids())
+            out.AddSolid(solid);
+        return out;
+    }
+
+    namespace {
+
+        // the middle of the widest gap between places round a turn, each from 0 to 1
+        double WidestGap(std::vector<double> places) {
+            if (places.empty())
+                return 0.5;
+            std::sort(places.begin(), places.end());
+            double at = 0.5 * (places.back() + places.front() + 1.0), widest = places.front() + 1.0 - places.back();
+            for (size_t k = 0; k + 1 < places.size(); ++k)
+                if (const double gap = places[k + 1] - places[k]; gap > widest) {
+                    widest = gap;
+                    at = 0.5 * (places[k] + places[k + 1]);
+                }
+            return at - std::floor(at);
+        }
+
+        // where the edges of a shape cross a surface with an equation, from 64 steps of each
+        std::vector<Vector3> CrossingsWith(const Shape3d &s, const SurfaceMap &map) {
+            constexpr int steps = 64;
+            std::vector<Vector3> out;
+            for (const Edge3d &e : s.Edges()) {
+                const auto isAbove = [&](double t) { return ssi::ImplicitOf(map, e.PointAtFraction(t)).value > 0.0; };
+                for (int k = 0; k < steps; ++k) {
+                    double lo = (double)k / steps, hi = (double)(k + 1) / steps;
+                    const bool isLoAbove = isAbove(lo);
+                    if (isLoAbove == isAbove(hi))
+                        continue;
+                    for (int j = 0; j < 50; ++j)
+                        (isAbove(0.5 * (lo + hi)) == isLoAbove ? lo : hi) = 0.5 * (lo + hi);
+                    out.push_back(e.PointAtFraction(hi));
+                }
+            }
+            return out;
+        }
+
+        // the shape with some of its faces, edge curves and points exchanged, everything else and every index as it was
+        Shape3d Exchanged(const Shape3d &s, const std::map<uint32_t, Face3d> &faces, const std::map<uint32_t, Curve3d> &curves, const std::map<uint32_t, Vector3> &points) {
+            Shape3d out;
+            for (uint32_t v = 0; v < (uint32_t)s.Vertices().size(); ++v) {
+                const auto at = points.find(v);
+                out.AddVertex(at == points.end() ? s.Vertices()[v].point : at->second);
+                out.SetVertexProps(v, s.Vertices()[v].props);
+                out.SetVertexTolerance(v, s.Vertices()[v].tolerance);
+            }
+            for (uint32_t k = 0; k < (uint32_t)s.Edges().size(); ++k) {
+                Edge3d e = s.Edges()[k];
+                e.faces.clear();
+                if (const auto curve = curves.find(k); curve != curves.end())
+                    e.curve = curve->second;
+                out.Add(std::move(e));
             }
             for (uint32_t f = 0; f < (uint32_t)s.Faces().size(); ++f) {
-                const Face3d &face = s.Faces()[f];
-                const std::vector<Edge> &pictures = face.Domain().Edges().Edges();
-                Wire w;
-                for (size_t k = 0; k < pictures.size(); ++k) {
-                    const Properties &q = PropsOf(pictures[k]);
-                    if (!q || !q->edge3d) {
-                        w.Add(pictures[k]);
-                        continue;
-                    }
-                    if (const auto it = paired.find({*q->edge3d, f, k}); it != paired.end()) {
-                        if (it->second)
-                            w.Add(Linked(pictures[k], (uint32_t)*it->second));
-                        continue;
-                    }
-                    w.Add(Linked(pictures[k], *edgeId[*q->edge3d]));
-                }
-                out.SetFaceTolerance(out.AddFace(Face3d(face.Map(), Face(std::move(w)))), face.Tolerance());
-                out.SetFaceProps(f, face.Domain().Props());
+                const auto face = faces.find(f);
+                out.AddFace(face == faces.end() ? s.Faces()[f] : face->second);
             }
             for (const Shell3d &shell : s.Shells())
                 out.AddShell(shell);
+            for (const Solid3d &solid : s.Solids())
+                out.AddSolid(solid);
             return out;
+        }
+
+        // a whole ball about another axis, its pictures as they are: of the thirteen axes of a cube in its own frame the one whose
+        // poles stay farthest from the other shape's surfaces, its seam in the widest gap between that shape's edges. None for a
+        // ball with a border: its pictures would have to be fitted
+        std::optional<Shape3d> BallTurned(const Shape3d &s, uint32_t f, const Shape3d &other, const std::vector<Vector3> &avoided) {
+            const Face3d &face = s.Faces()[f];
+            const SphereMap &ball = std::get<SphereMap>(face.Map());
+            std::optional<uint32_t> seam;
+            const Edge *picture = nullptr;
+            for (const Edge &e : face.Domain().Edges().Edges())
+                if (const Properties &q = PropsOf(e); q && q->edge3d) {
+                    if (seam && *seam != *q->edge3d)
+                        return std::nullopt;
+                    seam = q->edge3d;
+                    picture = &e;
+                }
+            if (!seam)
+                return std::nullopt;
+            const Vector3 o = ball.frame.Origin();
+            std::optional<Vector3> axis;
+            double farthest = 2.0 * ssi::fitTolerance;
+            for (int i = 0; i <= 1; ++i)
+                for (int j = i == 0 ? 0 : -1; j <= 1; ++j)
+                    for (int k = i == 0 && j == 0 ? 1 : -1; k <= 1; ++k) {
+                        const Vector3 n = Normalized(ball.frame.XDirection() * i + ball.frame.YDirection() * j + ball.frame.Normal() * k);
+                        double nearest = std::numeric_limits<double>::infinity();
+                        for (const Face3d &g : other.Faces())
+                            for (const double side : {-1.0, 1.0}) {
+                                const Vector3 pole = o + n * (side * ball.radius);
+                                nearest = std::min(nearest, Norm(pole - ToXYZ(g.Map(), ToUV(g.Map(), pole))));
+                            }
+                        if (nearest > farthest) {
+                            farthest = nearest;
+                            axis = n;
+                        }
+                    }
+            if (!axis)
+                return std::nullopt;
+            SphereMap turned{AxisSystem(o, *axis, std::abs(Dot(*axis, ball.frame.XDirection())) < 0.9 ? ball.frame.XDirection() : ball.frame.YDirection()), ball.radius};
+            std::vector<double> places;
+            for (const Vector3 &p : CrossingsWith(other, face.Map()))
+                places.push_back(turned.ToUV(p).x / (2.0 * std::numbers::pi * ball.radius));
+            for (const Vector3 &p : avoided)
+                places.push_back(turned.ToUV(p).x / (2.0 * std::numbers::pi * ball.radius));
+            turned.frame = AxisSystem(o, *axis, turned.frame.InPlaneDirection(2.0 * std::numbers::pi * WidestGap(places)));
+            Face3d made(turned, face.Domain());
+            made.SetTolerance(face.Tolerance());
+            const Curve3d curve = std::visit([&](const auto &x) -> Curve3d { return Mapped<std::decay_t<decltype(x)>>{SurfaceMap(turned), x}; }, *picture);
+            const Edge3d &e = s.Edges()[*seam];
+            const bool isAlong = s.RunsAlong(f, *picture);
+            const auto pointOf = [&](const Vertex &uv) { return turned.ToXYZ(uv); };
+            return Exchanged(s, {{f, made}}, {{*seam, curve}},
+                             {{isAlong ? e.start : e.end, pointOf(StartOf(*picture))}, {isAlong ? e.end : e.start, pointOf(EndOf(*picture))}});
+        }
+
+        // a closed face's seam through at laid into the widest gap between the face's borders, the other shape's edges through its
+        // surface and the places a seam was in the way at before (avoided): the new ruling imprinted, the piece between the old seam and it moved on by a turn, the pieces one
+        // face again across the old seam: shifts (about a cone's tip turns) of the pictures alone, nothing fitted
+        std::optional<Shape3d> SeamLaid(const Shape3d &s, uint32_t f, const Vector3 &at, const Shape3d &other, const std::vector<Vector3> &avoided) {
+            if (f >= (uint32_t)s.Faces().size())
+                return std::nullopt;
+            const Face3d &face = s.Faces()[f];
+            if (!face.InnerEdges3d().empty() || !face.InnerVertices().empty())
+                return std::nullopt;
+            if (std::holds_alternative<SphereMap>(face.Map()))
+                return BallTurned(s, f, other, avoided);
+            const ConeMap *cone = std::get_if<ConeMap>(&face.Map());
+            if (!cone && !std::holds_alternative<CylinderMap>(face.Map()) && !std::holds_alternative<TorusMap>(face.Map()))
+                return std::nullopt;
+            const std::vector<HeldSeam> held = HeldSeams(face);
+            const auto seam = std::min_element(held.begin(), held.end(), [&](const HeldSeam &x, const HeldSeam &y) { return OffCourse(face.Map(), x.first, at) < OffCourse(face.Map(), y.first, at); });
+            if (seam == held.end())
+                return std::nullopt;
+            const Vertex start = MidPointOf(seam->first), shift = seam->turn.t;
+            const auto placeOf = [&](const Vertex &uv) {
+                const double place = cone ? (cone->AngleAboutAxis(uv) - cone->AngleAboutAxis(start)) / (2.0 * std::numbers::pi) : Dot(uv - start, shift) / Dot(shift, shift);
+                return place - std::floor(place);
+            };
+            // a border round the face may be crossed anywhere but at its vertices, any other nowhere
+            std::vector<double> places{0.0};
+            const auto link = [](const Edge &e) { return PropsOf(e) ? PropsOf(e)->edge3d : std::nullopt; };
+            for (const Edge &e : face.Domain().Edges().Edges()) {
+                if (link(e) == link(seam->first))
+                    continue;
+                const Arc *arc = std::get_if<Arc>(&e);
+                const bool isRound = cone ? arc && Norm(arc->Center()) <= ssi::PointRounding(arc->Radius())
+                                          : std::holds_alternative<Line>(e) && std::abs(Cross(EndOf(e) - StartOf(e), shift)) <= ssi::PointRounding(Norm(shift)) * Norm(shift);
+                for (int k = 0; k <= 16; k += isRound ? 16 : 1)
+                    places.push_back(placeOf(ExactPointAtFraction(e, (double)k / 16.0)));
+            }
+            for (const Vector3 &p : CrossingsWith(other, face.Map()))
+                places.push_back(placeOf(face.UVOf(p)));
+            for (const Vector3 &p : avoided)
+                places.push_back(placeOf(face.UVOf(p)));
+            const double place = WidestGap(places);
+            std::optional<Edge> across;
+            if (cone) {
+                const double angle = -2.0 * std::numbers::pi * std::sin(cone->halfAngle) * place;
+                across = RayAcross(face, face.PointAt({start.x * std::cos(angle) - start.y * std::sin(angle), start.x * std::sin(angle) + start.y * std::cos(angle)}));
+            } else
+                across = CarrierAcross(face, Affine2::Translation(shift * place), seam->first);
+            std::vector<FaceCurve> cuts;
+            if (across)
+                AddStretches(face, f, *across, cuts);
+            if (cuts.empty())
+                return std::nullopt;
+            Shape3d split = s;
+            const uint32_t count = (uint32_t)s.Faces().size();
+            split.Imprint(cuts);
+            std::map<uint32_t, Face3d> moved;
+            std::vector<uint32_t> group((uint32_t)split.Faces().size(), 0);
+            for (uint32_t g = 0; g < (uint32_t)group.size(); ++g) {
+                if (g != f && g < count) {
+                    group[g] = g + 1;
+                    continue;
+                }
+                const Face3d &piece = split.Faces()[g];
+                const std::optional<Vertex> inner = piece.Domain().Edges().InteriorPoint();
+                if (!inner)
+                    return std::nullopt;
+                // a cone's window from the new seam on, for every piece: the joined face has its seam where its map's window begins
+                const bool isBefore = placeOf(*inner) < place;
+                if (!isBefore && !cone)
+                    continue;
+                Wire outline;
+                for (Edge e : piece.Domain().Edges().Edges()) {
+                    if (isBefore)
+                        std::visit([&](auto &x) {
+                            x.Rotate(Vertex{0.0, 0.0}, seam->turn.m[0], seam->turn.m[2]);
+                            x.Translate(seam->turn.t);
+                        }, e);
+                    outline.Add(std::move(e));
+                }
+                SurfaceMap map = piece.Map();
+                if (ConeMap *c = std::get_if<ConeMap>(&map))
+                    c->windowMiddle = cone->AngleAboutAxis(start) + 2.0 * std::numbers::pi * place + std::numbers::pi;
+                Face domain(outline);
+                domain.SetProps(piece.Domain().Props());
+                Face3d made(map, domain);
+                made.SetTolerance(piece.Tolerance());
+                moved.emplace(g, std::move(made));
+            }
+            const Shape3d turned = Exchanged(split, moved, {}, {});
+            FaceSources sources = turned.Sources(0);
+            Shape3d out = EdgesJoined(Merged(turned, sources, group));
+            return out.Faces().size() == count ? std::optional(std::move(out)) : std::nullopt;
         }
 
         // each piece kept on its side of the other (pieces on one surface: a's kept where keepA holds same or opposite, b's
         // where keepB does), the kept faces joined by identity and assembled into shells and solids; a solid takes the
         // properties of a's solids its faces come from, and b's unless b's faces join inside out (a subtraction's tool)
-        Shape3d Combined(const Shape3d &a, const Shape3d &b, const std::set<Side> &keepA, const std::set<Side> &keepB, bool isBInsideOut, const std::string &call) {
-            static Timer timing("planex brep boolean");
-            Region timed(timing);
+        Shape3d CombinedAsTheyAre(const Shape3d &a, const Shape3d &b, const std::set<Side> &keepA, const std::set<Side> &keepB, bool isBInsideOut, const std::string &call,
+                                  ssi::Contacts contacts) {
             a.RefuseInner(call);
             b.RefuseInner(call);
             // an operand with nothing in it (two solids apart, intersected): all of the other lies outside it
@@ -1374,7 +1952,8 @@ namespace planex2d {
             if (isEmpty(a) || isEmpty(b))
                 return !isEmpty(a) && keepA.contains(Side::Outside) ? a : !isEmpty(b) && keepB.contains(Side::Outside) ? b : Shape3d();
             Shape3d sa = a, sb = b;
-            const auto [madeA, madeB] = Imprinted(sa, sb, call);
+            std::vector<ssi::Pierce> pierces;
+            const auto [madeA, madeB] = Imprinted(sa, sb, call, contacts, nullptr, &pierces);
             const Pairs pairs = OnOneSurface(sa, sb);
             const std::vector<bool> dropA = Dropped(sa, SidedPieces(sa, madeA, sb, pairs, call), keepA);
             const std::vector<bool> dropB = Dropped(sb, SidedPieces(sb, madeB, sa, Swapped(pairs), call), keepB);
@@ -1388,6 +1967,9 @@ namespace planex2d {
             FaceSources sources;
             Shape3d built = builder.Build(nullptr, &sources);
             Shape3d merged = Merged(built, sources);
+            // the faces on both sides of a line gone may be one now, and again one face on both sides of another
+            while (const std::optional<Shape3d> open = SlitsDropped(merged))
+                merged = Merged(*open, sources);
             Shape3d out = EdgesJoined(merged);
             out = Separated(out, call);
             out.Assemble();
@@ -1396,7 +1978,30 @@ namespace planex2d {
                 RefuseOpenShell(out, call);
             RefuseDoubleCover(out, call);
             RefuseUnchecked(out, call);
+            RefuseLostPierce(out, pierces, call);
             return out;
+        }
+
+        // a seam in the way of the cut laid elsewhere and the pair begun again, as often as the two have faces at most
+        Shape3d Combined(const Shape3d &a, const Shape3d &b, const std::set<Side> &keepA, const std::set<Side> &keepB, bool isBInsideOut, const std::string &call,
+                         ssi::Contacts contacts = ssi::Contacts::leftOut) {
+            static Timer timing("planex brep boolean"), laying("planex brep boolean seam laid");
+            Region timed(timing);
+            std::optional<Shape3d> laidA, laidB;
+            // per operand's face the points at which its seams were in the way
+            std::map<std::pair<bool, uint32_t>, std::vector<Vector3>> avoided;
+            for (size_t left = a.Faces().size() + b.Faces().size();; --left)
+                try {
+                    return CombinedAsTheyAre(laidA ? *laidA : a, laidB ? *laidB : b, keepA, keepB, isBInsideOut, call, contacts);
+                } catch (const ssi::SeamInTheWay &w) {
+                    Region laid(laying);
+                    const Shape3d &own = w.isOfA ? (laidA ? *laidA : a) : (laidB ? *laidB : b), &other = w.isOfA ? (laidB ? *laidB : b) : (laidA ? *laidA : a);
+                    std::optional<Shape3d> made = left > 0 ? SeamLaid(own, w.face, w.at, other, avoided[{w.isOfA, w.face}]) : std::nullopt;
+                    if (!made)
+                        throw;
+                    avoided[{w.isOfA, w.face}].push_back(w.at);
+                    (w.isOfA ? laidA : laidB) = std::move(made);
+                }
         }
 
         // an operand is its solids' union; a shape with a face in no solid is taken as it is
@@ -1428,6 +2033,78 @@ namespace planex2d {
                 out = out ? Combined(*out, one, {Side::Outside, Side::Same}, {Side::Outside}, false, call) : std::move(one);
             }
             return *out;
+        }
+
+    }
+
+    namespace {
+
+        Vector3 PointOf(const Shape3d &s, uint32_t face) {
+            const Face3d &f = s.Faces()[face];
+            const std::optional<Vertex> uv = f.Domain().Edges().InteriorPoint();
+            return f.PointAt(uv ? *uv : StartOf(f.Domain().Edges().Edges().front()));
+        }
+
+        bool IsSheet(const Shape3d &s) { return s.Solids().empty() && !s.Faces().empty(); }
+
+        // what of a sheet lies inside a body (isInside; its faces too) or outside it, its faces on one surface one again
+        Shape3d SheetPart(const Shape3d &sheet, const Shape3d &body, bool isInside, const std::string &call) {
+            Shape3d sa = sheet, sb = body;
+            const std::array<std::vector<uint32_t>, 2> made = Imprinted(sa, sb, call);
+            const std::vector<std::pair<Shell3d, Side>> pieces = SidedPieces(sa, made[0], sb, OnOneSurface(sa, sb), call);
+            const std::set<Side> kept = isInside ? std::set{Side::Inside, Side::Same, Side::Opposite} : std::set{Side::Outside};
+            FaceSources sources = sa.Sources(0);
+            Shape3d out = EdgesJoined(Merged(Shape3dBuilder(sa, call, Dropped(sa, pieces, kept), sources).Build(nullptr, &sources), sources));
+            RefuseUnchecked(out, call);
+            return out;
+        }
+
+        // a sheet onto a body: where it lies on the body's faces they take its outline and each region is one face with the properties of
+        // both, the first part's first; the rest of the sheet stays beside the body and shares the edges they meet in
+        Shape3d SheetGlued(const Shape3d &body, const Shape3d &sheet, bool isSheetFirst) {
+            Shape3d sa = body, sb = sheet;
+            const std::array<std::vector<uint32_t>, 2> made = Imprinted(sa, sb, "Glue", ssi::Contacts::every);
+            const Pairs pairs = OnOneSurface(sa, sb);
+            const std::vector<std::pair<Shell3d, Side>> pieces = SidedPieces(sb, made[1], sa, Swapped(pairs), "Glue");
+            const auto inside = std::ranges::find(pieces, Side::Inside, &std::pair<Shell3d, Side>::second);
+            if (inside != pieces.end())
+                throw std::invalid_argument("Glue: a sheet runs inside a solid, near " + PointText(sb.Shells().empty() ? Vector3{} : PointOf(sb, inside->first.faces.front().face)) +
+                                            "; a sheet is glued onto a solid's faces");
+            for (const auto &[f, g] : pairs) {
+                const Vector3 p = PointOf(sa, f);
+                if (sb.Faces()[g].Distance(p) > ssi::fitTolerance)
+                    continue;
+                const Properties &own = sa.Faces()[f].Domain().Props(), &other = sb.Faces()[g].Domain().Props();
+                sa.SetFaceProps(f, isSheetFirst ? MergedProperties(other, own) : MergedProperties(own, other));
+            }
+            sa.ForgetCuts();
+            const std::vector<bool> isOn = Dropped(sb, pieces, {Side::Outside});
+            if (std::ranges::find(isOn, false) == isOn.end())
+                return sa;
+            const std::vector<std::map<uint32_t, bool>> outOf = MaterialFlags(sa);
+            std::vector<std::vector<OrientedFace>> groups(outOf.size() + 1);
+            for (size_t k = 0; k < outOf.size(); ++k)
+                for (const auto &[f, isReversed] : outOf[k])
+                    groups[k].push_back({f, isReversed});
+            for (uint32_t f = 0, n = (uint32_t)sa.Faces().size(); f < (uint32_t)isOn.size(); ++f)
+                if (!isOn[f])
+                    groups.back().push_back({n++, false});
+            std::vector<Properties> props;
+            for (const Solid3d &solid : sa.Solids())
+                props.push_back(solid.props);
+            sa.Disassemble();
+            sb.Disassemble();
+            Shape3dBuilder builder(sa, "Glue");
+            builder.Join(sb, isOn, false);
+            builder.JoinCopies();
+            Shape3d out = builder.Build();
+            std::vector<uint32_t> groupOf;
+            out.Assemble(groups, &groupOf);
+            for (uint32_t k = 0; k < (uint32_t)groupOf.size(); ++k)
+                if (groupOf[k] < props.size())
+                    out.SetSolidProps(k, props[groupOf[k]]);
+            RefuseUnchecked(out, "Glue");
+            return out;
         }
 
     }
@@ -1481,11 +2158,8 @@ namespace planex2d {
         Shape3d MergedWithin(const Shape3d &s, std::vector<uint32_t> &group) {
             FaceSources sources = s.Sources(0);
             Shape3d out = EdgesJoined(Merged(s, sources, group));
-            if (!s.Solids().empty()) {
-                out.Assemble();
-                out.TakeSolidProps(sources);
+            if (!s.Solids().empty())
                 RefuseOpenShell(out, "MergeFaces");
-            }
             RefuseUnchecked(out, "MergeFaces");
             return out;
         }
@@ -1559,23 +2233,31 @@ namespace planex2d {
 
     // where faces lie on one surface: the same way, a's kept; opposite (only touching), both dropped
     Shape3d Intersect(const Shape3d &a, const Shape3d &b) {
-        return Combined(United(a, "Intersect"), United(b, "Intersect"), {Side::Inside, Side::Same}, {Side::Inside}, false, "Intersect");
+        if (IsSheet(a) != IsSheet(b))
+            return IsSheet(a) ? SheetPart(a, b, true, "Intersect") : SheetPart(b, a, true, "Intersect");
+        return Combined(United(a, "Intersect"), United(b, "Intersect"), {Side::Inside, Side::Same}, {Side::Inside}, false, "Intersect", ssi::Contacts::thinShared);
     }
 
     // where faces lie on one surface: the same way, both dropped (b takes that material); opposite (touching), a's kept
     Shape3d Subtract(const Shape3d &a, const Shape3d &b) {
-        return Combined(United(a, "Subtract"), United(b, "Subtract"), {Side::Outside, Side::Opposite}, {Side::Inside}, true, "Subtract");
+        if (IsSheet(a) && !IsSheet(b))
+            return SheetPart(a, b, false, "Subtract");
+        return Combined(United(a, "Subtract"), United(b, "Subtract"), {Side::Outside, Side::Opposite}, {Side::Inside}, true, "Subtract", ssi::Contacts::thinTakenOff);
     }
 
     // the solids of each group take their own operand's solids' properties: a wall the two share is a face of both, and a
     // contact an edge or a vertex of both
     Shape3d Glue(const Shape3d &a, const Shape3d &b) {
+        if (IsSheet(a) && IsSheet(b))
+            return Sewn(a, b);
+        if (IsSheet(a) || IsSheet(b))
+            return IsSheet(a) ? SheetGlued(b, a, true) : SheetGlued(a, b, false);
         static Timer timing("planex brep glue");
         Region timed(timing);
         a.RefuseInner("Glue");
         b.RefuseInner("Glue");
         Shape3d sa = a, sb = b;
-        const auto [madeA, madeB] = Imprinted(sa, sb, "Glue", true);
+        const auto [madeA, madeB] = Imprinted(sa, sb, "Glue", ssi::Contacts::every);
         const Pairs pairs = OnOneSurface(sa, sb);
         const std::vector<std::pair<Shell3d, Side>> piecesA = SidedPieces(sa, madeA, sb, pairs, "Glue"), piecesB = SidedPieces(sb, madeB, sa, Swapped(pairs), "Glue");
         const std::vector<bool> dropA = Dropped(sa, piecesA, {Side::Outside, Side::Opposite}), isTouching = FacesOn(sa, piecesA, Side::Opposite);
@@ -1667,6 +2349,59 @@ namespace planex2d {
             return {along - axis * Dot(along, axis), second / Dot(along, along)};
         }
 
+        // sides: 1 the cutter's outer side, 2 its inner side, 3 both or neither; sources: per face of the shape
+        struct ClosedPiece {
+            SplitPiece piece;
+            FaceSources sources;
+            int sides = 0;
+        };
+
+        // the faces facing out of the material, a closed boundary made of cavity walls and the cutter's faces only: around a
+        // cavity (true) or around material of its own
+        bool IsCavity(const Shape3d &s) {
+            double volume = 0.0;
+            for (const Shell3d &shell : s.Shells())
+                volume += shell.SignedVolume(s);
+            return volume < 0.0;
+        }
+
+        // each cavity to the piece of its body whose material it lies in: of pieces around one another (a cutter closed inside the
+        // material) the innermost. The pieces have no cavities yet
+        void TakeCavities(std::vector<ClosedPiece> &pieces, const std::vector<ClosedPiece> &cavities, const std::string &call) {
+            std::set<size_t> changed;
+            std::vector<size_t> holderOf;
+            for (const ClosedPiece &c : cavities) {
+                std::vector<size_t> holders;
+                for (size_t k = 0; k < pieces.size(); ++k)
+                    if (pieces[k].piece.body == c.piece.body)
+                        holders.push_back(k);
+                const auto isInside = [&](const Shape3d &s, size_t k) { return s.Sides({s.Shells().front()}, pieces[k].piece.shape)[0] == Where::Inside; };
+                if (holders.size() > 1)
+                    std::erase_if(holders, [&](size_t k) { return !isInside(c.piece.shape, k); });
+                if (holders.size() > 1)
+                    if (const auto innermost = std::find_if(holders.begin(), holders.end(), [&](size_t k) {
+                            return std::all_of(holders.begin(), holders.end(), [&](size_t j) { return j == k || isInside(pieces[k].piece.shape, j); });
+                        }); innermost != holders.end())
+                        holders = {*innermost};
+                if (holders.size() != 1)
+                    throw std::invalid_argument(call + ": the piece a cavity lies in could not be told, at " + PointText(c.piece.shape.Faces().front().PointAt(StartOf(c.piece.shape.Faces().front().Domain().Edges().Edges().front()))));
+                holderOf.push_back(holders.front());
+            }
+            for (size_t i = 0; i < cavities.size(); ++i) {
+                ClosedPiece &p = pieces[holderOf[i]];
+                if (changed.insert(holderOf[i]).second)
+                    p.piece.shape.Disassemble();
+                p.piece.shape.Add(cavities[i].piece.shape);
+                p.sources.insert(p.sources.end(), cavities[i].sources.begin(), cavities[i].sources.end());
+                p.piece.faces.insert(p.piece.faces.end(), cavities[i].piece.faces.begin(), cavities[i].piece.faces.end());
+                p.sides |= cavities[i].sides;
+            }
+            for (const size_t k : changed) {
+                pieces[k].piece.shape.Assemble();
+                std::sort(pieces[k].piece.faces.begin(), pieces[k].piece.faces.end());
+            }
+        }
+
     }
 
     // a's pieces joined through the edges no kept cutter piece bounds; a piece of a beside a kept cutter piece joined to
@@ -1678,9 +2413,6 @@ namespace planex2d {
         Region timed(timing);
         a.RefuseInner(call);
         cutter.RefuseInner(call);
-        for (const Solid3d &solid : a.Solids())
-            if (solid.shells.size() > 1)
-                throw std::invalid_argument(call + ": a solid with a cavity is not split yet");
         const bool isSolid = !a.Solids().empty();
         std::vector<uint32_t> bodyOf(a.Faces().size(), 0);
         if (isSolid) {
@@ -1697,12 +2429,14 @@ namespace planex2d {
         for (uint32_t f = 0; f < (uint32_t)a.Faces().size(); ++f)
             origin[f] = {{0, f, nullptr}};
         Shape3d sa = a, sb = cutter;
-        const auto [madeA, madeB] = Imprinted(sa, sb, call, false, &origin);
+        const auto [madeA, madeB] = Imprinted(sa, sb, call, ssi::Contacts::leftOut, &origin);
         std::set<uint32_t> isMadeA(madeA.begin(), madeA.end());
         const std::set<uint32_t> isMadeB(madeB.begin(), madeB.end());
         const std::vector<bool> isOutA = ReversedFaces(sa), isOutB = ReversedFaces(sb);
         constexpr size_t none = (size_t)-1;
         std::vector<Shell3d> kept;
+        // the kept pieces closed inside the material, no cut on them, and the solid around each
+        std::map<size_t, uint32_t> afloat;
         std::vector<size_t> keptOf(sb.Faces().size(), none);
         if (isSolid)
             for (const Shell3d &shell : sb.Shells()) {
@@ -1714,6 +2448,8 @@ namespace planex2d {
                     const std::map<uint32_t, std::vector<std::pair<uint32_t, bool>>> uses = sb.EdgeUses(pieces[k]);
                     if (std::any_of(uses.begin(), uses.end(), [&](const auto &u) { return u.second.size() == 1 && !isMadeB.contains(u.first); }))
                         continue;
+                    if (std::none_of(uses.begin(), uses.end(), [&](const auto &u) { return isMadeB.contains(u.first); }))
+                        afloat[kept.size()] = (uint32_t)SolidHolding(a, sb, pieces[k].faces.front().face);
                     for (const OrientedFace &o : pieces[k].faces)
                         keptOf[o.face] = kept.size();
                     kept.push_back(pieces[k]);
@@ -1836,6 +2572,12 @@ namespace planex2d {
                 if (partOf[f] != none && partOf[sa.Edges()[e].faces.front()] != none)
                     joined.Join(partOf[sa.Edges()[e].faces.front()], partOf[f]);
         const FaceSources fromA = sa.Sources(0);
+        std::vector<bool> isCavityWall(sa.Faces().size(), false);
+        for (const Solid3d &solid : sa.Solids())
+            for (const OrientedShell &l : solid.shells)
+                if (l.isReversed)
+                    for (const OrientedFace &o : sa.Shells()[l.shell].faces)
+                        isCavityWall[o.face] = true;
         sa.Disassemble();
         sb.Disassemble();
         std::map<size_t, size_t> pieceAt;
@@ -1846,9 +2588,23 @@ namespace planex2d {
                 members.emplace_back();
             members[it->second].push_back(i);
         }
-        std::vector<SplitPiece> out;
+        std::vector<ClosedPiece> closed, cavities;
+        const auto take = [&](const Shape3dBuilder &builder, ClosedPiece made, bool isCavityPossible) {
+            Shape3d &shape = made.piece.shape;
+            const Shape3d built = builder.Build(nullptr, &made.sources);
+            shape = EdgesJoined(Merged(built, made.sources));
+            if (isSolid)
+                shape = Separated(shape, call);
+            if (isCavityPossible && (made.sides == 0 || IsCavity(shape))) {
+                cavities.push_back(std::move(made));
+                return;
+            }
+            shape.Assemble();
+            closed.push_back(std::move(made));
+        };
         for (const std::vector<size_t> &member : members) {
-            SplitPiece piece;
+            ClosedPiece made;
+            SplitPiece &piece = made.piece;
             std::vector<bool> dropA(sa.Faces().size(), true), dropUp(sb.Faces().size(), true), dropDown(sb.Faces().size(), true);
             std::set<uint32_t> from;
             for (size_t i : member)
@@ -1857,7 +2613,7 @@ namespace planex2d {
                     for (const FaceSource &x : origin[o.face])
                         from.insert(x.solid);
                 }
-            int sides = 0;
+            int &sides = made.sides;
             for (size_t j = 0; j < kept.size(); ++j)
                 for (int up = 0; up < 2; ++up)
                     if (joined.Find(parts.size() + 2 * j + (size_t)(1 - up)) == joined.Find(member.front())) {
@@ -1867,7 +2623,6 @@ namespace planex2d {
                     }
             if (!isSolid)
                 sides = sideOf[member.front()] == 1 ? 1 : sideOf[member.front()] == -1 ? 2 : 3;
-            piece.side = sides == 1 ? 1 : sides == 2 ? -1 : 0;
             piece.faces.assign(from.begin(), from.end());
             piece.body = bodyOf[piece.faces.front()];
             Shape3dBuilder builder(sa, call, dropA, fromA);
@@ -1878,17 +2633,30 @@ namespace planex2d {
                 builder.Join(sb, dropDown, false);
             if (isSolid)
                 builder.JoinCopies();
-            FaceSources sources;
-            const Shape3d built = builder.Build(nullptr, &sources);
-            piece.shape = EdgesJoined(Merged(built, sources));
+            take(builder, std::move(made), std::all_of(member.begin(), member.end(), [&](size_t i) { return isCavityWall[parts[i].faces.front().face]; }));
+        }
+        // the material on both sides of each: a solid of its own, and a cavity around it
+        for (const auto &[j, body] : afloat)
+            for (const bool isUp : {true, false}) {
+                std::vector<bool> isDropped(sb.Faces().size(), true);
+                for (const OrientedFace &o : kept[j].faces)
+                    isDropped[o.face] = false;
+                Shape3dBuilder builder(sa, call, std::vector<bool>(sa.Faces().size(), true), fromA);
+                builder.Join(sb, isDropped, isUp, FaceSources(sb.Faces().size(), {{0, body, a.Solids()[body].props}}));
+                ClosedPiece made;
+                made.piece.body = body;
+                made.sides = isUp ? 1 : 2;
+                take(builder, std::move(made), true);
+            }
+        TakeCavities(closed, cavities, call);
+        std::vector<SplitPiece> out;
+        for (ClosedPiece &c : closed) {
+            c.piece.side = c.sides == 1 ? 1 : c.sides == 2 ? -1 : 0;
+            c.piece.shape.TakeSolidProps(c.sources);
             if (isSolid)
-                piece.shape = Separated(piece.shape, call);
-            piece.shape.Assemble();
-            piece.shape.TakeSolidProps(sources);
-            if (isSolid)
-                RefuseOpenShell(piece.shape, call);
-            RefuseUnchecked(piece.shape, call);
-            out.push_back(std::move(piece));
+                RefuseOpenShell(c.piece.shape, call);
+            RefuseUnchecked(c.piece.shape, call);
+            out.push_back(std::move(c.piece));
         }
         return out;
     }
